@@ -248,21 +248,24 @@ class GeminiThinkingConfigOptimizationTests(SimpleTestCase):
             self.assertEqual(tc.thinking_level, ThinkingLevel.LOW)
             self.assertFalse(tc.include_thoughts)
 
-    def test_carbon_and_argon_fast_and_extraction_disable_thinking(self):
+    def test_carbon_and_argon_fast_and_extraction_use_low_thinking_level(self):
         from .adapters.gemini import _build_gemini_thinking_config
         from .types import TaskType
+        from google.genai.types import ThinkingLevel
 
         for model_name in ("gemini-4-carbon", "gemini-4-argon"):
             for is_debug in (True, False):
                 with self.settings(DEBUG=is_debug):
                     tc_fast = _build_gemini_thinking_config(model=model_name, task=TaskType.FAST)
                     self.assertIsNotNone(tc_fast)
-                    self.assertEqual(tc_fast.thinking_budget, 0)
+                    self.assertEqual(tc_fast.thinking_level, ThinkingLevel.LOW)
+                    self.assertIsNone(tc_fast.thinking_budget)
                     self.assertFalse(tc_fast.include_thoughts)
 
                     tc_ext = _build_gemini_thinking_config(model=model_name, task=TaskType.EXTRACTION)
                     self.assertIsNotNone(tc_ext)
-                    self.assertEqual(tc_ext.thinking_budget, 0)
+                    self.assertEqual(tc_ext.thinking_level, ThinkingLevel.LOW)
+                    self.assertIsNone(tc_ext.thinking_budget)
                     self.assertFalse(tc_ext.include_thoughts)
 
     def test_argon_backward_compat_thinking_config(self):
@@ -274,14 +277,27 @@ class GeminiThinkingConfigOptimizationTests(SimpleTestCase):
             tc = _build_gemini_thinking_config(model="gemini-4-argon", task=TaskType.REASONING)
             self.assertEqual(tc.thinking_level, ThinkingLevel.HIGH)
 
-    def test_flash_expenses_task(self):
+    def test_flash_expenses_task_uses_low_level_not_budget(self):
         from .adapters.gemini import _build_gemini_thinking_config
         from .types import TaskType
+        from google.genai.types import ThinkingLevel
 
-        tc = _build_gemini_thinking_config(model="gemini-3.8-flash", task=TaskType.FAST)
+        # Gemini 3.8 Flash rejects thinking_budget and MINIMAL; must use ThinkingLevel.LOW
+        tc = _build_gemini_thinking_config(model="gemini-3.8-flash", task=TaskType.FAST, thinking_budget=0)
         self.assertIsNotNone(tc)
-        self.assertEqual(tc.thinking_budget, 0)
+        self.assertEqual(tc.thinking_level, ThinkingLevel.LOW)
+        self.assertIsNone(tc.thinking_budget)
         self.assertFalse(tc.include_thoughts)
+
+        tc_min = _build_gemini_thinking_config(model="gemini-3.8-flash", task=TaskType.FAST, thinking_level="MINIMAL")
+        self.assertEqual(tc_min.thinking_level, ThinkingLevel.LOW)
+        self.assertIsNone(tc_min.thinking_budget)
+
+        # Legacy Gemini 2.5 Flash still supports thinking_budget=0
+        tc_legacy = _build_gemini_thinking_config(model="gemini-2.5-flash", task=TaskType.FAST, thinking_budget=0)
+        self.assertIsNotNone(tc_legacy)
+        self.assertEqual(tc_legacy.thinking_budget, 0)
+        self.assertIsNone(tc_legacy.thinking_level)
 
     def test_explicit_thinking_override(self):
         from .adapters.gemini import _build_gemini_thinking_config
@@ -291,6 +307,43 @@ class GeminiThinkingConfigOptimizationTests(SimpleTestCase):
         with self.settings(GEMINI_THINKING_LEVEL="MEDIUM"):
             tc = _build_gemini_thinking_config(model="gemini-4-carbon", task=TaskType.REASONING)
             self.assertEqual(tc.thinking_level, ThinkingLevel.MEDIUM)
+            self.assertIsNone(tc.thinking_budget)
+
+    def test_gemini_structured_retries_across_thinking_and_schema_errors(self):
+        from unittest.mock import patch
+        from .adapters.gemini import GeminiAdapter
+
+        adapter = GeminiAdapter()
+        node = AINode(id="gemini-cloud", provider="gemini", api_keys=["test-key"], default_model="gemini-3.8-flash")
+        fake_client = MagicMock()
+        good_resp = MagicMock(text='{"category": "Groceries", "confidence": 0.91}')
+        fake_client.models.generate_content.side_effect = [
+            RuntimeError("400 BadRequestError: thinkingBudget is unsupported on this model"),
+            RuntimeError("400 INVALID_ARGUMENT: response_schema contains unsupported schema constraint"),
+            good_resp,
+        ]
+        with patch.object(adapter, "_get_client", return_value=fake_client):
+            result = adapter.generate_structured(
+                node=node,
+                schema=MockTestSchema,
+                prompt="Categorize Zepto",
+                model="gemini-3.8-flash",
+                task=TaskType.FAST,
+            )
+        self.assertEqual(result.category, "Groceries")
+        self.assertEqual(fake_client.models.generate_content.call_count, 3)
+
+    def test_node_registry_skips_unauthenticated_default_shakti_cloud(self):
+        from unittest.mock import patch
+
+        reg = NodeRegistry()
+        with (
+            self.settings(SHAKTI_API_KEY="", SHAKTI_API_KEYS="", SHAKTI_BASE_URLS="", GEMINI_API_KEY="", GEMINI_API_KEYS="", AI_NODES=""),
+            patch.dict("os.environ", {"SHAKTI_API_KEY": "", "SHAKTI_API_KEYS": "", "SHAKTI_BASE_URL": "", "SHAKTI_BASE_URLS": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": "", "AI_NODES": ""}, clear=False),
+        ):
+            reg.load_from_environment()
+            self.assertIsNone(reg.get("shakti-primary"))
+            self.assertEqual(reg.list_nodes(), [])
 
 
 class SecuritySanitizerTests(SimpleTestCase):
@@ -414,7 +467,8 @@ class AIConfigRegistryTests(SimpleTestCase):
                 cfg = ai_config.resolve(prof, is_debug=False)
                 self.assertEqual(cfg.task_type, TaskType.FAST)
                 self.assertEqual(cfg.model, "gemini-3.8-flash")
-                self.assertEqual(cfg.thinking_budget, 0)
+                self.assertEqual(cfg.thinking_level, "LOW")
+                self.assertIsNone(cfg.thinking_budget)
 
     def test_carbon_and_argon_alias_resolution_in_config(self):
         cfg_carbon = ai_config.resolve(TaskProfile.PORTFOLIO_INSIGHTS, is_debug=False, model_override="carbon")
@@ -422,14 +476,16 @@ class AIConfigRegistryTests(SimpleTestCase):
         cfg_argon = ai_config.resolve(TaskProfile.PORTFOLIO_INSIGHTS, is_debug=False, model_override="argon")
         self.assertEqual(cfg_argon.model, "gemini-4-argon")
 
-    def test_task_profile_thinking_budget_for_fast_tasks(self):
+    def test_task_profile_thinking_level_for_fast_tasks(self):
         cfg_cat = ai_config.resolve(TaskProfile.EXPENSE_CATEGORIZATION, is_debug=False)
         self.assertEqual(cfg_cat.task_type, TaskType.FAST)
-        self.assertEqual(cfg_cat.thinking_budget, 0)
+        self.assertEqual(cfg_cat.thinking_level, "LOW")
+        self.assertIsNone(cfg_cat.thinking_budget)
 
         cfg_dag_alloc = ai_config.resolve(TaskProfile.PORTFOLIO_DAG_ALLOCATION, is_debug=False)
         self.assertEqual(cfg_dag_alloc.task_type, TaskType.FAST)
-        self.assertEqual(cfg_dag_alloc.thinking_budget, 0)
+        self.assertEqual(cfg_dag_alloc.thinking_level, "LOW")
+        self.assertIsNone(cfg_dag_alloc.thinking_budget)
 
     def test_task_profile_environment_overrides(self):
         import os
@@ -484,7 +540,8 @@ class GatewayTaskProfileIntegrationTests(SimpleTestCase):
         # Verify adapter received resolved task parameters
         call_kwargs = self.mock_adapter.generate_structured.call_args[1]
         self.assertEqual(call_kwargs["task"], TaskType.FAST)
-        self.assertEqual(call_kwargs["thinking_budget"], 0)
+        self.assertEqual(call_kwargs.get("thinking_level"), "LOW")
+        self.assertIsNone(call_kwargs.get("thinking_budget"))
 
     def test_generate_text_pii_sanitization(self):
         self.mock_adapter.generate_text.return_value = "Summary response"

@@ -79,6 +79,38 @@ def _clean_schema_for_gemini(data: Any) -> Any:
     return data
 
 
+def _uses_thinking_level(model: str) -> bool:
+    """Return True for Gemini 3+ / Gemini 4 models that require thinking_level and reject thinking_budget."""
+    target = _normalize_model_name(model).lower()
+    return any(
+        tok in target
+        for tok in ("gemini-3", "gemini_3", "gemini-4", "gemini_4", "carbon", "argon", "neon", "hydrogen")
+    )
+
+
+def _is_thinking_config_error(exc: Exception) -> bool:
+    """Detect API validation errors caused by unsupported thinking_config / thinking_budget / thinking_level."""
+    exc_str = str(exc).lower()
+    if "thinking" in exc_str or "thinkingbudget" in exc_str or "thinkinglevel" in exc_str:
+        return any(
+            tok in exc_str
+            for tok in (
+                "not supported",
+                "unsupported",
+                "invalid",
+                "not allowed",
+                "cannot",
+                "deprecated",
+                "removed",
+                "unknown",
+                "budget",
+                "level",
+                "400",
+            )
+        )
+    return "budget" in exc_str and ("invalid" in exc_str or "400" in exc_str)
+
+
 def _build_gemini_thinking_config(
     model: str,
     task: Any = None,
@@ -86,15 +118,16 @@ def _build_gemini_thinking_config(
     thinking_level: Any = None,
     thinking_budget: Any = None,
 ) -> Any:
-    """Resolve optimized ThinkingConfig for Gemini models based on dev vs prod and task tier.
+    """Resolve optimized ThinkingConfig for Gemini models based on model generation, dev vs prod, and task tier.
 
     Optimization Matrix:
-    - Portfolio & Land Appraisal (TaskType.REASONING / RESEARCH):
-      - PROD with Carbon (or legacy Argon): ThinkingLevel.HIGH for exhaustive multi-pillar analysis.
-      - DEV with Carbon/Flash: ThinkingLevel.LOW for fast, iterative developer feedback.
-    - Expenses & Specialist Fast Lenses (TaskType.FAST / EXTRACTION):
-      - Both DEV and PROD: thinking_budget=0 (thinking disabled) for instantaneous
-        extraction, matching, and categorisation without wasting latency or tokens.
+    - Gemini 3+ & Gemini 4 models (`gemini-3.8-flash`, `gemini-4-carbon`, `gemini-4-argon`):
+      - Reject integer `thinking_budget` and `MINIMAL`; must use `thinking_level` (`LOW`, `MEDIUM`, `HIGH`).
+      - Portfolio & Land Appraisal (`REASONING` / `RESEARCH`): `HIGH` in prod, `LOW` in dev.
+      - Expenses & Specialist Fast Lenses (`FAST` / `EXTRACTION`): `LOW` (lowest valid level on 3.8-flash).
+    - Legacy Gemini 2.5 models (`gemini-2.5-flash`, `gemini-2.5-pro`):
+      - Support integer `thinking_budget=0` for `FAST` / `EXTRACTION`.
+    - `flash-lite` models: omit `ThinkingConfig` (`None`).
     """
     import os
     from django.conf import settings
@@ -117,67 +150,64 @@ def _build_gemini_thinking_config(
         except ValueError:
             cfg_budget = None
 
-    level_enum = None
-    if cfg_level:
-        lvl_str = str(cfg_level).upper().strip()
-        level_map = {
-            "MINIMAL": genai.types.ThinkingLevel.MINIMAL,
-            "LOW": genai.types.ThinkingLevel.LOW,
-            "MEDIUM": genai.types.ThinkingLevel.MEDIUM,
-            "HIGH": genai.types.ThinkingLevel.HIGH,
-            "UNSPECIFIED": genai.types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
-        }
-        level_enum = level_map.get(lvl_str)
+    level_map = {
+        "MINIMAL": genai.types.ThinkingLevel.MINIMAL,
+        "LOW": genai.types.ThinkingLevel.LOW,
+        "MEDIUM": genai.types.ThinkingLevel.MEDIUM,
+        "HIGH": genai.types.ThinkingLevel.HIGH,
+        "UNSPECIFIED": genai.types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+    }
+    level_enum = level_map.get(str(cfg_level).upper().strip()) if cfg_level else None
 
-    if level_enum is not None or cfg_budget is not None:
-        tc_kwargs: dict[str, Any] = {"include_thoughts": False}
-        if level_enum is not None:
-            tc_kwargs["thinking_level"] = level_enum
-        if cfg_budget is not None:
-            tc_kwargs["thinking_budget"] = cfg_budget
-        return genai.types.ThinkingConfig(**tc_kwargs)
-
-    # 3. Environment-aware automatic optimization
-    target = _normalize_model_name(model).lower()
-    is_reasoning_model = any(tok in target for tok in ("carbon", "argon", "thinking", "r1"))
     is_debug = getattr(settings, "DEBUG", True)
     task_str = str(task.value if hasattr(task, "value") else (task or "")).lower()
 
-    if is_reasoning_model:
-        # Portfolio Analysis / Scoring / Fiduciary Review
-        if task_str in ("reasoning", "research", ""):
-            if is_debug:
-                # DEV: Fast reasoning to keep development turnaround quick
-                return genai.types.ThinkingConfig(
-                    thinking_level=genai.types.ThinkingLevel.LOW,
-                    include_thoughts=False,
-                )
+    # Gemini 3+ and Gemini 4 models strictly use thinking_level (LOW/MEDIUM/HIGH), never thinking_budget
+    if _uses_thinking_level(target):
+        if level_enum is None:
+            if cfg_budget is not None:
+                level_enum = genai.types.ThinkingLevel.LOW if cfg_budget <= 1024 else genai.types.ThinkingLevel.MEDIUM
+            elif task_str in ("fast", "extraction"):
+                level_enum = genai.types.ThinkingLevel.LOW
+            elif task_str in ("reasoning", "research", ""):
+                level_enum = genai.types.ThinkingLevel.LOW if is_debug else genai.types.ThinkingLevel.HIGH
             else:
-                # PROD: Exhaustive frontier reasoning across portfolio pillars
-                return genai.types.ThinkingConfig(
-                    thinking_level=genai.types.ThinkingLevel.HIGH,
-                    include_thoughts=False,
-                )
-        # Expenses Tasks (Categorisation, Extraction, Receipt/Statement Parsing)
-        elif task_str in ("fast", "extraction"):
-            return genai.types.ThinkingConfig(
-                thinking_budget=0,
-                include_thoughts=False,
-            )
-    else:
-        # Non-reasoning / Flash models:
-        # In DEV, if running reasoning task on Flash:
-        if task_str == "reasoning" and is_debug:
-            return genai.types.ThinkingConfig(
-                thinking_level=genai.types.ThinkingLevel.LOW,
-                include_thoughts=False,
-            )
-        # Fast / extraction tasks on Flash:
-        if task_str in ("fast", "extraction"):
-            return genai.types.ThinkingConfig(
-                thinking_budget=0,
-                include_thoughts=False,
-            )
+                return None
+
+        # Gemini 3.8 Flash and Gemini 4 Carbon/Argon reject MINIMAL; clamp safely to LOW
+        if level_enum == genai.types.ThinkingLevel.MINIMAL and any(
+            tok in target for tok in ("3.8-flash", "3_8_flash", "gemini-4", "gemini_4", "carbon", "argon")
+        ):
+            level_enum = genai.types.ThinkingLevel.LOW
+
+        return genai.types.ThinkingConfig(
+            thinking_level=level_enum,
+            include_thoughts=False,
+        )
+
+    # Legacy Gemini 2.5 models: never pass both thinking_level and thinking_budget simultaneously
+    if cfg_budget is not None:
+        return genai.types.ThinkingConfig(
+            thinking_budget=cfg_budget,
+            include_thoughts=False,
+        )
+    if level_enum is not None:
+        return genai.types.ThinkingConfig(
+            thinking_level=level_enum,
+            include_thoughts=False,
+        )
+
+    # Environment-aware automatic optimization for legacy models
+    if task_str == "reasoning" and is_debug:
+        return genai.types.ThinkingConfig(
+            thinking_level=genai.types.ThinkingLevel.LOW,
+            include_thoughts=False,
+        )
+    if task_str in ("fast", "extraction"):
+        return genai.types.ThinkingConfig(
+            thinking_budget=0,
+            include_thoughts=False,
+        )
 
     return None
 
@@ -232,8 +262,7 @@ class GeminiAdapter(BaseAIAdapter):
                 config=genai.types.GenerateContentConfig(**config_kwargs),
             )
         except Exception as exc:
-            exc_str = str(exc).lower()
-            if "thinking" in exc_str and ("not supported" in exc_str or "invalid" in exc_str):
+            if "thinking_config" in config_kwargs and _is_thinking_config_error(exc):
                 logger.warning("Gemini thinking_config not supported for model %s; retrying without it...", target_model)
                 config_kwargs.pop("thinking_config", None)
                 resp = client.models.generate_content(
@@ -295,48 +324,45 @@ class GeminiAdapter(BaseAIAdapter):
         else:
             config_kwargs["response_schema"] = schema
 
-        try:
-            resp = client.models.generate_content(
-                model=target_model,
-                contents=prompt,
-                config=genai.types.GenerateContentConfig(**config_kwargs),
-            )
-        except Exception as exc:
-            exc_str = str(exc).lower()
-            if enable_search and ("tool" in exc_str or "google_search" in exc_str or "search" in exc_str or "mime" in exc_str):
-                logger.warning(
-                    "Gemini combined search grounding + response_schema rejected for %s (%s); retrying structured without tools...",
-                    target_model,
-                    exc,
-                )
-                config_kwargs.pop("tools", None)
+        active_prompt = prompt
+        resp = None
+        for _attempt in range(4):
+            try:
                 resp = client.models.generate_content(
                     model=target_model,
-                    contents=prompt,
+                    contents=active_prompt,
                     config=genai.types.GenerateContentConfig(**config_kwargs),
                 )
-            elif "thinking" in exc_str and ("not supported" in exc_str or "invalid" in exc_str):
-                logger.warning("Gemini thinking_config not supported for model %s; retrying without it...", target_model)
-                config_kwargs.pop("thinking_config", None)
-                resp = client.models.generate_content(
-                    model=target_model,
-                    contents=prompt,
-                    config=genai.types.GenerateContentConfig(**config_kwargs),
-                )
-            elif "additionalproperties" in exc_str or "schema" in exc_str:
-                logger.warning("Gemini response_schema failed (%s); retrying with JSON mode fallback...", exc)
-                config_kwargs.pop("response_schema", None)
-                schema_json = json.dumps(schema.model_json_schema()) if hasattr(schema, "model_json_schema") else ""
-                fallback_prompt = (
-                    f"{prompt}\n\nIMPORTANT: Output valid JSON matching this schema:\n{schema_json}"
-                    if schema_json else prompt
-                )
-                resp = client.models.generate_content(
-                    model=target_model,
-                    contents=fallback_prompt,
-                    config=genai.types.GenerateContentConfig(**config_kwargs),
-                )
-            else:
+                break
+            except Exception as exc:
+                exc_str = str(exc).lower()
+                if "tools" in config_kwargs and (
+                    "tool" in exc_str or "google_search" in exc_str or "search" in exc_str or "mime" in exc_str
+                ):
+                    logger.warning(
+                        "Gemini combined search grounding + response_schema rejected for %s (%s); retrying structured without tools...",
+                        target_model,
+                        exc,
+                    )
+                    config_kwargs.pop("tools", None)
+                    continue
+                if "thinking_config" in config_kwargs and _is_thinking_config_error(exc):
+                    logger.warning(
+                        "Gemini thinking_config rejected for model %s (%s); retrying without it...",
+                        target_model,
+                        exc,
+                    )
+                    config_kwargs.pop("thinking_config", None)
+                    continue
+                if "response_schema" in config_kwargs and ("additionalproperties" in exc_str or "schema" in exc_str):
+                    logger.warning("Gemini response_schema failed (%s); retrying with JSON mode fallback...", exc)
+                    config_kwargs.pop("response_schema", None)
+                    schema_json = json.dumps(schema.model_json_schema()) if hasattr(schema, "model_json_schema") else ""
+                    if schema_json:
+                        active_prompt = (
+                            f"{prompt}\n\nIMPORTANT: Output valid JSON matching this schema:\n{schema_json}"
+                        )
+                    continue
                 raise
 
         raw_text = resp.text or ""

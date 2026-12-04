@@ -108,6 +108,7 @@ class NodeRegistry:
         ).lower()
 
         # --- Parse Shakti / OpenAI-Compatible Nodes ---
+        default_shakti_url = "https://http.prod-llm.shaktistudio.shakticloud.ai"
         raw_shakti_keys = (
             os.environ.get("SHAKTI_API_KEYS")
             or getattr(settings, "SHAKTI_API_KEYS", None)
@@ -116,11 +117,15 @@ class NodeRegistry:
         )
         shakti_keys = [k.strip() for k in str(raw_shakti_keys).split(",") if k.strip()]
 
-        raw_shakti_urls = (
+        explicit_shakti_urls = (
             os.environ.get("SHAKTI_BASE_URLS")
             or getattr(settings, "SHAKTI_BASE_URLS", None)
             or os.environ.get("SHAKTI_BASE_URL")
-            or getattr(settings, "SHAKTI_BASE_URL", "https://http.prod-llm.shaktistudio.shakticloud.ai")
+            or ""
+        )
+        raw_shakti_urls = (
+            explicit_shakti_urls
+            or getattr(settings, "SHAKTI_BASE_URL", default_shakti_url)
         )
         shakti_urls = [u.strip() for u in str(raw_shakti_urls).split(",") if u.strip()]
 
@@ -131,24 +136,33 @@ class NodeRegistry:
 
         shakti_priority = 1 if pref_provider == "shakti" or not pref_provider else 2
 
-        for idx, base_url in enumerate(shakti_urls):
-            node_id = f"shakti-node-{idx + 1}" if len(shakti_urls) > 1 else "shakti-primary"
-            node = AINode(
-                id=node_id,
-                provider="openai_compatible",
-                base_url=base_url,
-                api_keys=shakti_keys,
-                default_model=shakti_model,
-                model_overrides={
-                    TaskType.REASONING: shakti_model,
-                    TaskType.FAST: shakti_model,
-                },
-                headers={"id": shakti_client_id} if shakti_client_id else {},
-                priority=shakti_priority,
-                timeout=shakti_timeout,
-                max_retries=shakti_retries,
-            )
-            self.register(node)
+        # Do not register the default Shakti cloud endpoint without API keys; allow unauthenticated
+        # local/self-hosted OpenAI-compatible endpoints only when a non-default URL is explicitly set.
+        has_custom_local_url = bool(
+            explicit_shakti_urls
+            and any(u.rstrip("/") != default_shakti_url.rstrip("/") for u in shakti_urls)
+        )
+        if shakti_keys or has_custom_local_url:
+            for idx, base_url in enumerate(shakti_urls):
+                if not shakti_keys and base_url.rstrip("/") == default_shakti_url.rstrip("/"):
+                    continue
+                node_id = f"shakti-node-{idx + 1}" if len(shakti_urls) > 1 else "shakti-primary"
+                node = AINode(
+                    id=node_id,
+                    provider="openai_compatible",
+                    base_url=base_url,
+                    api_keys=shakti_keys,
+                    default_model=shakti_model,
+                    model_overrides={
+                        TaskType.REASONING: shakti_model,
+                        TaskType.FAST: shakti_model,
+                    },
+                    headers={"id": shakti_client_id} if shakti_client_id else {},
+                    priority=shakti_priority,
+                    timeout=shakti_timeout,
+                    max_retries=shakti_retries,
+                )
+                self.register(node)
 
         # --- Parse Gemini Nodes ---
         raw_gemini_keys = (
