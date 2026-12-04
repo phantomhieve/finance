@@ -238,7 +238,7 @@ def month_summary(
         'principal': ZERO, 'interest': ZERO, 'total': ZERO, 'payment_source': None,
         'item_id': None, 'items': []
     })
-    for e in emi_qs.exclude(emi_component='PURCHASE'):
+    for e in emi_qs.exclude(emi_component='PURCHASE').select_related('payment_source'):
         key = (e.emi_reference, e.emi_installment_num)
         rec = ongoing_by_loan[key]
         rec['ref'] = e.emi_reference
@@ -278,8 +278,9 @@ def month_summary(
     converted_purchases = list(emi_qs.filter(emi_component='PURCHASE').select_related('payment_source').order_by('-amount'))
     converted_total = sum((e.amount for e in converted_purchases), ZERO)
 
+    emi_count = emi_qs.count()
     emi_summary = {
-        'count': emi_qs.count(),
+        'count': emi_count,
         'ongoing': ongoing_emis,
         'ongoing_total': emi_installments_total,
         'converted': converted_purchases,
@@ -299,7 +300,7 @@ def month_summary(
         'refunded_total': refunded_total,
         'refund_count': refund_count,
         'emi_summary': emi_summary,
-        'emi_count': emi_qs.count(),
+        'emi_count': emi_count,
         'prev_total': prev_total,
         'delta': total - prev_total,
         'delta_pct': round((total - prev_total) / prev_total * 100) if prev_total else None,

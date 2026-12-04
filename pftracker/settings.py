@@ -243,7 +243,7 @@ CACHES = {
             'DJANGO_CACHE_BACKEND',
             'django.core.cache.backends.locmem.LocMemCache'
         ),
-        'LOCATION': 'vault-cache',
+        'LOCATION': os.environ.get('DJANGO_CACHE_LOCATION', 'vault-cache'),
         'TIMEOUT': 300,
         'OPTIONS': {
             'MAX_ENTRIES': 2000,
@@ -419,6 +419,12 @@ LOGGING = {
         'django.security': {
             'handlers': ['console'],
             'level': 'WARNING',
+            'propagate': False,
+        },
+        # Silence noisy pypdf CFF Type1 fontTools warnings on Indian bank statement PDFs
+        'pypdf._cmap': {
+            'handlers': ['console'],
+            'level': 'ERROR',
             'propagate': False,
         },
         # App-level logger — use logger = logging.getLogger(__name__) in views
