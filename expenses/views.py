@@ -28,7 +28,7 @@ from .forms import CategoryForm, ExpenseForm, PaymentSourceForm, StatementUpload
 from .models import CardStatement, Expense, ExpenseCategory, GmailAccount, MerchantRule, PaymentSource, StatementLine
 from .services import (
     INVESTMENT_CATEGORY, ai_categorise_pending, all_refunds_q, available_fys, ensure_default_categories,
-    fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, reconcile_refunds, shift_month,
+    fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, range_summary, reconcile_refunds, shift_month,
 )
 from .statements import card_family_ids, read_pdf, reconcile, resolve_line, retry_locked_statements, upcoming_dues
 from .sync import sync_account
@@ -104,6 +104,17 @@ def _parse_month(raw, today):
     except ValueError:
         pass
     return today.year, today.month
+
+
+def _parse_date(raw):
+    raw = (raw or '').strip()
+    if not raw or len(raw) != 10:
+        return None
+    try:
+        d = datetime.date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return d if 2000 <= d.year <= 2099 else None
 
 
 def _expense_payload(e, edit_tmpl=None, delete_tmpl=None, review_tmpl=None):
@@ -200,8 +211,29 @@ def expenses_home(request):
     group = _group(request)
     ensure_default_categories(group)
     today = timezone.localdate()
-    year, month = _parse_month(request.GET.get('m'), today)
-    summary = month_summary(group, year, month, hide_investments=_hides_investments(request))
+    hide_inv = _hides_investments(request)
+
+    f_from_dt = _parse_date(request.GET.get('from'))
+    f_to_dt = _parse_date(request.GET.get('to'))
+    is_custom_range = bool(f_from_dt or f_to_dt)
+    if is_custom_range:
+        range_start = f_from_dt or f_to_dt.replace(day=1)
+        range_end = f_to_dt or max(today, range_start)
+        if range_start > range_end:
+            range_start, range_end = range_end, range_start
+        if (range_end - range_start).days > 3660:
+            range_start = range_end - datetime.timedelta(days=3660)
+        summary = range_summary(group, range_start, range_end, today=today, hide_investments=hide_inv)
+        year, month = range_end.year, range_end.month
+        f_from = range_start.isoformat()
+        f_to = range_end.isoformat()
+        period_query = f'from={f_from}&to={f_to}'
+    else:
+        year, month = _parse_month(request.GET.get('m'), today)
+        summary = month_summary(group, year, month, today=today, hide_investments=hide_inv)
+        f_from = summary['start'].isoformat()
+        f_to = summary['end'].isoformat()
+        period_query = f'm={year:04d}-{month:02d}'
 
     f_cat = request.GET.get('cat', '')
     f_member = request.GET.get('member', '')
@@ -229,7 +261,6 @@ def expenses_home(request):
         qs = qs.filter(is_emi=True)
     if f_query:
         qs = qs.filter(Q(merchant__icontains=f_query) | Q(notes__icontains=f_query) | Q(merchant_raw__icontains=f_query))
-    hide_inv = _hides_investments(request)
     rows = _collapse_transfer_legs(list(qs), group, summary['start'], summary['end'], hide_investments=hide_inv)
     days = [{'date': d, 'items': list(items)} for d, items in groupby(rows, key=lambda e: e.txn_date)]
     for day in days:
@@ -263,9 +294,16 @@ def expenses_home(request):
         'row_count': len(rows),
         'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl) for e in rows},
         'month_param': f'{year:04d}-{month:02d}',
+        'period_query': period_query,
+        'is_custom_range': is_custom_range,
+        'f_from': f_from,
+        'f_to': f_to,
+        'preset_7d_from': (today - datetime.timedelta(days=6)).isoformat(),
+        'preset_30d_from': (today - datetime.timedelta(days=29)).isoformat(),
+        'today_iso': today.isoformat(),
         'prev_month': f'{py:04d}-{pm:02d}',
         'next_month': f'{ny:04d}-{nm:02d}' if (ny, nm) <= (today.year, today.month) else '',
-        'is_current_month': (year, month) == (today.year, today.month),
+        'is_current_month': (not is_custom_range) and (year, month) == (today.year, today.month),
         'fy_start': fy_start_year(summary['start']),
         'categories': categories,
         'payment_sources': PaymentSource.objects.filter(group=group),
@@ -286,7 +324,8 @@ def expenses_home(request):
         'chart': {
             'daily': summary['daily'], 'prev_daily': summary['prev_daily'],
             'upto': summary['pace']['day'] if summary['pace'] else len(summary['daily']),
-            'label': summary['start'].strftime('%b'), 'prev_label': summary['prev_label'][:3],
+            'label': summary['label'] if is_custom_range else summary['start'].strftime('%b'),
+            'prev_label': summary['prev_label'] if is_custom_range else summary['prev_label'][:3],
         },
         'trend_chart': {
             'labels': [t['label'] for t in trend['months']],
