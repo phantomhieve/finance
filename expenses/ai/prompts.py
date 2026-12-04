@@ -39,7 +39,10 @@ card/account if visible. Never invent values."""
 STATEMENT_SYSTEM = """\
 Extract every transaction line from this Indian credit card statement.
 date as YYYY-MM-DD; is_credit true for payments, refunds and reversals.
-Skip totals, balances, reward points and summaries. If a transaction was in a foreign
+Include ALL purchases, EMI principal/interest installments (e.g. OFFUS EMI, SmartEMI, FlexiPay,
+Principal/Interest Amount Amortization), finance charges, late fees, annual/renewal fees,
+fuel/forex surcharges, and IGST/CGST/SGST tax lines.
+Skip ONLY summary totals, balances, credit limits, and reward points. If a transaction was in a foreign
 currency, amount is the INR amount billed. The text may be one part of a longer statement;
 only return lines that appear in this part."""
 

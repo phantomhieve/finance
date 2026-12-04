@@ -210,8 +210,12 @@ _NOISE = re.compile(
     re.I,
 )
 
-_STATEMENT_SUBJECT = re.compile(r'\b(e-?statement|statement)\b', re.I)
-_STATEMENT_BODY = re.compile(r'(total\s+(?:amount\s+)?due|minimum\s+(?:amount\s+)?due|payment\s+due\s+date)', re.I)
+_STATEMENT_SUBJECT = re.compile(r'\b(e-?statement|statement|(?:credit\s+)?card\s+bill|monthly\s+bill)\b', re.I)
+_STATEMENT_BODY = re.compile(
+    r'(total\s+(?:amount\s+)?dues?|min(?:imum)?\.?\s+(?:amount\s+)?dues?'
+    r'|payment\s+due\s+date|statement\s+date|billing\s+(?:period|cycle))',
+    re.I,
+)
 _CARD_PAYMENT = re.compile(
     r'(payment\s+(?:of\s+)?' + _AMOUNT_CORE + r'.{0,80}?(?:received|credited|successful|has\s+been\s+received)'
     r'.{0,80}?credit\s+card'
@@ -237,7 +241,11 @@ def classify(sender: str | None, subject: str | None, body: str | None) -> str:
     return 'IGNORED'
 
 
-_CARD_STATEMENT_WORDS = re.compile(r'credit\s*card|card\s+(?:ending|no\.?|number)|card\s+statement', re.I)
+_CARD_STATEMENT_WORDS = re.compile(
+    r'credit\s*card|sbi\s*card|bob\s*card|onecard|card\s+(?:ending|no\.?|number|statement|bill)'
+    r'|total\s+(?:amount\s+)?dues?|min(?:imum)?\.?\s+(?:amount\s+)?dues?|payment\s+due\s+date|credit\s+limit',
+    re.I,
+)
 
 
 def looks_like_card_statement(subject: str | None, body: str | None, has_pdf: bool) -> bool:
@@ -584,10 +592,20 @@ def _token_hit(token: str, key: str, words: set[str]) -> bool:
 
 _EMI_FEE_OR_CREDIT_RE = re.compile(
     r'\b(?:processing\s+fee|proc\.?\s*fee|conv(?:enience)?\s+fee|igst|cgst|sgst|ugst|gst\b'
-    r'|foreclosure|pre[-\s]?closure|cancellation\s+fee|late\s+(?:payment\s+)?fee|penalty'
-    r'|finance\s+charge|conversion\s+credit|amortization|cashback|subvention|reversal|refund)\b',
+    r'|foreclosure|pre[-\s]?closure|cancellation\s+fee|late\s+(?:payment\s+)?(?:fee|charges?)|penalty'
+    r'|finance\s+charges?|interest\s+charges?|conversion\s+credit'
+    r'|amortization\s+(?:fee|charge|credit|reversal)|cashback|subvention|reversal|refund)\b',
     re.I,
 )
+_FEES_CHARGES_RE = re.compile(
+    r'\b(?:igst|cgst|sgst|ugst|gst|surcharge|finance\s+charges?|interest\s+charges?'
+    r'|forex\s+markup|markup\s+fee|late\s+(?:payment\s+)?(?:fee|charges?)|over\s*limit\s+(?:fee|charges?)'
+    r'|annual\s+(?:membership\s+)?fee|renewal\s+fee|joining\s+fee|processing\s+fee|proc\.?\s*fee'
+    r'|conv(?:enience)?\s+fee|redemption\s+(?:proc\.?\s*)?fee|dcc\s+(?:transaction\s+)?fee'
+    r'|cash\s+advance\s+fee|rental\s+transaction\s+charge|foreclosure\s+(?:fee|charges?)|cancellation\s+fee)\b',
+    re.I,
+)
+_CREDIT_REVERSAL_RE = re.compile(r'\b(?:refund|reversal|cashback|subvention|conversion\s+credit)\b', re.I)
 _EMI_PROMO_SEGMENT_RE = re.compile(
     r'(?:\b(?:convert(?:\s+this|\s+your|\s+purchases?|\s+into|\s+to)?|eligible\s+for|avail\b|opt\s+for'
     r'|turn\s+your|split\s+your|book\s+(?:your\s+)?flexipay|apply\s+for|know\s+more|click\s+here'
@@ -608,6 +626,8 @@ def _match_keyword_rule(merchant_key: str, text: str = '') -> tuple[str, str, st
 
     words = _words(text)
     raw_text = text or ''
+    if _FEES_CHARGES_RE.search(raw_text) and not _CREDIT_REVERSAL_RE.search(raw_text):
+        return ('FEE', 'Fees & Charges', 'request_quote')
     is_fee_like = bool(_EMI_FEE_OR_CREDIT_RE.search(raw_text))
     has_loan_word = bool(re.search(r'\b(?:EMI|LOAN)\b', raw_text, re.I))
     nach_item: tuple[str, str, str] | None = None
@@ -693,8 +713,12 @@ def parse_emi_details(
         target = s
 
     # 1. HDFC / Indian statement installment patterns:
-    # OFFUS EMI,PRIN NB:03,XXXXXXXXXX9861 or EMI,PRIN NB:03
-    prin_match = re.search(r'\b(?:OFFUS\s+)?EMI\s*,\s*PRIN\s+NB:(\d+)\s*,\s*([A-Za-z0-9]+)', target, re.I)
+    # OFFUS EMI,PRIN NB:03,XXXXXXXXXX9861 / SMARTEMI,PRIN NB:03,... / JUMBO LOAN,PRIN NB:03,...
+    prin_match = re.search(
+        r'\b(?:(?:OFFUS|ONUS|SMART|MERCHANT|JUMBO|INSTA)\s*)?(?:EMI|LOAN)\s*[,\s]\s*PRIN(?:CIPAL)?\s+NB[R]?[:\s]*(\d+)\s*[,\s]\s*([A-Za-z0-9]+)',
+        target,
+        re.I,
+    )
     if prin_match:
         ref = prin_match.group(2)[-4:]
         num = int(prin_match.group(1))
@@ -708,8 +732,12 @@ def parse_emi_details(
                 'merchant': f'Loan ••{ref} (Principal #{num})',
             }
 
-    # 2. OFFUS EMI,INT NBR:03,XXXXXXXXXX9861 or EMI,INT NBR:03
-    int_match = re.search(r'\b(?:OFFUS\s+)?EMI\s*,\s*INT\s+NBR:(\d+)\s*,\s*([A-Za-z0-9]+)', target, re.I)
+    # 2. OFFUS EMI,INT NBR:03,XXXXXXXXXX9861 / SMARTEMI,INT NBR:03,...
+    int_match = re.search(
+        r'\b(?:(?:OFFUS|ONUS|SMART|MERCHANT|JUMBO|INSTA)\s*)?(?:EMI|LOAN)\s*[,\s]\s*INT(?:EREST)?\s+NB[R]?[:\s]*(\d+)\s*[,\s]\s*([A-Za-z0-9]+)',
+        target,
+        re.I,
+    )
     if int_match:
         ref = int_match.group(2)[-4:]
         num = int(int_match.group(1))
@@ -723,23 +751,60 @@ def parse_emi_details(
                 'merchant': f'Loan ••{ref} (Interest #{num})',
             }
 
-    # 3. Standard installment pattern: EMI (MONTH|NO.|#)? <cur> (OF|/) <tot>
+    # 3. Standard installment patterns:
+    # - ICICI: "Principal Amount Amortization - <03/12> - FLIPKART" / "Interest Amount Amortization - <03/12> - FLIPKART"
+    # - Axis/SBI/Generic: "EMI PRINCIPAL 03/12 - AMAZON", "BAJAJ FINANCE EMI 04/12", "FLEXIPAY EMI 02 OF 06"
     if not _EMI_FEE_OR_CREDIT_RE.search(target):
-        inst_match = re.search(
-            r'\b(?:EMI|INSTALLMENT|INSTALMENT)(?:\s+(?:MONTH|NO\.?)|\s*#)?\s*(\d{1,3})\s*(OF|/)\s*(\d{1,3})\b(?![/-]\d)',
+        amort_match = re.search(
+            r'\b(PRINCIPAL|INTEREST)\s+(?:AMOUNT\s+)?AMORTIZATION\b[^0-9\n]{0,20}?(\d{1,3})\s*(OF|/)\s*(\d{1,3})\b(?![/-]\d)',
             target,
             re.I,
         )
-        if inst_match:
-            cur, tot = int(inst_match.group(1)), int(inst_match.group(3))
+        inst_match = None
+        if not amort_match:
+            inst_match = re.search(
+                r'\b(?:EMI|INSTALLMENT|INSTALMENT)(?:\s+(?:PRINCIPAL|PRIN\.?|INTEREST|INT\.?|MONTH|NO\.?)|\s*#)?'
+                r'(?:\s*[-:(<\[]\s*|\s+)(\d{1,3})\s*(OF|/)\s*(\d{1,3})\b(?![/-]\d)',
+                target,
+                re.I,
+            )
+        if amort_match or inst_match:
+            if amort_match:
+                component = 'INTEREST' if amort_match.group(1).upper() == 'INTEREST' else 'PRINCIPAL'
+                cur, tot = int(amort_match.group(2)), int(amort_match.group(4))
+                matched_span = amort_match.span()
+            else:
+                component = 'INTEREST' if re.search(r'\b(?:INT\.?|INTEREST)\b', target, re.I) else 'PRINCIPAL'
+                cur, tot = int(inst_match.group(1)), int(inst_match.group(3))
+                matched_span = inst_match.span()
             if 1 <= cur <= tot <= 360 and tot >= 2:
+                ref_num = re.search(r'(?:\bloan|\bref\.?|[xX*•]{3,})[^\d]{0,6}(\d{4,})', target, re.I)
+                # Strip the matched installment phrase + EMI/component boilerplate to recover merchant label
+                residual = (target[:matched_span[0]] + ' ' + target[matched_span[1]:]).strip()
+                residual = re.sub(
+                    r'\b(?:offus|onus|smartemi|flexipay|merchant|no\s+cost|emi|loan|principal|prin|'
+                    r'interest|int|amount|amortization|installment|instalment|month|no|ref)\b',
+                    ' ',
+                    residual,
+                    flags=re.I,
+                )
+                residual = re.sub(r'[<>()\[\],:/#\-*]+', ' ', residual)
+                residual = re.sub(r'\b\d+\b', ' ', residual)
+                residual = re.sub(r'\s+', ' ', residual).strip()
+                disp, slug = normalize_merchant(residual) if len(re.sub(r'[^A-Za-z]', '', residual)) >= 2 else ('', '')
+                ref = ref_num.group(1)[-4:] if ref_num else slug[:16]
+                if disp:
+                    comp_lbl = 'Interest' if component == 'INTEREST' else 'Principal'
+                    merchant_lbl = f'{disp} ({comp_lbl} #{cur}/{tot})' if amort_match or component == 'INTEREST' else f'{disp} EMI ({cur}/{tot})'
+                else:
+                    merchant_lbl = f'EMI Installment ({cur}/{tot})'
                 return {
                     'is_emi': True,
-                    'component': 'PRINCIPAL',
+                    'component': component,
                     'installment_num': cur,
                     'total_installments': tot,
-                    'reference': '',
-                    'merchant': f'EMI Installment ({cur}/{tot})',
+                    'reference': ref,
+                    'merchant': merchant_lbl,
                 }
             return _empty()
 
@@ -922,7 +987,7 @@ def parse_transaction(
 
 def _labelled_amount(text: str, label: str) -> Decimal | None:
     m = re.search(
-        label + r'[^0-9₹\n]{0,40}?(?:' + _AMOUNT_CORE + r'|([0-9][0-9,]*\.[0-9]{2}))',
+        label + r'[^0-9₹\n]{0,40}?(?:\n[ \t]*)?(?:' + _AMOUNT_CORE + r'|([0-9][0-9,]*\.[0-9]{2}))',
         text,
         re.I,
     )
@@ -932,7 +997,7 @@ def _labelled_amount(text: str, label: str) -> Decimal | None:
 
 
 def _labelled_date(text: str, label: str) -> datetime.date | None:
-    m = re.search(label + r'[^0-9A-Za-z\n]{0,15}(.{6,25})', text, re.I)
+    m = re.search(label + r'[^0-9A-Za-z\n]{0,15}(?:\n[ \t]*)?(.{6,25})', text, re.I)
     return parse_date(m.group(1)) if m else None
 
 
@@ -942,8 +1007,8 @@ def parse_statement_summary(sender: str | None, subject: str | None, text: str |
     st = ParsedStatement(
         institution=detect_institution(sender, full),
         last4=parse_last4(full),
-        total_due=_labelled_amount(full, r'total\s+(?:amount\s+)?due'),
-        min_due=_labelled_amount(full, r'min(?:imum)?\.?\s+(?:amount\s+)?due'),
+        total_due=_labelled_amount(full, r'total\s+(?:amount\s+)?dues?'),
+        min_due=_labelled_amount(full, r'min(?:imum)?\.?\s+(?:amount\s+)?dues?'),
         due_date=_labelled_date(full, r'(?:payment\s+)?due\s+(?:date|by|on)'),
         statement_date=_labelled_date(full, r'statement\s+(?:date|generated\s+on)'),
     )
@@ -959,15 +1024,25 @@ def parse_statement_summary(sender: str | None, subject: str | None, text: str |
     return st
 
 
+_STMT_DATE_CORE = (
+    r'\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}'
+    r'|\d{1,2}[-\s]?[A-Za-z]{3}[-\s,]+\d{2,4}'
+    r'|\d{1,2}[A-Za-z]{3}\d{2,4}'
+)
 _LINE_RE = re.compile(
-    r'^\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s?[A-Za-z]{3}\s?\d{2,4})'
-    r'(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?'
+    r'^\s*(' + _STMT_DATE_CORE + r')'
+    r'(?:\s*\|?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?'
     r'\s+(.+?)\s+'
     r'(?:[A-Z]{3}\s+[0-9,]+\.\d{2}\s+)?'
-    r'(?:₹\s?|Rs\.?\s?|INR\s?)?(-?\s*[0-9][0-9,]*\.\d{2})\s*(Cr|CR|C|Dr|DR|D)?\s*$'
+    r'(?:(\+)\s+)?'
+    r'(?:(?:₹|Rs\.?|INR)\s?|C\s)?'
+    r'(-?\s*[0-9][0-9,]*\.\d{2})'
+    r'(?:\s*\(?\s*(Cr\.?|CR\.?|C|Dr\.?|DR\.?|D|\+)\s*\)?)?'
+    r'(?:\s+[lI])?\s*$'
 )
+_TRAILING_REWARD_PTS = re.compile(r'\s*[+-]\s*\d{1,5}$')
 _SKIP_LINE = re.compile(
-    r'(opening\s+balance|closing\s+balance|total\s+(?:amount\s+)?due|minimum\s+(?:amount\s+)?due|'
+    r'(opening\s+balance|closing\s+balance|total\s+(?:amount\s+)?dues?|minimum\s+(?:amount\s+)?dues?|'
     r'credit\s+limit|available\s+limit|previous\s+balance|reward\s+points)',
     re.I,
 )
@@ -983,12 +1058,17 @@ def parse_statement_lines(text: str | None) -> list[ParsedLine]:
         if not m:
             continue
         d = parse_date(m.group(1))
-        amount = to_decimal(m.group(3).replace(' ', ''))
+        amount = to_decimal(m.group(4).replace(' ', ''))
         if not d or not amount:
             continue
-        desc = re.sub(r'\s+', ' ', m.group(2)).strip()
-        is_credit = amount < 0 or (m.group(4) or '').upper().startswith('C') or bool(
-            re.search(r'payment\s+received|thank\s+you\s+for\s+(?:the\s+)?payment|refund|reversal', desc, re.I)
+        desc = _TRAILING_REWARD_PTS.sub('', re.sub(r'\s+', ' ', m.group(2)).strip()).strip()
+        suffix = (m.group(5) or '').upper()
+        is_credit = (
+            amount < 0
+            or bool(m.group(3))
+            or suffix.startswith('C')
+            or suffix == '+'
+            or bool(re.search(r'payment\s+received|thank\s+you\s+for\s+(?:the\s+)?payment|refund|reversal', desc, re.I))
         )
         lines.append(ParsedLine(txn_date=d, description=desc[:255], amount=abs(amount), is_credit=is_credit))
     return lines

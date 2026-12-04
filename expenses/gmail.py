@@ -8,6 +8,7 @@ refresh tokens after 7 days.
 import base64
 import logging
 import os
+import re
 import threading
 import time
 from urllib.parse import urlencode
@@ -177,18 +178,23 @@ def message_parts(message):
     headers = {h['name'].lower(): h['value'] for h in payload.get('headers', [])}
     plain, rich, pdfs = [], [], []
     for part in _walk(payload):
-        mime = part.get('mimeType', '')
+        mime = (part.get('mimeType') or '').lower()
         body = part.get('body', {}) or {}
-        filename = part.get('filename') or ''
-        if filename.lower().endswith('.pdf') or mime == 'application/pdf':
+        filename = (part.get('filename') or '').strip()
+        if filename.lower().endswith('.pdf') or mime in ('application/pdf', 'application/x-pdf'):
             pdfs.append({'filename': filename, 'attachment_id': body.get('attachmentId'), 'data': body.get('data')})
         elif mime == 'text/plain' and body.get('data'):
             plain.append(decode_body(body['data']).decode('utf-8', 'replace'))
         elif mime == 'text/html' and body.get('data'):
             rich.append(decode_body(body['data']).decode('utf-8', 'replace'))
     text = clean_text('\n'.join(plain))
-    if len(text) < 40 and rich:
-        text = html_to_text('\n'.join(rich))
+    if rich:
+        html_text = html_to_text('\n'.join(rich))
+        signal_re = r'(?:rs\.?|inr|₹|total|due|debited|credited|spent|payment)'
+        has_plain_signal = bool(re.search(signal_re, text, re.I))
+        has_html_signal = bool(re.search(signal_re, html_text, re.I))
+        if len(text) < 40 or (html_text and not has_plain_signal and (has_html_signal or len(html_text) > len(text) * 2)):
+            text = html_text
     if not text:
         text = message.get('snippet', '')
     return headers, text, pdfs

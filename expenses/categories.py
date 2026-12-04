@@ -167,11 +167,13 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
 
     cats = categories_by_name(group)
     examples = _user_examples(group)
-    by_key: dict[str, list[Expense]] = {}
+    _GENERIC_KEYS = {'UNKNOWN', 'UNKNOWNMERCHANT'}
+    by_key: dict[tuple[str, str], list[Expense]] = {}
     items: list[dict[str, Any]] = []
 
     for e in eligible:
-        bucket_key = e.merchant_key or f'#{e.pk}'
+        has_real_key = bool(e.merchant_key and e.merchant_key not in _GENERIC_KEYS)
+        bucket_key = (e.merchant_key, e.direction) if has_real_key else (f'#{e.pk}', e.direction)
         if bucket_key in by_key:
             by_key[bucket_key].append(e)
             continue
@@ -195,7 +197,9 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         if name not in cats:
             continue
         lead = next(e for e in eligible if e.pk == item['id'])
-        group_rows = by_key[lead.merchant_key or f'#{lead.pk}']
+        has_real_key = bool(lead.merchant_key and lead.merchant_key not in _GENERIC_KEYS)
+        bucket_key = (lead.merchant_key, lead.direction) if has_real_key else (f'#{lead.pk}', lead.direction)
+        group_rows = by_key[bucket_key]
         target_cat = cats[name]
         for e in group_rows:
             changed = Expense.objects.filter(
@@ -215,7 +219,7 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
                 e.category_confidence = confidence
                 updated += 1
 
-        if lead.merchant_key and confidence >= 0.6:
+        if has_real_key and confidence >= 0.6:
             has_conflicting_user_choice = (
                 Expense.objects.filter(
                     group=group,

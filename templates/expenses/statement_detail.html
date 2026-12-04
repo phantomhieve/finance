@@ -211,6 +211,25 @@
   </form>
 </div>
 
+{% elif statement.status == 'FAILED' and statement.pdf_blob %}
+<div class="v-panel border-error/30 bg-error/5 mb-5 animate-up p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+  <div class="flex items-center gap-2.5">
+    <span class="w-8 h-8 rounded-lg bg-error/15 text-error flex items-center justify-center shrink-0">
+      <span class="material-symbols-outlined text-base">error</span>
+    </span>
+    <div>
+      <h2 class="font-bold text-sm text-error">PDF Line Extraction Failed</h2>
+      <p class="text-xs text-base-content/75 mt-0.5">The encrypted PDF is still saved. Retry parsing to extract line items, EMIs, and charges.</p>
+    </div>
+  </div>
+  <form method="post" action="{% url 'expenses_statement_reconcile' statement.pk %}">
+    {% csrf_token %}
+    <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 px-4 font-bold cursor-pointer gap-1.5">
+      <span class="material-symbols-outlined text-sm">refresh</span>Retry Parse &amp; Reconcile
+    </button>
+  </form>
+</div>
+
 {% elif statement.status == 'DUPLICATE' %}
 <div class="v-panel border-amber-500/25 bg-amber-500/5 mb-5 animate-up p-4">
   <div class="flex items-center gap-2">

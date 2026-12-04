@@ -47,9 +47,16 @@ _WS_RE = re.compile(r"\s+")
 
 def ai_available(task: TaskProfile | TaskType = TaskType.FAST) -> bool:
     """Check if AI is available for the given task tier via gateway or environment keys."""
+    from django.conf import settings
+
     return (
         gateway.is_available(task)
-        or bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEYS"))
+        or bool(
+            os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GEMINI_API_KEYS")
+            or getattr(settings, "GEMINI_API_KEY", "")
+            or getattr(settings, "GEMINI_API_KEYS", "")
+        )
     )
 
 
@@ -65,6 +72,7 @@ def _generate(
 ) -> T:
     """Execute structured generation with task-level tier routing and optional model override."""
     start_t = time.monotonic()
+    gateway.initialize()
     preferred_node = "gemini-cloud" if gateway.node_registry.get("gemini-cloud") else None
 
     result = gateway.generate_structured(
