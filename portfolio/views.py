@@ -519,6 +519,7 @@ def master_portfolio(request):
     }
     ctx = {
         **summary,
+        'consolidated_matrix': sorted(summary['consolidated'], key=lambda c: c['value'], reverse=True),
         'latest_insight': latest_insight,
         'can_generate_insight': can_generate,
         'insight_cooldown_days_hint': _insight_cooldown_hint(group),
