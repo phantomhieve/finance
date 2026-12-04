@@ -40,6 +40,8 @@ RSYNC_EXCLUDES=(
   --exclude 'db.sqlite3'
   --exclude '.env'
   --exclude '.env.*'
+  --exclude '.deploy-keys/'
+  --exclude 'scripts/DEPLOY.env'
   --exclude 'credentials/'
   --exclude 'portfolio/investor_profile.md'
   --exclude 'media/'

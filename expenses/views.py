@@ -30,7 +30,7 @@ from .services import (
     INVESTMENT_CATEGORY, ai_categorise_pending, all_refunds_q, available_fys, ensure_default_categories,
     fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, reconcile_refunds, shift_month,
 )
-from .statements import read_pdf, reconcile, resolve_line, retry_locked_statements, upcoming_dues
+from .statements import card_family_ids, read_pdf, reconcile, resolve_line, retry_locked_statements, upcoming_dues
 from .sync import sync_account
 
 logger = logging.getLogger(__name__)
@@ -472,7 +472,7 @@ def expenses_ai_audit(request):
         )
         return safe_redirect(request, 'expenses_home')
 
-    flagged_count = ai_audit_expenses(group, limit=60, user=request.user)
+    flagged_count = ai_audit_expenses(group, limit=60, user=request.user, hide_investments=_hides_investments(request))
     if flagged_count > 0:
         messages.warning(
             request,
@@ -669,6 +669,52 @@ def category_delete(request, pk):
     return redirect(reverse('expenses_settings') + '#categories')
 
 
+def _unlock_cache_keys(statement_pk, user_pk):
+    user_prefix = f"stmt_unlock_{statement_pk}_u_{user_pk}"
+    stmt_prefix = f"stmt_unlock_{statement_pk}"
+    return (
+        f"{user_prefix}_attempts", f"{user_prefix}_lockout",
+        f"{stmt_prefix}_attempts", f"{stmt_prefix}_lockout",
+    )
+
+
+def _unlock_lockout_remaining(statement_pk, user_pk):
+    from django.core.cache import cache
+
+    _, user_lock_key, _, stmt_lock_key = _unlock_cache_keys(statement_pk, user_pk)
+    lockout_until = max(cache.get(user_lock_key, 0), cache.get(stmt_lock_key, 0))
+    if lockout_until and time.time() < lockout_until:
+        return int(lockout_until - time.time())
+    return 0
+
+
+def _record_unlock_failure(statement_pk, user_pk):
+    """Increment failure counters for a statement unlock attempt. Returns True if newly locked."""
+    from django.core.cache import cache
+
+    user_attempt_key, user_lock_key, stmt_attempt_key, stmt_lock_key = _unlock_cache_keys(statement_pk, user_pk)
+    u_attempts = cache.get(user_attempt_key, 0) + 1
+    s_attempts = cache.get(stmt_attempt_key, 0) + 1
+    cache.set(user_attempt_key, u_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
+    cache.set(stmt_attempt_key, s_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
+    if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS or s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
+        lock_until = time.time() + _STATEMENT_LOCKOUT_SECONDS
+        if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS:
+            cache.set(user_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
+            cache.delete(user_attempt_key)
+        if s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
+            cache.set(stmt_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
+            cache.delete(stmt_attempt_key)
+        return True
+    return False
+
+
+def _clear_unlock_lockout(statement_pk, user_pk):
+    from django.core.cache import cache
+
+    cache.delete_many(list(_unlock_cache_keys(statement_pk, user_pk)))
+
+
 @_require_expenses
 @require_POST
 def source_save(request, pk=None):
@@ -678,12 +724,49 @@ def source_save(request, pk=None):
     if form.is_valid():
         saved = form.save()
         unlocked = 0
+        locked_out_remaining = 0
+        newly_locked = False
         if form.cleaned_data.get('statement_password') and saved.kind == 'CREDIT_CARD':
-            unlocked = retry_locked_statements(group, card=saved)
-            if unlocked:
-                reconcile_refunds(group)
-                ai_categorise_pending(group)
-        if unlocked:
+            family_ids = card_family_ids(saved)
+            candidate_ids = list(
+                CardStatement.objects.filter(
+                    group=group, status='NEEDS_PASSWORD', pdf_blob__isnull=False
+                )
+                .filter(Q(payment_source_id__in=family_ids) | Q(payment_source__last4=''))
+                .values_list('pk', flat=True)
+            )
+            if candidate_ids:
+                lockouts = [_unlock_lockout_remaining(sid, request.user.pk) for sid in candidate_ids]
+                if any(lockouts):
+                    locked_out_remaining = max(lockouts)
+                else:
+                    unlocked = retry_locked_statements(group, card=saved)
+                    still_locked = set(
+                        CardStatement.objects.filter(pk__in=candidate_ids, status='NEEDS_PASSWORD')
+                        .values_list('pk', flat=True)
+                    )
+                    for sid in candidate_ids:
+                        if sid in still_locked:
+                            if _record_unlock_failure(sid, request.user.pk):
+                                newly_locked = True
+                        else:
+                            _clear_unlock_lockout(sid, request.user.pk)
+                    if unlocked:
+                        reconcile_refunds(group)
+                        ai_categorise_pending(group)
+        if locked_out_remaining:
+            messages.error(
+                request,
+                f'Saved {saved.display_name}, but PDF unlock is temporarily locked. '
+                f'Try again in {locked_out_remaining // 60}m {locked_out_remaining % 60}s.',
+            )
+        elif newly_locked and not unlocked:
+            messages.error(
+                request,
+                f'Saved {saved.display_name}, but too many failed PDF password attempts occurred. '
+                f'Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.',
+            )
+        elif unlocked:
             messages.success(
                 request,
                 f'Saved {saved.display_name} and unlocked {unlocked} pending statement{"s" if unlocked != 1 else ""}.',
@@ -786,38 +869,20 @@ def statement_upload(request):
 @_require_expenses
 @require_POST
 def statement_unlock(request, pk):
-    from django.core.cache import cache
     statement = get_object_or_404(CardStatement, pk=pk, group=_group(request), status='NEEDS_PASSWORD')
-    user_prefix = f"stmt_unlock_{statement.pk}_u_{request.user.pk}"
-    stmt_prefix = f"stmt_unlock_{statement.pk}"
-    user_attempt_key, user_lock_key = f"{user_prefix}_attempts", f"{user_prefix}_lockout"
-    stmt_attempt_key, stmt_lock_key = f"{stmt_prefix}_attempts", f"{stmt_prefix}_lockout"
-
-    lockout_until = max(cache.get(user_lock_key, 0), cache.get(stmt_lock_key, 0))
-    if lockout_until and time.time() < lockout_until:
-        remaining = int(lockout_until - time.time())
+    remaining = _unlock_lockout_remaining(statement.pk, request.user.pk)
+    if remaining:
         messages.error(request, f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.')
         return redirect('expenses_statement_detail', pk=statement.pk)
 
     password = request.POST.get('password', '')
     read_pdf(statement, crypto.decrypt_bytes(statement.pdf_blob), password)
     if statement.status == 'NEEDS_PASSWORD':
-        u_attempts = cache.get(user_attempt_key, 0) + 1
-        s_attempts = cache.get(stmt_attempt_key, 0) + 1
-        cache.set(user_attempt_key, u_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
-        cache.set(stmt_attempt_key, s_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
-        if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS or s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
-            lock_until = time.time() + _STATEMENT_LOCKOUT_SECONDS
-            if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS:
-                cache.set(user_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
-                cache.delete(user_attempt_key)
-            if s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
-                cache.set(stmt_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
-                cache.delete(stmt_attempt_key)
+        if _record_unlock_failure(statement.pk, request.user.pk):
             messages.error(request, f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.')
             return redirect('expenses_statement_detail', pk=statement.pk)
     else:
-        cache.delete_many([user_attempt_key, user_lock_key, stmt_attempt_key, stmt_lock_key])
+        _clear_unlock_lockout(statement.pk, request.user.pk)
         if request.POST.get('save_password') and password and statement.payment_source_id:
             statement.payment_source.statement_password = password
             statement.payment_source.save(update_fields=['statement_password_enc'])

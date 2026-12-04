@@ -149,9 +149,22 @@ class OAuthBearerMiddleware:
         if auth_header and auth_header.lower().startswith("bearer "):
             token_string = auth_header[7:].strip()
 
-        server_host = headers.get("host") or os.environ.get("VAULT_HOST", "localhost:8000")
-        scheme = "https" if headers.get("x-forwarded-proto") == "https" else scope.get("scheme", "https")
-        base_url = f"{scheme}://{server_host}"
+        public_url = os.environ.get("VAULT_PUBLIC_URL", "").strip().rstrip("/")
+        if public_url and not any(ch in public_url for ch in ('\r', '\n', '"')):
+            base_url = public_url
+        else:
+            from django.conf import settings
+            from django.http.request import split_domain_port, validate_host
+
+            raw_host = (headers.get("host") or "").strip()
+            fallback_host = os.environ.get("VAULT_HOST", "localhost:8000").strip()
+            server_host = fallback_host
+            if raw_host and not any(ch in raw_host for ch in ('\r', '\n', '"', ' ', '/')):
+                domain, _ = split_domain_port(raw_host)
+                if settings.DEBUG or (domain and validate_host(domain, settings.ALLOWED_HOSTS)):
+                    server_host = raw_host
+            scheme = "https" if headers.get("x-forwarded-proto") == "https" else scope.get("scheme", "https")
+            base_url = f"{scheme}://{server_host}"
 
         if not token_string:
             response = Response(

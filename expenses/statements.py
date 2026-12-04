@@ -25,7 +25,7 @@ from django.db import transaction
 from django.db.models import Q
 
 from . import ai, crypto
-from .models import CardStatement, Expense, PaymentSource, StatementLine
+from .models import CardStatement, Expense, ExpenseCategory, PaymentSource, StatementLine
 from .parsing import (
     ParsedLine, ParsedTransaction, normalize_merchant, parse_date, parse_emi_details,
     parse_statement_lines, parse_statement_summary, to_decimal,
@@ -891,9 +891,7 @@ def auto_track_statement_payments(group, since_days=60):
     if not statements:
         return
 
-    from .categories import categories_by_name
-    cats = categories_by_name(group)
-    cc_payment_cat = cats.get('Credit Card Payment')
+    cc_payment_cat = ExpenseCategory.objects.filter(group=group, name='Credit Card Payment').first()
 
     today_date = datetime.date.today()
     for st in statements:

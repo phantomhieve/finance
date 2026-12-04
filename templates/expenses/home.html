@@ -631,7 +631,7 @@
               <div class="text-right shrink-0 flex items-center gap-1">
                 <span class="text-xs font-bold tabular-nums text-purple-300">{{ loan.monthly_amount|inr }}<span class="text-xs font-normal text-base-content/60">/mo</span></span>
                 <button type="button" class="v-icon-btn btn btn-ghost btn-xs btn-square !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/50 hover:text-purple-300 cursor-pointer"
-                        onclick="openEmiTenureModal('{{ loan.ref }}', '{{ loan.item_id|default:'' }}', '{{ loan.current_or_last_num|default:'' }}', '{{ loan.total_installments|default:'' }}')"
+                        onclick="openEmiTenureModal('{{ loan.ref|escapejs }}', '{{ loan.item_id|default:'' }}', '{{ loan.current_or_last_num|default:'' }}', '{{ loan.total_installments|default:'' }}')"
                         aria-label="Edit tenure for Loan {{ loan.ref }}"
                         title="Edit tenure for Loan ••{{ loan.ref }}">
                   <span class="material-symbols-outlined text-sm">edit</span>

@@ -8,7 +8,7 @@
 <div class="v-page-header">
   <div>
     <div class="flex items-center gap-2 mb-1.5">
-      <a href="{% if request.GET.next %}{{ request.GET.next }}{% else %}{% url 'jewellery_dashboard' %}{% endif %}" class="v-btn v-btn-ghost v-btn-sm -ml-2 text-base-content/60 hover:text-base-content">
+      <a href="{{ back_url }}" class="v-btn v-btn-ghost v-btn-sm -ml-2 text-base-content/60 hover:text-base-content">
         <span class="material-symbols-outlined text-base">arrow_back</span>Back to Collection
       </a>
     </div>
