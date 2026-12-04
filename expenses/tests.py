@@ -2500,4 +2500,63 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertIn('32,450.00', body)
         self.assertIn('8066', body)
 
+    def test_source_save_enforces_statement_unlock_lockout(self):
+        from django.core.cache import cache
+        from . import crypto
+        from .views import _MAX_STATEMENT_UNLOCK_ATTEMPTS
+
+        cache.clear()
+        self.client.force_login(self.user)
+        card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='4321',
+        )
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='NEEDS_PASSWORD',
+            pdf_blob=crypto.encrypt_bytes(b'%PDF-1.4 locked'),
+        )
+        url = reverse('expenses_source_edit', args=[card.pk])
+        with mock.patch('expenses.views.retry_locked_statements', return_value=0) as retry_mock:
+            for i in range(_MAX_STATEMENT_UNLOCK_ATTEMPTS):
+                resp = self.client.post(url, {
+                    'kind': 'CREDIT_CARD', 'institution': 'HDFC Bank', 'last4': '4321',
+                    'statement_password': f'wrong{i}',
+                })
+                self.assertEqual(resp.status_code, 302)
+            self.assertEqual(retry_mock.call_count, _MAX_STATEMENT_UNLOCK_ATTEMPTS)
+
+            # Next attempt must be blocked without invoking retry_locked_statements
+            resp = self.client.post(url, {
+                'kind': 'CREDIT_CARD', 'institution': 'HDFC Bank', 'last4': '4321',
+                'statement_password': 'wrong_again',
+            }, follow=True)
+            self.assertEqual(retry_mock.call_count, _MAX_STATEMENT_UNLOCK_ATTEMPTS)
+            self.assertContains(resp, 'temporarily locked')
+        cache.clear()
+        st.delete()
+
+    def test_ai_audit_expenses_hides_investments_when_requested(self):
+        from .anomaly import ai_audit_expenses
+
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        inv_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('50000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 10), merchant='Zerodha', category=inv_cat,
+        )
+        food_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 11), merchant='Swiggy', category=food_cat,
+        )
+        seen_ids = []
+
+        def fake_detect(expenses, group=None):
+            seen_ids.extend(e.pk for e in expenses)
+            return {}
+
+        with mock.patch('expenses.anomaly.ai_detect_anomalies_for_expenses', side_effect=fake_detect):
+            ai_audit_expenses(self.group, limit=10, user=self.user, hide_investments=True)
+        self.assertIn(food_exp.pk, seen_ids)
+        self.assertNotIn(inv_exp.pk, seen_ids)
+
+
 

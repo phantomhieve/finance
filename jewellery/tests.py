@@ -453,4 +453,22 @@ class JewelleryEdgeCasesAndValuationTests(TestCase):
         )
         self.assertTrue(JewelleryItem.objects.filter(pk=other_item.pk).exists())
 
+    def test_detail_back_url_blocks_javascript_and_external_next(self):
+        item = JewelleryItem.objects.create(
+            group=self.group, category='RING', metal_type='GOLD',
+            purity='22k', weight_grams=Decimal('5.00'), location='HOME_SAFE',
+        )
+        dashboard_url = reverse('jewellery_dashboard')
+        for evil in ('javascript:alert(1)', 'https://evil.example/phish', '//evil.example/phish'):
+            resp = self.client.get(reverse('jewellery_detail', kwargs={'pk': item.pk}), {'next': evil})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.context['back_url'], dashboard_url)
+            self.assertNotContains(resp, f'href="{evil}"')
+
+        valid_next = f'{dashboard_url}?metal=GOLD'
+        resp_ok = self.client.get(reverse('jewellery_detail', kwargs={'pk': item.pk}), {'next': valid_next})
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.context['back_url'], valid_next)
+
+
 

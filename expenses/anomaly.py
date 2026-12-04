@@ -295,17 +295,23 @@ def ai_audit_expenses(
     group: AccountGroup,
     limit: int = 60,
     user: User | None = None,
+    hide_investments: bool = False,
 ) -> int:
     """Run an on-demand AI forensic audit of recent debit transactions for a household group.
 
     Records the audit execution in ExpenseAuditRun for auditing and weekly rate-limiting guardrails.
     Returns the count of flagged anomalous expenses.
     """
-    recent = list(
+    from .analytics import INVESTMENT_CATEGORY
+
+    qs = (
         Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
         .select_related('category', 'payment_source')
-        .order_by('-txn_date')[:limit]
+        .order_by('-txn_date')
     )
+    if hide_investments:
+        qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
+    recent = list(qs[:limit])
     flagged_map = ai_detect_anomalies_for_expenses(recent, group=group)
     ExpenseAuditRun.objects.create(
         group=group,

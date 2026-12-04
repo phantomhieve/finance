@@ -343,4 +343,68 @@ class MCPServerToolsAndResourcesTests(TestCase):
         self.assertTrue(res_cross.startswith("Error:"))
         self.assertTrue(Note.objects.filter(pk=other_note.pk).exists())
 
+    def test_dcr_permission_rate_limit_and_client_cap(self):
+        from django.core.cache import cache
+        from django.test import RequestFactory, override_settings
+        from mcp_server.oauth import AuthorizationCodeOnlyDCRPermission
+
+        cache.clear()
+        rf = RequestFactory()
+        perm = AuthorizationCodeOnlyDCRPermission()
+        body = json.dumps({'grant_types': ['authorization_code']}).encode()
+
+        with override_settings(MCP_DCR_MAX_PER_HOUR=2, MCP_DCR_MAX_CLIENTS=50):
+            req1 = rf.post('/o/register/', data=body, content_type='application/json', REMOTE_ADDR='198.51.100.7')
+            req2 = rf.post('/o/register/', data=body, content_type='application/json', REMOTE_ADDR='198.51.100.7')
+            req3 = rf.post('/o/register/', data=body, content_type='application/json', REMOTE_ADDR='198.51.100.7')
+            self.assertTrue(perm.has_permission(req1))
+            self.assertTrue(perm.has_permission(req2))
+            self.assertFalse(perm.has_permission(req3))
+
+        cache.clear()
+        from oauth2_provider.models import get_application_model
+        AppModel = get_application_model()
+        AppModel.objects.create(
+            name='Existing MCP Client',
+            client_type=AppModel.CLIENT_PUBLIC,
+            authorization_grant_type=AppModel.GRANT_AUTHORIZATION_CODE,
+            redirect_uris='https://client.example/cb',
+        )
+        with override_settings(MCP_DCR_MAX_PER_HOUR=10, MCP_DCR_MAX_CLIENTS=1):
+            req_cap = rf.post('/o/register/', data=body, content_type='application/json', REMOTE_ADDR='198.51.100.8')
+            self.assertFalse(perm.has_permission(req_cap))
+        cache.clear()
+
+    def test_bearer_middleware_does_not_echo_untrusted_host_header(self):
+        from django.test import override_settings
+        from mcp_server.middleware import OAuthBearerMiddleware
+
+        async def dummy_app(scope, receive, send):
+            pass
+
+        mw = OAuthBearerMiddleware(dummy_app)
+        captured = {}
+
+        async def send(msg):
+            if msg['type'] == 'http.response.start':
+                captured['status'] = msg['status']
+                captured['headers'] = {k.decode().lower(): v.decode() for k, v in msg['headers']}
+
+        async def receive():
+            return {'type': 'http.request', 'body': b'', 'more_body': False}
+
+        scope = {
+            'type': 'http',
+            'method': 'POST',
+            'scheme': 'https',
+            'headers': [(b'host', b'evil.example.com')],
+        }
+        with override_settings(DEBUG=False, ALLOWED_HOSTS=['finance.phantomhive.in']):
+            with mock.patch.dict('os.environ', {'VAULT_PUBLIC_URL': '', 'VAULT_HOST': 'finance.phantomhive.in'}):
+                async_to_sync(mw)(scope, receive, send)
+        self.assertEqual(captured['status'], 401)
+        self.assertNotIn('evil.example.com', captured['headers']['www-authenticate'])
+        self.assertIn('finance.phantomhive.in', captured['headers']['www-authenticate'])
+
+
 

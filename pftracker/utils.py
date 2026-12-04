@@ -12,15 +12,15 @@ from typing import Any
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.http import HttpRequest, HttpResponseRedirect
-from django.shortcuts import redirect
+from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 
 ZERO: Decimal = Decimal('0')
 ROUND2: Decimal = Decimal('0.01')
 
 
-def safe_redirect(request: HttpRequest, fallback: str = 'dashboard') -> HttpResponseRedirect:
-    """Redirect to the `next` POST/GET param only if it's a safe, same-host URL."""
+def safe_next_url(request: HttpRequest, fallback: str = 'dashboard') -> str:
+    """Return a validated same-host URL from `next` (POST/GET), or a safe fallback URL."""
     target = (request.POST.get('next') or request.GET.get('next', '') or '').strip()
     allowed_hosts = {request.get_host()}
     require_https = request.is_secure()
@@ -35,23 +35,29 @@ def safe_redirect(request: HttpRequest, fallback: str = 'dashboard') -> HttpResp
             target, allowed_hosts=allowed_hosts, require_https=require_https
         )
     ):
-        return HttpResponseRedirect(target)
+        return target
     if (
         fallback
         and isinstance(fallback, str)
+        and not any(ch in fallback for ch in ('\r', '\n', '\x00', '\\'))
         and fallback.startswith(('http://', 'https://', '/'))
         and not fallback.startswith('//')
         and url_has_allowed_host_and_scheme(
             fallback, allowed_hosts=allowed_hosts, require_https=require_https
         )
     ):
-        return HttpResponseRedirect(fallback)
+        return fallback
     if fallback and isinstance(fallback, str) and not fallback.startswith(('/', 'http://', 'https://', '//', '\\')):
         try:
-            return redirect(fallback)
+            return reverse(fallback)
         except Exception:
             pass
-    return redirect('dashboard')
+    return reverse('dashboard')
+
+
+def safe_redirect(request: HttpRequest, fallback: str = 'dashboard') -> HttpResponseRedirect:
+    """Redirect to the `next` POST/GET param only if it's a safe, same-host URL."""
+    return HttpResponseRedirect(safe_next_url(request, fallback))
 
 
 def feature_enabled(user: Any, feature_name: str) -> bool:

@@ -8,7 +8,7 @@ from django.views.decorators.http import require_POST
 from django.contrib import messages
 from django.http import FileResponse, Http404, JsonResponse, HttpResponseForbidden, HttpResponseNotModified
 
-from pftracker.utils import safe_redirect
+from pftracker.utils import safe_next_url, safe_redirect
 from portfolio.views import _require_jewellery, _user_group
 from .models import JewelleryItem
 from .forms import JewelleryItemForm
@@ -162,6 +162,7 @@ def detail_item(request, pk):
         'is_primary': getattr(request.user, 'is_primary', False),
         'gold_rate': rates.get('GOLD', Decimal('0.00')),
         'silver_rate': rates.get('SILVER', Decimal('0.00')),
+        'back_url': safe_next_url(request, 'jewellery_dashboard'),
     }
     return render(request, 'jewellery/detail.html', context)
 

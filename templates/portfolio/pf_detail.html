@@ -290,7 +290,7 @@ var existingPfMap = {
   '{{ r.account_name|lower|escapejs }}_{{ r.fy_year }}': {
     contrib: '{{ r.contribution }}',
     interest: '{{ r.interest }}',
-    label: '{{ r.fy_label }}'
+    label: '{{ r.fy_label|escapejs }}'
   },
   {% endfor %}
 };
@@ -312,7 +312,7 @@ function checkPfExistingEntry() {
 
   if (existingPfMap && existingPfMap[key]) {
     var rec = existingPfMap[key];
-    alertText.innerHTML = '<strong>' + rec.label + '</strong> already exists for this member. Saving will <strong>add</strong> the new amounts to the existing total (currently Contrib: ₹' + Number(rec.contrib).toLocaleString('en-IN') + ', Interest: ₹' + Number(rec.interest).toLocaleString('en-IN') + ').';
+    alertText.innerHTML = '<strong>' + escapeHtml(rec.label) + '</strong> already exists for this member. Saving will <strong>add</strong> the new amounts to the existing total (currently Contrib: ₹' + Number(rec.contrib).toLocaleString('en-IN') + ', Interest: ₹' + Number(rec.interest).toLocaleString('en-IN') + ').';
     alertEl.classList.remove('hidden');
   } else {
     alertEl.classList.add('hidden');
@@ -356,7 +356,7 @@ document.addEventListener('click', function(e) {
 
   var titleEl = document.getElementById('pfModalTitle');
   if (titleEl) {
-    titleEl.innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> Edit PF Entry &middot; ' + fyLabel;
+    titleEl.innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> Edit PF Entry &middot; ' + escapeHtml(fyLabel);
   }
   document.getElementById('pfAccountName').value = member;
   document.getElementById('pfOrigMember').value = member;
