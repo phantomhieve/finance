@@ -697,6 +697,24 @@ class ExcludeRealEstateToggleTests(TestCase):
         self.assertTrue(self.client.get('/portfolio/').context['exclude_re'])
         self.assertFalse(self.client.get('/portfolio/?ex_re=0').context['exclude_re'])
 
+    def test_allocation_matrix_consolidated_toggle(self):
+        resp = self.client.get('/portfolio/?ex_re=0')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'id="allocMatrixDetailed"')
+        self.assertContains(resp, 'id="allocMatrixConsolidated"')
+        self.assertContains(resp, 'id="allocMatrixDetailedBtn"')
+        self.assertContains(resp, 'id="allocMatrixConsolidatedBtn"')
+        self.assertContains(resp, 'Consolidated Asset Class')
+        matrix = resp.context['consolidated_matrix']
+        self.assertEqual(sum(c['value'] for c in matrix), resp.context['total_value'])
+        # Sorted descending by valuation
+        vals = [c['value'] for c in matrix]
+        self.assertEqual(vals, sorted(vals, reverse=True))
+        self.assertIn('Real Estate', [c['name'] for c in matrix])
+        # Respects ex_re=1 toggle
+        resp_ex = self.client.get('/portfolio/?ex_re=1')
+        self.assertNotIn('Real Estate', [c['name'] for c in resp_ex.context['consolidated_matrix']])
+
     def test_toggle_rebases_goals_roadmap(self):
         from portfolio.models import FinancialGoal
         from portfolio.services import fy_start_year

@@ -9,6 +9,7 @@
     <h1 class="v-title">Expenses</h1>
     {# Integrated Month Switcher Pill #}
     <div class="exp-month-switch inline-flex items-center gap-1 px-1.5 py-1 rounded-xl bg-base-200/80 border border-base-content/10 shadow-xs">
+      {% if not is_custom_range %}
       <a href="?m={{ prev_month }}" class="v-icon-btn btn btn-ghost btn-xs btn-square rounded-lg !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/75 hover:text-base-content" aria-label="Previous month" title="Previous month">
         <span class="material-symbols-outlined text-lg">chevron_left</span>
       </a>
@@ -22,6 +23,21 @@
         <span class="material-symbols-outlined text-lg">chevron_right</span>
       </span>
       {% endif %}
+      {% else %}
+      <span class="material-symbols-outlined text-base text-primary pl-1.5" aria-hidden="true">date_range</span>
+      <span class="exp-month-label text-xs sm:text-sm font-bold px-1.5 tabular-nums whitespace-nowrap">{{ summary.label }}</span>
+      {% endif %}
+      <div class="w-px h-4 bg-base-content/15 mx-0.5"></div>
+      <button type="button"
+              id="expDateRangeToggleBtn"
+              onclick="toggleExpDateRange()"
+              aria-expanded="{% if is_custom_range %}true{% else %}false{% endif %}"
+              aria-controls="expDateRangeBar"
+              class="btn btn-ghost btn-xs px-2 !min-h-11 lg:!min-h-8 text-xs font-semibold gap-1 rounded-lg cursor-pointer {% if is_custom_range %}text-primary bg-primary/10{% else %}text-base-content/75 hover:text-base-content{% endif %}"
+              title="Filter by custom date range">
+        <span class="material-symbols-outlined text-sm">date_range</span>
+        <span class="hidden sm:inline">Range</span>
+      </button>
       {% if not is_current_month %}
       <div class="w-px h-4 bg-base-content/15 mx-0.5"></div>
       <a href="{% url 'expenses_home' %}" class="btn btn-ghost btn-xs px-2.5 !min-h-11 lg:!min-h-8 text-xs font-semibold gap-1 text-primary hover:bg-primary/10 rounded-lg">
@@ -61,10 +77,14 @@
   {# Left Lead Cell: Net Spend Big Number + Horizon Bar #}
   <div class="v-lead-cell">
     <div class="v-lead-label">
-      <span>Net Monthly Spend · {{ summary.label }}</span>
+      <span>{% if is_custom_range %}Net Spend{% else %}Net Monthly Spend{% endif %} · {{ summary.label }}</span>
       {% if pace %}
       <span class="text-xs font-semibold text-base-content/60 tabular-nums px-2 py-0.5 rounded-full bg-base-content/5 border border-base-content/10">
         Day {{ pace.day }} of {{ pace.days }}
+      </span>
+      {% elif is_custom_range %}
+      <span class="text-xs font-semibold text-primary tabular-nums px-2 py-0.5 rounded-full bg-primary/10 border border-primary/20">
+        {{ summary.days }} day{{ summary.days|pluralize }}
       </span>
       {% endif %}
     </div>
@@ -128,7 +148,7 @@
     <div class="v-stat-cell">
       <div class="v-stat-label">Transactions</div>
       <div class="v-stat-value text-base-content tabular-nums">{{ summary.count }} <span class="text-xs font-normal text-base-content/60">txns</span></div>
-      <div class="v-stat-sub text-base-content/60">Across {{ summary.start|date:"M Y" }}</div>
+      <div class="v-stat-sub text-base-content/60">{% if is_custom_range %}Across {{ summary.days }} day{{ summary.days|pluralize }}{% else %}Across {{ summary.start|date:"M Y" }}{% endif %}</div>
     </div>
 
     <div class="v-stat-cell">
@@ -159,7 +179,7 @@
     </div>
 
     {# Monthly Spend Velocity & Cumulative Pace Chart Span #}
-    {% if summary.total or summary.prev_total %}
+    {% if summary.daily and summary.total or summary.daily and summary.prev_total %}
     <div class="col-span-full p-3 sm:p-3.5 bg-[var(--v-sheet)] flex flex-col gap-2">
       <div class="flex items-center justify-between gap-2 text-xs font-semibold text-base-content/80">
         <span class="flex items-center gap-1.5 truncate">
@@ -167,8 +187,8 @@
           <span class="truncate tabular-nums">Spend Velocity · {{ summary.per_day|inr }}/d</span>
         </span>
         <div class="flex items-center gap-3 text-xs text-base-content/60 shrink-0">
-          <span class="flex items-center gap-1"><span class="inline-block w-2.5 h-[3px] rounded bg-orange-400"></span>{{ summary.start|date:"M" }}</span>
-          <span class="flex items-center gap-1"><span class="inline-block w-2.5 border-t border-dashed border-base-content/50"></span>{{ summary.prev_label|slice:":3" }}</span>
+          <span class="flex items-center gap-1"><span class="inline-block w-2.5 h-[3px] rounded bg-orange-400"></span>{% if is_custom_range %}Selected{% else %}{{ summary.start|date:"M" }}{% endif %}</span>
+          <span class="flex items-center gap-1"><span class="inline-block w-2.5 border-t border-dashed border-base-content/50"></span>{% if is_custom_range %}{{ summary.prev_label }}{% else %}{{ summary.prev_label|slice:":3" }}{% endif %}</span>
         </div>
       </div>
 
@@ -258,8 +278,45 @@
 
       {# Pinned Search & Filter Bar #}
       <div class="p-3.5 border-b border-base-content/10 bg-base-200/90 backdrop-blur-md flex flex-col items-stretch gap-2.5 shrink-0 w-full max-w-full min-w-0 z-10">
+        {# Collapsible Custom Date Range Picker #}
+        <form method="get" id="expDateRangeBar"
+              class="{% if not is_custom_range %}hidden {% endif %}flex flex-wrap items-center gap-2 pb-2.5 border-b border-[var(--v-hairline)]">
+          {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
+          {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
+          {% if f_source %}<input type="hidden" name="source" value="{{ f_source }}">{% endif %}
+          {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
+          {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
+          {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
+          {% if f_query %}<input type="hidden" name="q" value="{{ f_query }}">{% endif %}
+          <label class="flex items-center gap-1.5 text-xs text-base-content/70">
+            <span class="font-semibold">From</span>
+            <input type="date" name="from" value="{{ f_from }}" required aria-label="Start date"
+                   class="v-input input input-sm bg-base-100 border border-[var(--v-hairline-strong)] rounded-lg text-xs tabular-nums min-h-10 lg:min-h-8">
+          </label>
+          <label class="flex items-center gap-1.5 text-xs text-base-content/70">
+            <span class="font-semibold">To</span>
+            <input type="date" name="to" value="{{ f_to }}" required aria-label="End date"
+                   class="v-input input input-sm bg-base-100 border border-[var(--v-hairline-strong)] rounded-lg text-xs tabular-nums min-h-10 lg:min-h-8">
+          </label>
+          <button type="submit" class="v-btn v-btn-primary v-btn-sm !min-h-10 lg:!min-h-8">Apply</button>
+          <div class="flex items-center gap-1 ml-auto flex-wrap">
+            <a href="?from={{ preset_7d_from }}&to={{ today_iso }}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">7D</a>
+            <a href="?from={{ preset_30d_from }}&to={{ today_iso }}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">30D</a>
+            {% if is_custom_range %}
+            <a href="?m={{ month_param }}" class="btn btn-ghost btn-xs !min-h-9 lg:!min-h-7 px-2 text-error/85 hover:text-error gap-0.5 rounded-lg">
+              <span class="material-symbols-outlined text-sm">close</span>Month View
+            </a>
+            {% endif %}
+          </div>
+        </form>
+
         <form method="get" id="expFilterForm" class="w-full min-w-0">
+          {% if is_custom_range %}
+          <input type="hidden" name="from" value="{{ f_from }}">
+          <input type="hidden" name="to" value="{{ f_to }}">
+          {% else %}
           <input type="hidden" name="m" value="{{ month_param }}">
+          {% endif %}
           {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
           {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
           <div class="relative">
@@ -273,28 +330,28 @@
         </form>
 
         <div class="v-pill-rail flex gap-1.5 overflow-x-auto scrollbar-hide py-0.5 pr-4 !w-full !max-w-full min-w-0 touch-pan-x">
-          <a href="?m={{ month_param }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if not is_filtered %}is-active{% endif %}">All</a>
-          <a href="?m={{ month_param }}&flagged=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_flagged %}is-active{% endif %}">
+          <a href="?{{ period_query }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if not is_filtered %}is-active{% endif %}">All</a>
+          <a href="?{{ period_query }}&flagged=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_flagged %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-warning">flag</span>Flagged{% if open_flags %} · <span class="tabular-nums">{{ open_flags }}</span>{% endif %}
           </a>
-          <a href="?m={{ month_param }}&refunds=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_refunds %}is-active{% endif %}">
+          <a href="?{{ period_query }}&refunds=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_refunds %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-emerald-400">replay</span>Refunds{% if summary.refund_count %} · <span class="tabular-nums">{{ summary.refund_count }}</span>{% endif %}
           </a>
-          <a href="?m={{ month_param }}&emis=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_emis %}is-active{% endif %}">
+          <a href="?{{ period_query }}&emis=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_emis %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-purple-400">event_repeat</span>EMIs{% if summary.emi_count %} · <span class="tabular-nums">{{ summary.emi_count }}</span>{% endif %}
           </a>
-          <a href="?m={{ month_param }}&source=EMAIL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'EMAIL' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=EMAIL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'EMAIL' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">mail</span>Email
           </a>
-          <a href="?m={{ month_param }}&source=STATEMENT" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'STATEMENT' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=STATEMENT" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'STATEMENT' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">request_quote</span>Statement
           </a>
-          <a href="?m={{ month_param }}&source=MANUAL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'MANUAL' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=MANUAL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'MANUAL' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">edit</span>Manual
           </a>
           {% if members|length > 1 %}
             {% for m in members %}
-            <a href="?m={{ month_param }}&member={{ m.pk }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_member == m.pk|stringformat:'s' %}is-active{% endif %}">
+            <a href="?{{ period_query }}&member={{ m.pk }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_member == m.pk|stringformat:'s' %}is-active{% endif %}">
               <span class="material-symbols-outlined text-xs">person</span>{{ m.first_name|default:m.username }}
             </a>
             {% endfor %}
@@ -313,7 +370,7 @@
               {% endif %}
             {% endif %}
           </div>
-          <a href="?m={{ month_param }}" class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-error/85 hover:text-error gap-1 cursor-pointer rounded-lg">
+          <a href="?{{ period_query }}" class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-error/85 hover:text-error gap-1 cursor-pointer rounded-lg">
             <span class="material-symbols-outlined text-sm">close</span>Clear filters
           </a>
         </div>
@@ -438,7 +495,7 @@
           <p class="text-xs opacity-60 max-w-xs">{% if is_filtered %}Try clearing your active search or filter chips to view all entries in {{ summary.label }}.{% elif accounts %}Incoming bank and card alert emails sync automatically.{% else %}Connect Gmail in settings to auto-import statements and alerts.{% endif %}</p>
           <div class="flex items-center gap-2 mt-1">
             {% if is_filtered %}
-            <a href="?m={{ month_param }}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 gap-1.5">
+            <a href="?{{ period_query }}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 gap-1.5">
               <span class="material-symbols-outlined text-base">filter_alt_off</span>Clear filters
             </a>
             {% endif %}
@@ -466,7 +523,7 @@
           Category Distribution
         </h2>
         {% if summary.uncategorised %}
-        <a href="?m={{ month_param }}&cat=none" class="inline-flex items-center !min-h-11 lg:!min-h-7 px-2.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/25 cursor-pointer hover:bg-amber-500/25 tabular-nums">
+        <a href="?{{ period_query }}&cat=none" class="inline-flex items-center !min-h-11 lg:!min-h-7 px-2.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/25 cursor-pointer hover:bg-amber-500/25 tabular-nums">
           {{ summary.uncategorised }} unfiled
         </a>
         {% endif %}
@@ -475,7 +532,7 @@
       <div class="divide-y divide-[var(--v-hairline-subtle)]">
         {% for c in summary.categories %}
           {% if forloop.counter <= 6 %}
-          <a href="?m={{ month_param }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
+          <a href="?{{ period_query }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
              class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5 {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
             <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.25rem;height:2.25rem;border-radius:.75rem">
               <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
@@ -502,7 +559,7 @@
         <div id="expMoreCategories" class="divide-y divide-[var(--v-hairline-subtle)] hidden">
           {% for c in summary.categories %}
             {% if forloop.counter > 6 %}
-            <a href="?m={{ month_param }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
+            <a href="?{{ period_query }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
                class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5 {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
               <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.25rem;height:2.25rem;border-radius:.75rem">
                 <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
@@ -619,11 +676,17 @@
                       <span class="text-xs font-semibold text-purple-300 tabular-nums">{{ loan.status_badge }}</span>
                     {% elif loan.total_installments and loan.current_or_last_num %}
                       <span class="text-xs font-semibold text-purple-300 tabular-nums">Installment #{{ loan.current_or_last_num }} of {{ loan.total_installments }}</span>
+                    {% elif loan.tenure_unknown %}
+                      <button type="button"
+                              onclick="openEmiTenureModal('{{ loan.ref|escapejs }}', '{{ loan.item_id|default:'' }}', '{{ loan.current_or_last_num|default:'' }}', '')"
+                              class="text-xs font-semibold text-amber-300 hover:underline tabular-nums cursor-pointer bg-transparent border-0 p-0">
+                        {% if loan.last_num %}Installment #{{ loan.last_num }} · {% endif %}Set tenure
+                      </button>
                     {% endif %}
                   </div>
                   <span class="text-xs text-base-content/60 block truncate tabular-nums">
                     {% if loan.payment_source %}{{ loan.payment_source.short_name }} · {% endif %}
-                    {% if loan.is_paid %}Paid on {{ loan.status_date|date:"j M" }}{% elif loan.is_due %}Due {{ loan.status_date|date:"j M" }}{% endif %}
+                    {% if loan.is_paid %}Paid on {{ loan.status_date|date:"j M" }}{% elif loan.is_due %}Due {{ loan.status_date|date:"j M" }}{% elif loan.tenure_unknown and loan.last_date %}Last paid {{ loan.last_date|date:"j M" }} · Set tenure to project{% endif %}
                   </span>
                 </div>
               </div>
@@ -698,7 +761,7 @@
 
         {# Most visited #}
         {% if summary.frequent %}{% with m=summary.frequent %}
-        <a href="?m={{ month_param }}&q={{ m.merchant|urlencode }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
+        <a href="?{{ period_query }}&q={{ m.merchant|urlencode }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-7 h-7 rounded-lg bg-sky-400/15 text-sky-400 flex items-center justify-center shrink-0">
               <span class="material-symbols-outlined text-sm">storefront</span>
@@ -714,7 +777,7 @@
 
         {# Rising category #}
         {% if summary.riser %}
-        <a href="?m={{ month_param }}&cat={{ summary.riser.id|default:'none' }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
+        <a href="?{{ period_query }}&cat={{ summary.riser.id|default:'none' }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-7 h-7 rounded-lg bg-amber-400/15 text-amber-400 flex items-center justify-center shrink-0">
               <span class="material-symbols-outlined text-sm">trending_up</span>
@@ -903,6 +966,22 @@ function toggleMoreCategories() {
   var isHidden = el.classList.toggle('hidden');
   icon.textContent = isHidden ? 'expand_more' : 'expand_less';
   txt.textContent = isHidden ? txt.dataset.collapsed : txt.dataset.expanded;
+}
+
+function toggleExpDateRange() {
+  var bar = document.getElementById('expDateRangeBar');
+  var btn = document.getElementById('expDateRangeToggleBtn');
+  if (!bar) return;
+  var nowHidden = bar.classList.toggle('hidden');
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(!nowHidden));
+    btn.classList.toggle('text-primary', !nowHidden);
+    btn.classList.toggle('bg-primary/10', !nowHidden);
+  }
+  if (!nowHidden) {
+    var fromInp = bar.querySelector('input[name="from"]');
+    if (fromInp) fromInp.focus();
+  }
 }
 
 function switchExpMobileTab(tab) {

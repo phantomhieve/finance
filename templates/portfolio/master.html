@@ -185,80 +185,169 @@
     {# Left 7 cols: Asset Class Allocation Matrix #}
     <div class="lg:col-span-7 flex">
       <section class="v-panel v-panel-fill w-full" aria-label="Asset Class Allocation Matrix">
-        <div class="v-panel-header">
+        <div class="v-panel-header flex-wrap gap-2">
           <div class="flex items-center gap-2 min-w-0">
             <span class="material-symbols-outlined text-base text-indigo-400">table_chart</span>
             <h2 class="v-panel-title">Asset Class Allocation Matrix</h2>
           </div>
-          <span class="text-xs text-base-content/55 tabular-nums">Net Worth: <strong class="text-base-content">{{ total_value|inr }}</strong></span>
+          <div class="flex items-center gap-2.5 shrink-0">
+            <div class="inline-flex items-center bg-base-300/60 p-0.5 rounded-lg border border-base-content/10 text-xs font-semibold gap-0.5"
+                 role="tablist" aria-label="Allocation matrix view">
+              <button type="button" role="tab" aria-selected="true" id="allocMatrixDetailedBtn"
+                      onclick="setAllocMatrixMode('detailed')"
+                      class="px-2.5 py-1 rounded-md transition-all bg-base-100 text-primary shadow-xs font-bold cursor-pointer">
+                Detailed
+              </button>
+              <button type="button" role="tab" aria-selected="false" id="allocMatrixConsolidatedBtn"
+                      onclick="setAllocMatrixMode('consolidated')"
+                      class="px-2.5 py-1 rounded-md transition-all text-base-content/65 hover:text-base-content cursor-pointer">
+                Consolidated
+              </button>
+            </div>
+            <span class="text-xs text-base-content/55 tabular-nums hidden sm:inline">Net Worth: <strong class="text-base-content">{{ total_value|inr }}</strong></span>
+          </div>
         </div>
 
         <div class="v-panel-body p-0 flex-1 flex flex-col justify-between">
-          {# High-Density Desktop Table #}
-          <div class="hidden sm:block v-panel-table overflow-x-auto">
-            <table class="v-table">
-              <thead>
-                <tr>
-                  <th>Asset Class</th>
-                  <th class="v-num">Current Valuation</th>
-                  <th class="v-num">Allocation</th>
-                  <th class="text-right">Domain</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for a in assets %}
-                <tr>
-                  <td>
-                    <div class="flex items-center gap-2">
-                      <span class="material-symbols-outlined text-base text-base-content/50">{{ a.icon }}</span>
-                      <span class="font-semibold text-xs text-base-content">{{ a.name }}</span>
-                    </div>
-                  </td>
-                  <td class="v-num text-xs font-bold text-base-content">{{ a.value|inr }}</td>
-                  <td class="v-num">
-                    <span class="v-delta v-delta-neutral text-xs font-semibold tabular-nums">{{ a.pct }}%</span>
-                  </td>
-                  <td class="text-right">
-                    <a href="#{% if a.name == 'Real Estate' or a.name == 'Gold' or a.name == 'Silver' or a.name == 'Crypto' %}alternates{% elif a.name == 'EPF' or a.name == 'PF' or a.name == 'Bonds' or a.name == 'NPS' %}debt{% elif a.name == 'Cash' or a.name == 'FD' %}liquidity{% else %}equity{% endif %}"
-                       class="v-btn v-btn-ghost v-btn-xs text-primary">
-                      Inspect <span class="material-symbols-outlined text-xs">arrow_downward</span>
-                    </a>
-                  </td>
-                </tr>
-                {% endfor %}
-              </tbody>
-              <tfoot>
-                <tr class="total-row border-t-2 border-[var(--v-hairline)] font-bold">
-                  <td class="text-xs text-base-content">Total Portfolio Net Worth</td>
-                  <td class="v-num text-xs text-base-content">{{ total_value|inr }}</td>
-                  <td class="v-num text-xs text-base-content">100.0%</td>
-                  <td></td>
-                </tr>
-              </tfoot>
-            </table>
+          {# Detailed View #}
+          <div id="allocMatrixDetailed">
+            {# High-Density Desktop Table #}
+            <div class="hidden sm:block v-panel-table overflow-x-auto">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>Asset Class</th>
+                    <th class="v-num">Current Valuation</th>
+                    <th class="v-num">Allocation</th>
+                    <th class="text-right">Domain</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for a in assets %}
+                  <tr>
+                    <td>
+                      <div class="flex items-center gap-2">
+                        <span class="material-symbols-outlined text-base text-base-content/50">{{ a.icon }}</span>
+                        <span class="font-semibold text-xs text-base-content">{{ a.name }}</span>
+                      </div>
+                    </td>
+                    <td class="v-num text-xs font-bold text-base-content">{{ a.value|inr }}</td>
+                    <td class="v-num">
+                      <span class="v-delta v-delta-neutral text-xs font-semibold tabular-nums">{{ a.pct }}%</span>
+                    </td>
+                    <td class="text-right">
+                      <a href="#{% if a.name == 'Real Estate' or a.name == 'Gold' or a.name == 'Silver' or a.name == 'Crypto' %}alternates{% elif a.name == 'EPF' or a.name == 'PF' or a.name == 'Bonds' or a.name == 'NPS' %}debt{% elif a.name == 'Cash' or a.name == 'FD' %}liquidity{% else %}equity{% endif %}"
+                         class="v-btn v-btn-ghost v-btn-xs text-primary">
+                        Inspect <span class="material-symbols-outlined text-xs">arrow_downward</span>
+                      </a>
+                    </td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+                <tfoot>
+                  <tr class="total-row border-t-2 border-[var(--v-hairline)] font-bold">
+                    <td class="text-xs text-base-content">Total Portfolio Net Worth</td>
+                    <td class="v-num text-xs text-base-content">{{ total_value|inr }}</td>
+                    <td class="v-num text-xs text-base-content">100.0%</td>
+                    <td></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {# Mobile Cardless Rows #}
+            <div class="sm:hidden divide-y divide-[var(--v-hairline)]">
+              {% for a in assets %}
+              <a href="#{% if a.name == 'Real Estate' or a.name == 'Gold' or a.name == 'Silver' or a.name == 'Crypto' %}alternates{% elif a.name == 'EPF' or a.name == 'PF' or a.name == 'Bonds' or a.name == 'NPS' %}debt{% elif a.name == 'Cash' or a.name == 'FD' %}liquidity{% else %}equity{% endif %}"
+                 class="v-mobile-row gap-3 text-inherit no-underline active:bg-base-content/5">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <span class="material-symbols-outlined text-base text-base-content/50 shrink-0">{{ a.icon }}</span>
+                  <div class="min-w-0">
+                    <div class="font-semibold text-sm text-base-content truncate">{{ a.name }}</div>
+                    <div class="text-xs text-base-content/50 tabular-nums">{{ a.pct }}% share</div>
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="tabular-nums font-bold text-sm text-base-content">{{ a.value|inr }}</span>
+                  <span class="material-symbols-outlined text-sm text-primary">arrow_downward</span>
+                </div>
+              </a>
+              {% endfor %}
+              <div class="px-4 py-3 bg-base-200/40 flex items-center justify-between text-xs font-bold">
+                <span class="text-base-content/80">Total Net Worth</span>
+                <span class="text-base-content tabular-nums">{{ total_value|inr }} (100.0%)</span>
+              </div>
+            </div>
           </div>
 
-          {# Mobile Cardless Rows #}
-          <div class="sm:hidden divide-y divide-[var(--v-hairline)]">
-            {% for a in assets %}
-            <a href="#{% if a.name == 'Real Estate' or a.name == 'Gold' or a.name == 'Silver' or a.name == 'Crypto' %}alternates{% elif a.name == 'EPF' or a.name == 'PF' or a.name == 'Bonds' or a.name == 'NPS' %}debt{% elif a.name == 'Cash' or a.name == 'FD' %}liquidity{% else %}equity{% endif %}"
-               class="v-mobile-row gap-3 text-inherit no-underline active:bg-base-content/5">
-              <div class="flex items-center gap-2.5 min-w-0">
-                <span class="material-symbols-outlined text-base text-base-content/50 shrink-0">{{ a.icon }}</span>
-                <div class="min-w-0">
-                  <div class="font-semibold text-sm text-base-content truncate">{{ a.name }}</div>
-                  <div class="text-xs text-base-content/50 tabular-nums">{{ a.pct }}% share</div>
+          {# Consolidated View #}
+          <div id="allocMatrixConsolidated" class="hidden">
+            {# High-Density Desktop Table #}
+            <div class="hidden sm:block v-panel-table overflow-x-auto">
+              <table class="v-table">
+                <thead>
+                  <tr>
+                    <th>Consolidated Asset Class</th>
+                    <th class="v-num">Current Valuation</th>
+                    <th class="v-num">Allocation</th>
+                    <th class="text-right">Domain</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for c in consolidated_matrix %}
+                  <tr>
+                    <td>
+                      <div class="flex items-center gap-2">
+                        <span class="material-symbols-outlined text-base text-base-content/50">{{ c.icon|default:'pie_chart' }}</span>
+                        <span class="font-semibold text-xs text-base-content">{{ c.name }}</span>
+                      </div>
+                    </td>
+                    <td class="v-num text-xs font-bold text-base-content">{{ c.value|inr }}</td>
+                    <td class="v-num">
+                      <span class="v-delta v-delta-neutral text-xs font-semibold tabular-nums">{{ c.pct }}%</span>
+                    </td>
+                    <td class="text-right">
+                      <a href="#{{ c.domain|default:'equity' }}"
+                         class="v-btn v-btn-ghost v-btn-xs text-primary">
+                        Inspect <span class="material-symbols-outlined text-xs">arrow_downward</span>
+                      </a>
+                    </td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+                <tfoot>
+                  <tr class="total-row border-t-2 border-[var(--v-hairline)] font-bold">
+                    <td class="text-xs text-base-content">Total Portfolio Net Worth</td>
+                    <td class="v-num text-xs text-base-content">{{ total_value|inr }}</td>
+                    <td class="v-num text-xs text-base-content">100.0%</td>
+                    <td></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {# Mobile Cardless Rows #}
+            <div class="sm:hidden divide-y divide-[var(--v-hairline)]">
+              {% for c in consolidated_matrix %}
+              <a href="#{{ c.domain|default:'equity' }}"
+                 class="v-mobile-row gap-3 text-inherit no-underline active:bg-base-content/5">
+                <div class="flex items-center gap-2.5 min-w-0">
+                  <span class="material-symbols-outlined text-base text-base-content/50 shrink-0">{{ c.icon|default:'pie_chart' }}</span>
+                  <div class="min-w-0">
+                    <div class="font-semibold text-sm text-base-content truncate">{{ c.name }}</div>
+                    <div class="text-xs text-base-content/50 tabular-nums">{{ c.pct }}% share</div>
+                  </div>
                 </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="tabular-nums font-bold text-sm text-base-content">{{ c.value|inr }}</span>
+                  <span class="material-symbols-outlined text-sm text-primary">arrow_downward</span>
+                </div>
+              </a>
+              {% endfor %}
+              <div class="px-4 py-3 bg-base-200/40 flex items-center justify-between text-xs font-bold">
+                <span class="text-base-content/80">Total Net Worth</span>
+                <span class="text-base-content tabular-nums">{{ total_value|inr }} (100.0%)</span>
               </div>
-              <div class="flex items-center gap-1.5 shrink-0">
-                <span class="tabular-nums font-bold text-sm text-base-content">{{ a.value|inr }}</span>
-                <span class="material-symbols-outlined text-sm text-primary">arrow_downward</span>
-              </div>
-            </a>
-            {% endfor %}
-            <div class="px-4 py-3 bg-base-200/40 flex items-center justify-between text-xs font-bold">
-              <span class="text-base-content/80">Total Net Worth</span>
-              <span class="text-base-content tabular-nums">{{ total_value|inr }} (100.0%)</span>
             </div>
           </div>
         </div>
@@ -2107,5 +2196,38 @@ document.addEventListener('click', function(e) {
     }
   }
 });
+
+function setAllocMatrixMode(mode) {
+  var isCons = mode === 'consolidated';
+  var detEl = document.getElementById('allocMatrixDetailed');
+  var consEl = document.getElementById('allocMatrixConsolidated');
+  var detBtn = document.getElementById('allocMatrixDetailedBtn');
+  var consBtn = document.getElementById('allocMatrixConsolidatedBtn');
+  if (!detEl || !consEl || !detBtn || !consBtn) return;
+
+  detEl.classList.toggle('hidden', isCons);
+  consEl.classList.toggle('hidden', !isCons);
+
+  var activeCls = ['bg-base-100', 'text-primary', 'shadow-xs', 'font-bold'];
+  var inactiveCls = ['text-base-content/65', 'hover:text-base-content'];
+  activeCls.forEach(function(c) {
+    detBtn.classList.toggle(c, !isCons);
+    consBtn.classList.toggle(c, isCons);
+  });
+  inactiveCls.forEach(function(c) {
+    detBtn.classList.toggle(c, isCons);
+    consBtn.classList.toggle(c, !isCons);
+  });
+  detBtn.setAttribute('aria-selected', String(!isCons));
+  consBtn.setAttribute('aria-selected', String(isCons));
+  try { localStorage.setItem('vault-alloc-matrix-mode', isCons ? 'consolidated' : 'detailed'); } catch (e) {}
+}
+(function() {
+  try {
+    if (localStorage.getItem('vault-alloc-matrix-mode') === 'consolidated') {
+      setAllocMatrixMode('consolidated');
+    }
+  } catch (e) {}
+})();
 </script>
 {% endblock %}

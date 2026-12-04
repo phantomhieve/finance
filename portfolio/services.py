@@ -639,12 +639,12 @@ def get_portfolio_summary(group=None, is_baby=False):
     # Consolidated portfolio
     debt_total = epf_balance + pf_balance + fd_current + bonds_total
     consolidated = [
-        {'name': 'Equity', 'value': equity_total},
-        {'name': 'Debt Instruments', 'value': debt_total},
-        {'name': 'Real Estate', 'value': real_estate_current},
-        {'name': 'Cash', 'value': cash_total},
-        {'name': 'Commodity', 'value': commodity_total},
-        {'name': 'Crypto', 'value': crypto_current},
+        {'name': 'Equity', 'value': equity_total, 'icon': 'trending_up', 'domain': 'equity'},
+        {'name': 'Debt Instruments', 'value': debt_total, 'icon': 'account_balance', 'domain': 'debt'},
+        {'name': 'Real Estate', 'value': real_estate_current, 'icon': 'domain', 'domain': 'alternates'},
+        {'name': 'Cash', 'value': cash_total, 'icon': 'payments', 'domain': 'liquidity'},
+        {'name': 'Commodity', 'value': commodity_total, 'icon': 'diamond', 'domain': 'alternates'},
+        {'name': 'Crypto', 'value': crypto_current, 'icon': 'currency_bitcoin', 'domain': 'alternates'},
     ]
     for c in consolidated:
         c['pct'] = _pct(c['value'], total_value)

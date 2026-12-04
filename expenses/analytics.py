@@ -82,13 +82,15 @@ def _sum(qs: QuerySet[Expense]) -> Decimal:
     return res or ZERO
 
 
-def _daily(qs: QuerySet[Expense], days: int) -> list[Decimal]:
+def _daily(qs: QuerySet[Expense], days: int, start: datetime.date | None = None) -> list[Decimal]:
     by_day = defaultdict(lambda: ZERO)
     for d, amt, ref in qs.values_list('txn_date', 'amount', 'refunded_amount'):
         if ref and ref >= amt:
             continue
         net = amt - (ref or ZERO)
-        by_day[d.day] += net
+        idx = (d - start).days + 1 if start is not None else d.day
+        if 1 <= idx <= days:
+            by_day[idx] += net
     return [by_day.get(d, ZERO) for d in range(1, days + 1)]
 
 
@@ -112,17 +114,33 @@ def _same_day_last_year(d: datetime.date) -> datetime.date:
         return d.replace(year=d.year - 1, day=28)
 
 
-def month_summary(
+def _format_range_label(start: datetime.date, end: datetime.date) -> str:
+    if start == end:
+        return f'{start.day} {start.strftime("%b %Y")}'
+    if start.year == end.year:
+        if start.month == end.month:
+            return f'{start.day}–{end.day} {end.strftime("%b %Y")}'
+        return f'{start.day} {start.strftime("%b")} – {end.day} {end.strftime("%b %Y")}'
+    return f'{start.day} {start.strftime("%b %Y")} – {end.day} {end.strftime("%b %Y")}'
+
+
+def _period_summary(
     group: AccountGroup,
+    start: datetime.date,
+    end: datetime.date,
+    p_start: datetime.date,
+    p_end: datetime.date,
+    label: str,
+    prev_label: str,
     year: int,
     month: int,
     mail_only: bool = False,
     today: datetime.date | None = None,
     hide_investments: bool = False,
+    is_month: bool = True,
 ) -> dict[str, Any]:
-    """Calculate comprehensive monthly metrics, pace against previous month, and category breakdown."""
+    """Calculate spend metrics, comparison against prior period, and category/EMI breakdown for [start, end]."""
     today = today or timezone.localdate()
-    start, end = month_bounds(year, month)
     month_all = live(group).filter(txn_date__gte=start, txn_date__lte=end)
     if mail_only:
         month_all = month_all.exclude(source='MANUAL')
@@ -132,19 +150,18 @@ def month_summary(
     qs = month_all.filter(currency='INR')
     spend_qs = qs.filter(spend_q())
     total = _sum(spend_qs)
-    days = calendar.monthrange(year, month)[1]
-    daily = _daily(spend_qs, days)
+    days = (end - start).days + 1
+    daily = _daily(spend_qs, days, start=start) if days <= 62 else []
 
-    py, pm = shift_month(year, month, -1)
-    p_start, p_end = month_bounds(py, pm)
     prev_qs = _spend(group, p_start, p_end, mail_only, hide_investments=hide_investments)
     prev_total = _sum(prev_qs)
-    prev_daily = _daily(prev_qs, (p_end - p_start).days + 1)
+    prev_days = (p_end - p_start).days + 1
+    prev_daily = _daily(prev_qs, prev_days, start=p_start) if prev_days <= 62 else []
 
-    # A month in progress is compared with last month up to the same day, not its full total.
+    # A calendar month in progress is compared with last month up to the same day, not its full total.
     pace = None
     compare_qs = prev_qs
-    if start <= today <= end:
+    if is_month and start <= today <= end:
         elapsed = today.day
         compare_qs = prev_qs.filter(txn_date__day__lte=elapsed)
         prev_to_date = sum(prev_daily[:elapsed], ZERO)
@@ -293,8 +310,9 @@ def month_summary(
         'month': month,
         'start': start,
         'end': end,
-        'label': start.strftime('%B %Y'),
-        'prev_label': p_start.strftime('%B'),
+        'days': days,
+        'label': label,
+        'prev_label': prev_label,
         'total': total,
         'gross_total': gross_total,
         'refunded_total': refunded_total,
@@ -325,6 +343,66 @@ def month_summary(
         'foreign': list(month_all.exclude(currency='INR')
                         .values('currency').annotate(total=Sum('amount'), count=Count('id'))),
     }
+
+
+def month_summary(
+    group: AccountGroup,
+    year: int,
+    month: int,
+    mail_only: bool = False,
+    today: datetime.date | None = None,
+    hide_investments: bool = False,
+) -> dict[str, Any]:
+    """Calculate comprehensive monthly metrics, pace against previous month, and category breakdown."""
+    start, end = month_bounds(year, month)
+    py, pm = shift_month(year, month, -1)
+    p_start, p_end = month_bounds(py, pm)
+    return _period_summary(
+        group,
+        start=start,
+        end=end,
+        p_start=p_start,
+        p_end=p_end,
+        label=start.strftime('%B %Y'),
+        prev_label=p_start.strftime('%B'),
+        year=year,
+        month=month,
+        mail_only=mail_only,
+        today=today,
+        hide_investments=hide_investments,
+        is_month=True,
+    )
+
+
+def range_summary(
+    group: AccountGroup,
+    start: datetime.date,
+    end: datetime.date,
+    mail_only: bool = False,
+    today: datetime.date | None = None,
+    hide_investments: bool = False,
+) -> dict[str, Any]:
+    """Calculate spend metrics and category breakdown for an arbitrary inclusive [start, end] range."""
+    if start > end:
+        start, end = end, start
+    span_days = (end - start).days + 1
+    p_end = start - datetime.timedelta(days=1)
+    p_start = p_end - datetime.timedelta(days=span_days - 1)
+    return _period_summary(
+        group,
+        start=start,
+        end=end,
+        p_start=p_start,
+        p_end=p_end,
+        label=_format_range_label(start, end),
+        prev_label=f'prev {span_days}d',
+        year=end.year,
+        month=end.month,
+        mail_only=mail_only,
+        today=today,
+        hide_investments=hide_investments,
+        is_month=False,
+    )
 
 
 def monthly_trend(
@@ -382,6 +460,24 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'MEDIUM': ('Medium', 'article'),
     'GITHUB': ('GitHub', 'terminal'),
     'CLAUDE': ('Claude', 'smart_toy'),
+    'ANTHROPIC': ('Claude', 'smart_toy'),
+    'CURSOR': ('Cursor', 'code'),
+    'GOOGLEWORKSPACE': ('Google Workspace', 'cloud'),
+    'GOOGLEONE': ('Google One', 'cloud'),
+    'ADOBE': ('Adobe', 'brush'),
+    'CANVA': ('Canva', 'palette'),
+    'NOTION': ('Notion', 'description'),
+    'FIGMA': ('Figma', 'design_services'),
+    'LINKEDIN': ('LinkedIn Premium', 'work'),
+    'DROPBOX': ('Dropbox', 'cloud'),
+    'ZOOM': ('Zoom', 'videocam'),
+    'SLACK': ('Slack', 'forum'),
+    'CLOUDFLARE': ('Cloudflare', 'cloud'),
+    'DIGITALOCEAN': ('DigitalOcean', 'dns'),
+    'VERCEL': ('Vercel', 'cloud'),
+    'YOUSTABLE': ('YouStable', 'dns'),
+    'CULTFIT': ('Cult.fit', 'fitness_center'),
+    'STRAVA': ('Strava', 'directions_run'),
 }
 
 
@@ -400,6 +496,8 @@ def _resolve_subscription_service(e: Expense) -> tuple[str, str]:
         return 'Disney+ Hotstar', 'tv'
     if 'APPLE' in raw_text:
         return 'Apple', 'phone_iphone'
+    if 'GOOGLE' in raw_text and 'WORKSPACE' in raw_text:
+        return 'Google Workspace', 'cloud'
     if 'GOOGLE' in raw_text and ('PLAY' in raw_text or 'STORAGE' in raw_text or 'ONE' in raw_text):
         return 'Google One', 'cloud'
 

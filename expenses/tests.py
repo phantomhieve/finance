@@ -2558,5 +2558,166 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertIn(food_exp.pk, seen_ids)
         self.assertNotIn(inv_exp.pk, seen_ids)
 
+    def test_recent_unknown_tenure_emi_stays_visible_next_month_while_finished_drops(self):
+        from .emi import emi_projection
+
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='2555')
+        # 1. Completed loan 3895 (6/6 on Nov 23)
+        Expense.objects.create(
+            group=self.group, amount=Decimal('13043.80'), direction='DEBIT', txn_date=datetime.date(2026, 11, 23),
+            merchant='Loan ••3895 (Principal #6)', payment_source=card, is_emi=True,
+            emi_component='PRINCIPAL', emi_installment_num=6, emi_total_installments=6, emi_reference='3895',
+        )
+        # 2. Active loan 9861 (4/12 on Nov 23)
+        Expense.objects.create(
+            group=self.group, amount=Decimal('3870.00'), direction='DEBIT', txn_date=datetime.date(2026, 11, 23),
+            merchant='Loan ••9861 (Principal #4)', payment_source=card, is_emi=True,
+            emi_component='PRINCIPAL', emi_installment_num=4, emi_total_installments=12, emi_reference='9861',
+        )
+        # 3. Brand-new loan 9640 (#1 on Nov 23, tenure unknown)
+        Expense.objects.create(
+            group=self.group, amount=Decimal('9237.00'), direction='DEBIT', txn_date=datetime.date(2026, 11, 23),
+            merchant='Loan ••9640 (Principal #1)', payment_source=card, is_emi=True,
+            emi_component='PRINCIPAL', emi_installment_num=1, emi_total_installments=None, emi_reference='9640',
+        )
+        Expense.objects.create(
+            group=self.group, amount=Decimal('917.00'), direction='DEBIT', txn_date=datetime.date(2026, 11, 23),
+            merchant='Loan ••9640 (Interest #1)', payment_source=card, is_emi=True,
+            emi_component='INTEREST', emi_installment_num=1, emi_total_installments=None, emi_reference='9640',
+        )
+
+        dec = emi_projection(
+            self.group, datetime.date(2026, 12, 1), datetime.date(2026, 12, 31),
+            today=datetime.date(2026, 12, 4),
+        )
+        # Only known-tenure 9861 is in projected `items`
+        self.assertEqual([i['ref'] for i in dec['items']], ['9861'])
+        # Both active 9861 and recent unknown-tenure 9640 appear in `cards`; completed 3895 does not
+        card_refs = [c['ref'] for c in dec['cards']]
+        self.assertIn('9861', card_refs)
+        self.assertIn('9640', card_refs)
+        self.assertNotIn('3895', card_refs)
+        c9640 = next(c for c in dec['cards'] if c['ref'] == '9640')
+        self.assertTrue(c9640['tenure_unknown'])
+        self.assertEqual(c9640['monthly_amount'], Decimal('10154.00'))
+        self.assertEqual(dec['effective_monthly_commitment'], Decimal('14024.00'))
+
+        self.client.force_login(self.user)
+        resp = self.client.get(reverse('expenses_home') + '?m=2026-12')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Loan ••9861')
+        self.assertContains(resp, 'Loan ••9640')
+        self.assertContains(resp, 'Set tenure')
+        self.assertNotContains(resp, 'Loan ••3895')
+
+    def test_custom_date_range_filter_and_rbac_security(self):
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+        Expense.objects.create(
+            group=self.group, amount=Decimal('400.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 10), merchant='Outside Early', category=food_cat,
+        )
+        Expense.objects.create(
+            group=self.group, amount=Decimal('650.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 20), merchant='Nov Inside', category=food_cat,
+        )
+        Expense.objects.create(
+            group=self.group, amount=Decimal('850.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 3), merchant='Dec Inside', category=food_cat,
+        )
+        Expense.objects.create(
+            group=self.group, amount=Decimal('25000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 2), merchant='Zerodha SIP', category=inv_cat,
+        )
+
+        self.client.force_login(self.user)
+        # Cross-month custom range
+        resp = self.client.get(reverse('expenses_home') + '?from=2026-11-15&to=2026-12-04')
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context['is_custom_range'])
+        self.assertEqual(resp.context['summary']['total'], Decimal('1500.00'))
+        self.assertEqual(resp.context['summary']['transfers'], Decimal('25000.00'))
+        self.assertEqual(resp.context['row_count'], 3)
+        self.assertContains(resp, 'Nov Inside')
+        self.assertContains(resp, 'Dec Inside')
+        self.assertContains(resp, 'Zerodha SIP')
+        self.assertNotContains(resp, 'Outside Early')
+        self.assertIn('from=2026-11-15&amp;to=2026-12-04', resp.content.decode())
+
+        # Inverted dates swap cleanly
+        resp_inv = self.client.get(reverse('expenses_home') + '?from=2026-12-04&to=2026-11-15')
+        self.assertEqual(resp_inv.status_code, 200)
+        self.assertEqual(resp_inv.context['f_from'], '2026-11-15')
+        self.assertEqual(resp_inv.context['f_to'], '2026-12-04')
+
+        # Malformed / XSS date params safely fall back to month mode without reflection
+        resp_bad = self.client.get(reverse('expenses_home'), {'from': '<script>alert(1)</script>', 'to': 'not-a-date'})
+        self.assertEqual(resp_bad.status_code, 200)
+        self.assertFalse(resp_bad.context['is_custom_range'])
+        self.assertNotContains(resp_bad, '<script>alert(1)</script>')
+
+        # RBAC: non-portfolio user must not see Investments in custom date range transfers or feed
+        spouse = User.objects.create_user(
+            username='spouse_range_test', password='x', group=self.group,
+            user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(spouse)
+        resp_sp = self.client.get(reverse('expenses_home') + '?from=2026-11-15&to=2026-12-04')
+        self.assertEqual(resp_sp.status_code, 200)
+        self.assertEqual(resp_sp.context['summary']['total'], Decimal('1500.00'))
+        self.assertEqual(resp_sp.context['summary']['transfers'], Decimal('0.00'))
+        self.assertEqual(resp_sp.context['row_count'], 2)
+        self.assertNotContains(resp_sp, 'Zerodha SIP')
+
+    def test_recurring_subscription_ai_prompt_hints_and_summary(self):
+        from .ai.prompts import CATEGORISE_SYSTEM
+        from .categories import categorise_expenses_with_ai
+
+        self.assertIn('"Subscriptions"', CATEGORISE_SYSTEM)
+        self.assertIn('recurring_hint', CATEGORISE_SYSTEM)
+
+        # Prior month charge of same merchant + amount triggers recurring_hint
+        Expense.objects.create(
+            group=self.group, amount=Decimal('1274.40'), direction='DEBIT',
+            txn_date=datetime.date(2026, 10, 3), merchant='Google Workspace Cybssi',
+            merchant_raw='GOOGLE WORKSPACE CYBSSI MUMBAI', merchant_key='GOOGLEWORKSPACECYBSSI',
+            category=ExpenseCategory.objects.get(group=self.group, name='Subscriptions'),
+            category_source='USER',
+        )
+        nov_sub = Expense.objects.create(
+            group=self.group, amount=Decimal('1274.40'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 3), merchant='Google Workspace Cybssi',
+            merchant_raw='GOOGLE WORKSPACE CYBSSI MUMBAI', merchant_key='GOOGLEWORKSPACECYBSSI',
+            category=None, category_source='NONE',
+        )
+        one_off = Expense.objects.create(
+            group=self.group, amount=Decimal('250.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 5), merchant='Local Bakery',
+            merchant_raw='UPI-LOCAL BAKERY', merchant_key='LOCALBAKERY',
+            category=None, category_source='NONE',
+        )
+
+        captured_items = []
+
+        def fake_cat(items, allowed, examples):
+            captured_items.extend(items)
+            return {nov_sub.pk: ('Subscriptions', 0.95), one_off.pk: ('Food & Dining', 0.85)}
+
+        with mock.patch('expenses.categories.ai.ai_available', return_value=True), \
+             mock.patch('expenses.categories.ai.categorise', side_effect=fake_cat):
+            updated = categorise_expenses_with_ai(self.group, [nov_sub, one_off])
+
+        self.assertEqual(updated, 2)
+        by_id = {it['id']: it for it in captured_items}
+        self.assertIn('recurring_hint', by_id[nov_sub.pk])
+        self.assertIn('1 other month', by_id[nov_sub.pk]['recurring_hint'])
+        self.assertNotIn('recurring_hint', by_id[one_off.pk])
+
+        # Verify subscription_summary resolves Google Workspace cleanly
+        subs = subscription_summary(self.group, 2026, today=datetime.date(2026, 12, 4))
+        svc_names = [s['name'] for s in subs['services']]
+        self.assertIn('Google Workspace', svc_names)
+
+
 
 

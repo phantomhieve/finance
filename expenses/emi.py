@@ -40,30 +40,44 @@ def _loans(group, hide_investments: bool = False):
     return by_ref
 
 
-def emi_schedules(group, today=None, hide_investments: bool = False):
-    """Return one dict per active (or just-finished) EMI loan with its derived schedule."""
-    today = today or datetime.date.today()
+def _latest_installment(rows):
+    by_num = defaultdict(list)
+    for e in rows:
+        if e.emi_installment_num:
+            by_num[e.emi_installment_num].append(e)
+    if by_num:
+        last_num = max(by_num)
+        last_rows = by_num[last_num]
+    else:
+        months = sorted({(e.txn_date.year, e.txn_date.month) for e in rows})
+        last_num = len(months)
+        last_rows = [e for e in rows if (e.txn_date.year, e.txn_date.month) == months[-1]]
+    last_date = max(e.txn_date for e in last_rows)
+    principal = sum((e.amount for e in last_rows if e.emi_component != 'INTEREST'), ZERO)
+    interest = sum((e.amount for e in last_rows if e.emi_component == 'INTEREST'), ZERO)
+    return last_num, last_rows, last_date, principal, interest
+
+
+def _build_schedules(by_ref, today):
+    """Build known-tenure schedules and recent unknown-tenure loan records from grouped EMI rows."""
     schedules = []
-    for ref, rows in _loans(group, hide_investments=hide_investments).items():
+    unknown_tenure = {}
+    for ref, rows in by_ref.items():
         total = max((e.emi_total_installments or 0 for e in rows), default=0)
-        if not total:
-            continue  # tenure unknown — nothing to project until the user sets it
-        by_num = defaultdict(list)
-        for e in rows:
-            if e.emi_installment_num:
-                by_num[e.emi_installment_num].append(e)
-        if by_num:
-            last_num = max(by_num)
-            last_rows = by_num[last_num]
-        else:
-            # No instalment numbers parsed: fall back to counting distinct months with a debit.
-            months = sorted({(e.txn_date.year, e.txn_date.month) for e in rows})
-            last_num = len(months)
-            last_rows = [e for e in rows if (e.txn_date.year, e.txn_date.month) == months[-1]]
-        last_date = max(e.txn_date for e in last_rows)
-        principal = sum((e.amount for e in last_rows if e.emi_component != 'INTEREST'), ZERO)
-        interest = sum((e.amount for e in last_rows if e.emi_component == 'INTEREST'), ZERO)
+        last_num, last_rows, last_date, principal, interest = _latest_installment(rows)
         amount = principal + interest
+        if not total:
+            unknown_tenure[ref] = {
+                'ref': ref,
+                'last_num': last_num,
+                'last_date': last_date,
+                'amount': amount,
+                'principal': principal,
+                'interest': interest,
+                'payment_source': last_rows[0].payment_source,
+                'item_id': last_rows[-1].pk,
+            }
+            continue  # tenure unknown — nothing to project until the user sets it
         remaining = max(0, min(total - last_num, MAX_PROJECTION_MONTHS))
 
         upcoming = []
@@ -98,6 +112,13 @@ def emi_schedules(group, today=None, hide_investments: bool = False):
             'overdue': bool(upcoming and upcoming[0]['date'] < today.replace(day=1)),
         })
     schedules.sort(key=lambda s: (s['finished'], s['next']['date'] if s['next'] else datetime.date.max))
+    return schedules, unknown_tenure
+
+
+def emi_schedules(group, today=None, hide_investments: bool = False):
+    """Return one dict per active (or just-finished) EMI loan with its derived schedule."""
+    today = today or datetime.date.today()
+    schedules, _ = _build_schedules(_loans(group, hide_investments=hide_investments), today)
     return schedules
 
 
@@ -108,7 +129,7 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
     number already exists in the window, so it never double-counts a posted debit.
     """
     today = today or datetime.date.today()
-    schedules = emi_schedules(group, today=today, hide_investments=hide_investments)
+    schedules, unknown_tenure = _build_schedules(_loans(group, hide_investments=hide_investments), today)
     items = []
     projected_by_ref = {}
     for s in schedules:
@@ -189,12 +210,22 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
         if s['ref'] not in seen:
             seen.add(s['ref'])
             loan_refs.append(s['ref'])
+    # Also surface recently debited loans whose tenure hasn't been set yet so they don't vanish
+    # on the 1st of the next month (without inventing projected rupee totals in `items`).
+    for ref, unk in unknown_tenure.items():
+        if ref in seen:
+            continue
+        next_expected = _add_months(unk['last_date'], 1)
+        if unk['last_date'] < start and next_expected <= end and (start - unk['last_date']).days <= 45:
+            seen.add(ref)
+            loan_refs.append(ref)
 
     cards = []
     for ref in loan_refs:
         on = ongoing_by_ref.get(ref)
         proj = projected_by_ref.get(ref)
         sched = schedule_by_ref.get(ref)
+        unk = unknown_tenure.get(ref)
 
         total_installments = (
             (on.get('total_installments') if on else None)
@@ -205,11 +236,13 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             (on.get('payment_source') if on else None)
             or (sched.get('payment_source') if sched else None)
             or (proj.get('payment_source') if proj else None)
+            or (unk.get('payment_source') if unk else None)
         )
         item_id = (
             (on.get('item_id') if on else None)
             or (sched.get('item_id') if sched else None)
             or (proj.get('item_id') if proj else None)
+            or (unk.get('item_id') if unk else None)
         )
 
         if on:
@@ -231,15 +264,24 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             amount = proj.get('amount', ZERO)
             principal = proj.get('principal', ZERO)
             interest = proj.get('interest', ZERO)
+        elif sched:
+            is_paid = False
+            is_due = False
+            is_past = False
+            status_date = sched['next']['date'] if sched.get('next') else None
+            num = None
+            amount = sched.get('amount', ZERO)
+            principal = sched.get('principal', ZERO)
+            interest = sched.get('interest', ZERO)
         else:
             is_paid = False
             is_due = False
             is_past = False
-            status_date = sched['next']['date'] if sched and sched.get('next') else None
+            status_date = _add_months(unk['last_date'], 1) if unk else None
             num = None
-            amount = sched.get('amount', ZERO) if sched else ZERO
-            principal = sched.get('principal', ZERO) if sched else ZERO
-            interest = sched.get('interest', ZERO) if sched else ZERO
+            amount = unk.get('amount', ZERO) if unk else ZERO
+            principal = unk.get('principal', ZERO) if unk else ZERO
+            interest = unk.get('interest', ZERO) if unk else ZERO
 
         monthly_amount = sched['amount'] if sched else amount
         tenure_unknown = not bool(total_installments)
@@ -252,6 +294,7 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             remaining_total = sched['remaining_total']
             ends_on = sched['ends_on']
             last_num = sched['last_num']
+            last_date = sched['last_date']
         elif on and total_installments and num:
             paid_installments = num
             remaining_installments = max(0, total_installments - num)
@@ -259,13 +302,15 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             remaining_total = monthly_amount * remaining_installments
             ends_on = _add_months(status_date, remaining_installments) if status_date else None
             last_num = num
+            last_date = status_date
         else:
-            paid_installments = (on.get('num') if on else None) or 0
+            paid_installments = (on.get('num') if on else None) or (unk.get('last_num') if unk else None) or 0
             remaining_installments = None
             progress_pct = 0
             remaining_total = None
             ends_on = None
-            last_num = on.get('num') if on else None
+            last_num = (on.get('num') if on else None) or (unk.get('last_num') if unk else None)
+            last_date = status_date if on else (unk.get('last_date') if unk else None)
 
         cards.append({
             'ref': ref,
@@ -279,6 +324,7 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             'is_due': is_due,
             'is_past': is_past,
             'status_date': status_date,
+            'last_date': last_date,
             'num': num,
             'total_installments': total_installments,
             'tenure_unknown': tenure_unknown,
@@ -295,7 +341,12 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
     this_month_expected = sum((c['amount'] for c in cards if c['is_due']), ZERO)
     this_month_paid = sum((c['amount'] for c in cards if c['is_paid']), ZERO)
     active_monthly_commitment = sum((s['amount'] for s in schedules if not s['finished']), ZERO)
-    effective_monthly_commitment = active_monthly_commitment or sum((c['monthly_amount'] for c in cards), ZERO)
+    unknown_tenure_monthly = sum((c['monthly_amount'] for c in cards if c['tenure_unknown']), ZERO)
+    effective_monthly_commitment = (
+        active_monthly_commitment + unknown_tenure_monthly
+        if (active_monthly_commitment or unknown_tenure_monthly)
+        else sum((c['monthly_amount'] for c in cards), ZERO)
+    )
 
     return {
         'items': items,

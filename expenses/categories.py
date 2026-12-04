@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections import defaultdict
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
@@ -156,6 +159,53 @@ def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
     return examples
 
 
+_RECURRING_SIGNAL_RE = re.compile(
+    r'\b(auto[\s\-]?pay|auto[\s\-]?debit|e[\s\-]?mandate|mandate|standing\s+instruction|'
+    r'si\s+hub|subscription|renewal|recurring|membership|workspace|cloud|saas)\b',
+    re.I,
+)
+
+
+def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys: set[str]) -> dict[int, str]:
+    """Build compact recurrence hints for AI categorisation from prior months & mandate signals."""
+    real_keys = {e.merchant_key for e in eligible if e.merchant_key and e.merchant_key not in generic_keys}
+    history_by_key: dict[str, list[tuple[tuple[int, int], Decimal]]] = defaultdict(list)
+    if real_keys:
+        hist_rows = (
+            Expense.objects.filter(
+                group=group,
+                is_deleted=False,
+                direction='DEBIT',
+                merchant_key__in=real_keys,
+            )
+            .values_list('merchant_key', 'txn_date', 'amount')
+            .order_by('-txn_date')[:500]
+        )
+        for mk, dt, amt in hist_rows:
+            history_by_key[mk].append(((dt.year, dt.month), amt))
+
+    hints: dict[int, str] = {}
+    for e in eligible:
+        if e.direction != 'DEBIT':
+            continue
+        parts: list[str] = []
+        if e.merchant_key and e.merchant_key in history_by_key and e.amount > 0:
+            cur_ym = (e.txn_date.year, e.txn_date.month)
+            similar_months = {
+                ym for ym, amt in history_by_key[e.merchant_key]
+                if ym != cur_ym and abs(amt - e.amount) <= e.amount * Decimal('0.15')
+            }
+            if similar_months:
+                n = len(similar_months)
+                parts.append(f"billed ~₹{int(round(e.amount))} in {n} other month{'s' if n != 1 else ''}")
+        signal_text = f"{e.merchant_raw or ''} {e.email_subject or ''}"
+        if e.channel == 'AUTO_DEBIT' or _RECURRING_SIGNAL_RE.search(signal_text):
+            parts.append('autopay/subscription signal')
+        if parts:
+            hints[e.pk] = '; '.join(parts)
+    return hints
+
+
 def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> int:
     """Categorise truly uncategorised expenses via AI; never overwrite manual/existing categories."""
     eligible = [
@@ -168,6 +218,7 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
     cats = categories_by_name(group)
     examples = _user_examples(group)
     _GENERIC_KEYS = {'UNKNOWN', 'UNKNOWNMERCHANT'}
+    recurrence_hints = _recurring_hints(group, eligible, _GENERIC_KEYS)
     by_key: dict[tuple[str, str], list[Expense]] = {}
     items: list[dict[str, Any]] = []
 
@@ -178,14 +229,17 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             by_key[bucket_key].append(e)
             continue
         by_key[bucket_key] = [e]
-        items.append({
+        payload: dict[str, Any] = {
             'id': e.pk,
             'merchant': e.merchant or e.merchant_raw or '(unknown)',
             'raw': e.merchant_raw,
             'amount': float(e.amount),
             'direction': e.direction,
             'channel': e.channel,
-        })
+        }
+        if e.pk in recurrence_hints:
+            payload['recurring_hint'] = recurrence_hints[e.pk]
+        items.append(payload)
 
     answers = ai.categorise(items, list(cats), examples)
     updated = 0
