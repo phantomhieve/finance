@@ -27,10 +27,10 @@ from .emi import emi_projection
 from .forms import CategoryForm, ExpenseForm, PaymentSourceForm, StatementUploadForm
 from .models import CardStatement, Expense, ExpenseCategory, GmailAccount, MerchantRule, PaymentSource, StatementLine
 from .services import (
-    INVESTMENT_CATEGORY, all_refunds_q, available_fys, ensure_default_categories, fy_summary,
-    learn_category, manual_merchant, month_summary, monthly_trend, shift_month,
+    INVESTMENT_CATEGORY, ai_categorise_pending, all_refunds_q, available_fys, ensure_default_categories,
+    fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, reconcile_refunds, shift_month,
 )
-from .statements import read_pdf, reconcile, resolve_line, upcoming_dues
+from .statements import read_pdf, reconcile, resolve_line, retry_locked_statements, upcoming_dues
 from .sync import sync_account
 
 logger = logging.getLogger(__name__)
@@ -676,8 +676,20 @@ def source_save(request, pk=None):
     instance = get_object_or_404(PaymentSource, pk=pk, group=group) if pk else PaymentSource(group=group, is_auto=False)
     form = PaymentSourceForm(request.POST, instance=instance, group=group)
     if form.is_valid():
-        form.save()
-        messages.success(request, f'Saved {form.instance.display_name}.')
+        saved = form.save()
+        unlocked = 0
+        if form.cleaned_data.get('statement_password') and saved.kind == 'CREDIT_CARD':
+            unlocked = retry_locked_statements(group, card=saved)
+            if unlocked:
+                reconcile_refunds(group)
+                ai_categorise_pending(group)
+        if unlocked:
+            messages.success(
+                request,
+                f'Saved {saved.display_name} and unlocked {unlocked} pending statement{"s" if unlocked != 1 else ""}.',
+            )
+        else:
+            messages.success(request, f'Saved {saved.display_name}.')
     else:
         messages.error(request, 'Could not save — ' + _form_errors(form))
     return redirect(reverse('expenses_settings') + '#cards')
@@ -763,6 +775,9 @@ def statement_upload(request):
     if password and form.cleaned_data.get('save_password') and statement.status != 'NEEDS_PASSWORD':
         card.statement_password = password
         card.save(update_fields=['statement_password_enc'])
+    if statement.status == 'PARSED' and statement.added_count:
+        reconcile_refunds(group)
+        ai_categorise_pending(group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -806,6 +821,9 @@ def statement_unlock(request, pk):
         if request.POST.get('save_password') and password and statement.payment_source_id:
             statement.payment_source.statement_password = password
             statement.payment_source.save(update_fields=['statement_password_enc'])
+        if statement.status == 'PARSED' and statement.added_count:
+            reconcile_refunds(statement.group)
+            ai_categorise_pending(statement.group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -850,10 +868,22 @@ def statement_paid(request, pk):
 def statement_reconcile(request, pk):
     statement = get_object_or_404(CardStatement, pk=pk, group=_group(request))
     target = statement.duplicate_of if (statement.status == 'DUPLICATE' and statement.duplicate_of) else statement
+    if target.status == 'FAILED' and target.pdf_blob:
+        data = crypto.decrypt_bytes(target.pdf_blob)
+        if data:
+            read_pdf(target, data)
+            if target.status == 'PARSED' and target.added_count:
+                reconcile_refunds(target.group)
+                ai_categorise_pending(target.group)
+            _statement_message(request, target)
+            return redirect('expenses_statement_detail', pk=target.pk)
     if target.status != 'PARSED':
         messages.error(request, 'Only parsed statements can be reconciled.')
         return redirect('expenses_statement_detail', pk=target.pk)
     matched, added = reconcile(target)
+    if added:
+        reconcile_refunds(target.group)
+        ai_categorise_pending(target.group)
     msg = f'Re-checked: {matched} matched, {added} newly added.'
     if target.review_count:
         msg += f' {target.review_count} lines need your confirmation.'

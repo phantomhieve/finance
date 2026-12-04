@@ -55,7 +55,9 @@ AI_NEW_CONFIDENCE = 0.7
 REGEX_COVERAGE = 0.8
 DUPLICATE_LINE_SHARE = 0.8
 
-_DATE_LED_ROW = re.compile(r'^\s*(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s?[A-Za-z]{3}\s?\d{2,4})\b')
+_DATE_LED_ROW = re.compile(
+    r'^\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}[-\s]?[A-Za-z]{3}[-\s,]+\d{2,4}|\d{1,2}[A-Za-z]{3}\d{2,4})\b'
+)
 _LINE_FIELDS = ['matched_expense', 'was_added', 'match_method', 'match_confidence', 'needs_review',
                 'suggested_expense', 'match_reason']
 
@@ -70,7 +72,7 @@ def pdf_text(data, password=''):
 
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
-        if not password or not reader.decrypt(password):
+        if not reader.decrypt(password or ''):
             raise PdfPasswordRequired()
     # Card statements are a few pages; the cap stops a hostile PDF from pinning a worker.
     pages = list(reader.pages)[:MAX_PDF_PAGES]
@@ -166,8 +168,8 @@ def find_duplicate(statement, lines=None):
     """An already-parsed statement that is the same document / billing cycle as this one."""
     if statement.pdf_sha256:
         hit = CardStatement.objects.filter(
-            group_id=statement.group_id, pdf_sha256=statement.pdf_sha256
-        ).exclude(status='DUPLICATE').exclude(pk=statement.pk).first()
+            group_id=statement.group_id, pdf_sha256=statement.pdf_sha256, status='PARSED'
+        ).exclude(pk=statement.pk).first()
         if hit:
             return hit
     others = CardStatement.objects.filter(group_id=statement.group_id, status='PARSED').exclude(pk=statement.pk)
@@ -247,6 +249,13 @@ def read_pdf(statement, data, password=''):
         fc = PaymentSource.objects.filter(pk=fid).first()
         if fc and fc.statement_password and fc.statement_password not in passwords:
             passwords.append(fc.statement_password)
+    # When the email body hid the card last4, try other saved credit card passwords in the same household
+    if not statement.payment_source.last4:
+        for fc in PaymentSource.objects.filter(
+            group_id=statement.group_id, kind='CREDIT_CARD'
+        ).exclude(statement_password_enc=''):
+            if fc.statement_password and fc.statement_password not in passwords:
+                passwords.append(fc.statement_password)
 
     text = None
     if passwords:
@@ -257,7 +266,8 @@ def read_pdf(statement, data, password=''):
             except PdfPasswordRequired:
                 continue
             except Exception:
-                break
+                logger.warning('Unexpected error unlocking statement PDF %s with saved password', statement.pk, exc_info=True)
+                continue
 
     if text is None:
         try:
@@ -269,6 +279,7 @@ def read_pdf(statement, data, password=''):
             return statement
         except Exception:
             logger.exception('Could not read statement PDF %s', statement.pk)
+            statement.pdf_blob = crypto.encrypt_bytes(data)
             statement.status = 'FAILED'
             statement.save()
             return statement
@@ -307,7 +318,8 @@ def read_pdf(statement, data, password=''):
         ])
         statement.line_count = len(lines)
         statement.status = 'PARSED' if lines else 'FAILED'
-        statement.pdf_blob = None
+        # Preserve the encrypted PDF on FAILED parses so transient extraction/AI issues can be retried.
+        statement.pdf_blob = None if lines else crypto.encrypt_bytes(data)
         statement.save()
     if lines:
         _absorb_shells(statement)
@@ -320,12 +332,36 @@ def retry_locked_statements(group, card=None):
     qs = (CardStatement.objects.filter(group=group, status='NEEDS_PASSWORD', pdf_blob__isnull=False)
           .select_related('payment_source'))
     if card is not None:
-        qs = qs.filter(payment_source=card)
+        family_ids = card_family_ids(card)
+        qs = qs.filter(Q(payment_source_id__in=family_ids) | Q(payment_source__last4=''))
     opened = 0
     for st in qs:
-        read_pdf(st, crypto.decrypt_bytes(st.pdf_blob))
+        data = crypto.decrypt_bytes(st.pdf_blob)
+        if not data:
+            continue
+        read_pdf(st, data)
         opened += st.status != 'NEEDS_PASSWORD'
     return opened
+
+
+def retry_failed_statements(group, limit=5):
+    """Retry recent FAILED statement PDFs that still have their encrypted pdf_blob stored."""
+    if not ai.ai_available():
+        return 0
+    qs = (
+        CardStatement.objects.filter(group=group, status='FAILED', pdf_blob__isnull=False)
+        .select_related('payment_source')
+        .order_by('-created_at')[:limit]
+    )
+    recovered = 0
+    for st in qs:
+        data = crypto.decrypt_bytes(st.pdf_blob)
+        if not data:
+            continue
+        read_pdf(st, data)
+        if st.status == 'PARSED':
+            recovered += 1
+    return recovered
 
 
 # ---------------------------------------------------------------------------
@@ -428,9 +464,34 @@ def _link(line, expense, method, confidence=None, reason=''):
     line.suggested_expense = None
     line.match_reason = (reason or '')[:255]
     line.save(update_fields=_LINE_FIELDS)
+
+    exp_updates = []
     if not expense.payment_source_id:
         expense.payment_source = line.statement.payment_source
-        expense.save(update_fields=['payment_source'])
+        exp_updates.append('payment_source')
+
+    # Propagate EMI metadata discovered on the statement line onto matched alert expenses
+    direction = 'CREDIT' if line.is_credit else 'DEBIT'
+    emi = parse_emi_details(line.description, direction=direction)
+    if emi['is_emi']:
+        if not expense.is_emi:
+            expense.is_emi = True
+            exp_updates.append('is_emi')
+        if emi['reference'] and not expense.emi_reference:
+            expense.emi_reference = emi['reference']
+            exp_updates.append('emi_reference')
+        if emi['installment_num'] and not expense.emi_installment_num:
+            expense.emi_installment_num = emi['installment_num']
+            exp_updates.append('emi_installment_num')
+        if emi['total_installments'] and not expense.emi_total_installments:
+            expense.emi_total_installments = emi['total_installments']
+            exp_updates.append('emi_total_installments')
+        if emi['component'] and not expense.emi_component:
+            expense.emi_component = emi['component']
+            exp_updates.append('emi_component')
+
+    if exp_updates:
+        expense.save(update_fields=exp_updates)
 
 
 def _add_line(statement, line, cats, method='', confidence=None, reason=''):
@@ -553,7 +614,10 @@ def reconcile(statement):
             # Directly look for the matching purchase (DEBIT)
             d_match = _find_refund_debit(line, free('DEBIT'), family)
             if d_match:
-                d_match.refunded_amount = (d_match.refunded_amount or Decimal('0.00')) + line.amount
+                d_match.refunded_amount = min(
+                    d_match.amount,
+                    (d_match.refunded_amount or Decimal('0.00')) + line.amount,
+                )
                 d_match.refund_date = line.txn_date
                 d_match.save(update_fields=['refunded_amount', 'refund_date'])
                 line.matched_expense = d_match

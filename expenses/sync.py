@@ -18,7 +18,8 @@ from .parsing import (
 )
 from .services import ai_categorise_pending, build_expense, categories_by_name, settle_internal_movements
 from .statements import (
-    ingest_statement_email, reconcile_refunds, record_card_payment, retry_locked_statements,
+    ingest_statement_email, reconcile_refunds, record_card_payment, retry_failed_statements,
+    retry_locked_statements,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 # Content-based so it keeps working as banks move sender domains (e.g. to *.bank.in).
 GMAIL_QUERY = (
     '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR statement '
-    'OR payment OR UPI OR purchase OR withdrawal) '
+    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR payment OR UPI OR purchase OR withdrawal) '
     '"has been debited" "has been credited" "spent on your" "is debited" "is credited"} '
     '-category:social -category:promotions -in:chats'
 )
@@ -34,8 +35,8 @@ OVERLAP_HOURS = 48
 MAX_MESSAGES = 500
 # Statement emails only — used to back-fill months the incremental sync never looked at.
 STATEMENT_QUERY = (
-    '{subject:statement subject:e-statement subject:estatement} has:attachment filename:pdf '
-    '-category:social -category:promotions -in:chats'
+    '{subject:statement subject:e-statement subject:estatement subject:"card bill" subject:"credit card bill"} '
+    'has:attachment filename:pdf -category:social -category:promotions -in:chats'
 )
 BACKFILL_MAX_MESSAGES = 300
 
@@ -138,6 +139,10 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
         seen = set(ProcessedEmail.objects.filter(gmail_account=account, message_id__in=ids)
                    .values_list('message_id', flat=True))
         todo = [i for i in ids if i not in seen]
+        # Process oldest-first on incremental syncs (or small batches) so card alert emails are
+        # ingested before a statement email arriving in the same window, preventing duplicates.
+        if account.last_synced_at or len(todo) <= 50:
+            todo = list(reversed(todo))
         cats = categories_by_name(account.group)
         for message_id in todo:
             if time_budget and time.monotonic() - started > time_budget:
@@ -184,7 +189,10 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
     if result.new_expense_ids or result.statements or result.payments:
         _post_ingest(account.group, since.date(), result.new_expense_ids)
     else:
-        retry_locked_statements(account.group)
+        recovered = retry_locked_statements(account.group) + retry_failed_statements(account.group)
+        if recovered:
+            reconcile_refunds(account.group)
+            ai_categorise_pending(account.group)
 
     account.last_sync_new = result.transactions
     account.last_error = ''
@@ -195,10 +203,11 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
 
 
 def _post_ingest(group, since_date, new_expense_ids=()):
-    """Shared tail of every ingest: unlock PDFs, categorise, settle transfers, flag anomalies."""
+    """Shared tail of every ingest: unlock/retry PDFs, categorise, settle transfers, flag anomalies."""
     if isinstance(since_date, datetime.datetime):
         since_date = since_date.date()
     retry_locked_statements(group)
+    retry_failed_statements(group)
     reconcile_refunds(group)
     ai_categorise_pending(group)
     settled = settle_internal_movements(group, since_date)

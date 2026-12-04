@@ -14,5 +14,10 @@ def load_dotenv(path: Path | None = None) -> None:
             line = line.strip()
             if not line or line.startswith('#') or '=' not in line:
                 continue
+            if line.startswith('export '):
+                line = line[7:].strip()
             key, _, value = line.partition('=')
-            os.environ.setdefault(key.strip(), value.strip())
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            os.environ.setdefault(key.strip(), value)

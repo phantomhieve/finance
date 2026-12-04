@@ -1,4 +1,4 @@
-"""Management command to run Gemini AI categorization on daily expenses (intended for daily 2:00 AM cron)."""
+"""Management command to run Gemini AI categorization on uncategorised expenses (intended for daily 2:00 AM cron)."""
 from __future__ import annotations
 
 import datetime
@@ -13,46 +13,66 @@ from tracker.models import AccountGroup
 
 
 class Command(BaseCommand):
-    help = 'Categorises previous day expenses using Gemini AI (designed to run daily at 2:00 AM).'
+    help = 'Categorises pending uncategorised expenses using Gemini AI (designed to run daily at 2:00 AM).'
 
     def add_arguments(self, parser):
         parser.add_argument(
             '--date',
-            help='Target specific date (YYYY-MM-DD). Defaults to yesterday.',
+            help='Target specific date (YYYY-MM-DD).',
         )
         parser.add_argument(
             '--days-back',
             type=int,
-            default=1,
-            help='Days back to process if --date not specified (default: 1 = yesterday).',
+            default=7,
+            help='Rolling lookback window in days if --date and --all-pending are not specified (default: 7).',
         )
         parser.add_argument(
             '--all-pending',
             action='store_true',
             help='Categorise all uncategorised expenses across any date.',
         )
+        parser.add_argument(
+            '--limit',
+            type=int,
+            default=500,
+            help='Maximum uncategorised transactions to process per household (0 = unlimited, default: 500).',
+        )
 
     def handle(self, *args, **options):
+        now_label = timezone.localtime().strftime('%Y-%m-%d %H:%M:%S %Z')
         if not ai.ai_available():
-            self.stdout.write(self.style.WARNING('Gemini AI is not configured or available.'))
+            self.stdout.write(self.style.WARNING(f'[{now_label}] Gemini AI is not configured or available.'))
             return
 
         today = timezone.localdate()
         target_date = None
+        since_date = None
+        all_pending = bool(options.get('all_pending', False))
+        limit = max(0, int(options.get('limit') or 0))
+
         if options.get('date'):
             try:
                 target_date = datetime.date.fromisoformat(options['date'])
             except ValueError:
                 self.stderr.write(self.style.ERROR(f"Invalid date format: {options['date']}. Use YYYY-MM-DD."))
                 return
-        elif not options.get('all_pending'):
-            target_date = today - datetime.timedelta(days=options['days_back'])
+        elif not all_pending:
+            days_back = max(0, int(options.get('days_back') or 0))
+            since_date = today - datetime.timedelta(days=days_back)
 
         groups = AccountGroup.objects.all()
         for group in groups:
-            self._process_group(group, target_date, options.get('all_pending', False))
+            self._process_group(group, target_date, since_date, all_pending, limit, now_label)
 
-    def _process_group(self, group: AccountGroup, target_date: datetime.date | None, all_pending: bool):
+    def _process_group(
+        self,
+        group: AccountGroup,
+        target_date: datetime.date | None,
+        since_date: datetime.date | None,
+        all_pending: bool,
+        limit: int,
+        now_label: str,
+    ):
         qs = Expense.objects.filter(
             group=group,
             is_deleted=False,
@@ -60,16 +80,31 @@ class Command(BaseCommand):
             category_source='NONE',
         )
         if all_pending:
-            self.stdout.write(f"[{group.name}] Scanning all uncategorised expenses...")
+            self.stdout.write(f"[{now_label}] [{group.name}] Scanning all uncategorised expenses...")
         elif target_date:
             qs = qs.filter(txn_date=target_date)
-            self.stdout.write(f"[{group.name}] Scanning expenses for {target_date}...")
+            self.stdout.write(f"[{now_label}] [{group.name}] Scanning expenses for {target_date}...")
+        elif since_date:
+            qs = qs.filter(txn_date__gte=since_date)
+            self.stdout.write(f"[{now_label}] [{group.name}] Scanning uncategorised expenses since {since_date}...")
 
-        pending = list(qs.order_by('-txn_date', '-id'))
+        qs = qs.order_by('-txn_date', '-id')
+        if limit:
+            qs = qs[:limit]
+        pending = list(qs)
         if not pending:
-            self.stdout.write(self.style.SUCCESS(f"[{group.name}] No pending transactions to categorise."))
+            self.stdout.write(self.style.SUCCESS(f"[{now_label}] [{group.name}] No pending transactions to categorise."))
             return
 
-        self.stdout.write(f"[{group.name}] Found {len(pending)} transactions to evaluate with AI.")
+        self.stdout.write(f"[{now_label}] [{group.name}] Found {len(pending)} transactions to evaluate with AI.")
         updated = categorise_expenses_with_ai(group, pending)
-        self.stdout.write(self.style.SUCCESS(f"[{group.name}] Successfully categorised {updated} transactions."))
+        if updated:
+            self.stdout.write(
+                self.style.SUCCESS(f"[{now_label}] [{group.name}] Successfully categorised {updated}/{len(pending)} transactions.")
+            )
+        else:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"[{now_label}] [{group.name}] Categorised 0/{len(pending)} transactions (AI returned no valid predictions or failed)."
+                )
+            )

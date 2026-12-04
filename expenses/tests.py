@@ -2266,3 +2266,238 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
             self.assertEqual(item.category, expected_cat)
             self.assertEqual(item.category_source, expected_src)
 
+
+class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
+    def test_modern_hdfc_icici_sbi_statement_lines_and_charges_parsed(self):
+        sample = """15/11/2026| 14:22 SWIGGY INSTAMART + 24 C 1,249.00 l
+15/11/2026| 00:00 OFFUS EMI,PRIN NB:03,XXXXXXXXXX9861 C 3,475.00 l
+15/11/2026| 00:00 OFFUS EMI,INT NBR:03,XXXXXXXXXX9861 C 395.00 l
+15/11/2026| 00:00 IGST-CI@18% C 71.10 l
+15/11/2026| 00:00 BPPY CC PAYMENT + C 50,000.00 l
+16-Nov-2026 Principal Amount Amortization - <03/12> - FLIPKART 4,200.00 Dr.
+16-Nov-2026 Interest Amount Amortization - <03/12> - FLIPKART 310.00 Dr.
+17.11.2026 FUEL SURCHARGE 118.00
+18/11/2026 FINANCE CHARGE 450.00
+19/11/2026 UPICC-19-11-2026-XXXX6139 20,000.00 +"""
+        lines = parse_statement_lines(sample)
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(lines[0].description, 'SWIGGY INSTAMART')
+        self.assertEqual(lines[0].amount, Decimal('1249.00'))
+        self.assertFalse(lines[0].is_credit)
+        self.assertTrue(lines[4].is_credit)
+        self.assertEqual(lines[4].amount, Decimal('50000.00'))
+        self.assertEqual(lines[5].txn_date, datetime.date(2026, 11, 16))
+        self.assertEqual(lines[7].txn_date, datetime.date(2026, 11, 17))
+        self.assertTrue(lines[9].is_credit)
+
+        # Charges & GST taxes categorize deterministically as Fees & Charges
+        for desc in ('IGST-CI@18%', 'FUEL SURCHARGE', 'FINANCE CHARGE', 'FOREX MARKUP FEE', 'ANNUAL MEMBERSHIP FEE'):
+            _, key = normalize_merchant(desc)
+            self.assertEqual(brand_category(key, desc), 'Fees & Charges', desc)
+
+    def test_icici_amortization_and_rule3_emi_track_in_emi_schedules(self):
+        from .emi import emi_projection, emi_schedules
+        from .parsing import parse_emi_details
+
+        prin = parse_emi_details('Principal Amount Amortization - <03/12> - FLIPKART')
+        intr = parse_emi_details('Interest Amount Amortization - <03/12> - FLIPKART')
+        self.assertTrue(prin['is_emi'])
+        self.assertTrue(intr['is_emi'])
+        self.assertEqual(prin['component'], 'PRINCIPAL')
+        self.assertEqual(intr['component'], 'INTEREST')
+        self.assertEqual((prin['installment_num'], prin['total_installments']), (3, 12))
+        self.assertEqual(prin['reference'], intr['reference'])
+        self.assertTrue(bool(prin['reference']))
+
+        bajaj = parse_emi_details('BAJAJ FINANCE EMI 04/12')
+        self.assertTrue(bajaj['is_emi'])
+        self.assertEqual((bajaj['installment_num'], bajaj['total_installments']), (4, 12))
+        self.assertTrue(bool(bajaj['reference']))
+
+        smart = parse_emi_details('SMARTEMI,PRIN NB:02,XXXXXXXXXX4321')
+        self.assertTrue(smart['is_emi'])
+        self.assertEqual((smart['component'], smart['installment_num'], smart['reference']), ('PRINCIPAL', 2, '4321'))
+
+        # Reconcile statement containing ICICI amortization + GST charges -> tracked in EMI schedules and Fees & Charges
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='ICICI Bank', last4='5544')
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='PARSED', statement_date=datetime.date(2026, 11, 20),
+        )
+        StatementLine.objects.bulk_create([
+            StatementLine(statement=st, txn_date=datetime.date(2026, 11, 16),
+                          description='Principal Amount Amortization - <03/12> - FLIPKART', amount=Decimal('4200.00')),
+            StatementLine(statement=st, txn_date=datetime.date(2026, 11, 16),
+                          description='Interest Amount Amortization - <03/12> - FLIPKART', amount=Decimal('310.00')),
+            StatementLine(statement=st, txn_date=datetime.date(2026, 11, 16),
+                          description='IGST-CI@18%', amount=Decimal('55.80')),
+        ])
+        reconcile(st)
+
+        scheds = emi_schedules(self.group, today=datetime.date(2026, 11, 25))
+        self.assertEqual(len(scheds), 1)
+        self.assertEqual(scheds[0]['amount'], Decimal('4510.00'))
+        self.assertEqual(scheds[0]['paid'], 3)
+        self.assertEqual(scheds[0]['remaining'], 9)
+
+        dec_plan = emi_projection(self.group, datetime.date(2026, 12, 1), datetime.date(2026, 12, 31),
+                                  today=datetime.date(2026, 12, 1))
+        self.assertEqual(len(dec_plan['items']), 1)
+        self.assertEqual(dec_plan['items'][0]['amount'], Decimal('4510.00'))
+
+        gst_exp = Expense.objects.get(group=self.group, amount=Decimal('55.80'))
+        self.assertFalse(gst_exp.is_emi)
+        self.assertEqual(gst_exp.category.name, 'Fees & Charges')
+
+    def test_failed_statement_preserves_pdf_blob_does_not_block_reupload_and_recovers(self):
+        from .statements import find_duplicate, read_pdf, retry_failed_statements
+
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='8066')
+        st = CardStatement.objects.create(group=self.group, payment_source=card)
+        pdf_bytes = _pdf(pages=1)
+
+        # Simulate initial PDF parse where AI fails and regex finds 0 lines -> FAILED but pdf_blob kept
+        with mock.patch('expenses.statements.pdf_text', return_value='unparseable multi-line layout'):
+            read_pdf(st, pdf_bytes)
+        st.refresh_from_db()
+        self.assertEqual(st.status, 'FAILED')
+        self.assertTrue(bool(st.pdf_blob))
+
+        # A FAILED statement must NOT block a new upload of the same PDF as DUPLICATE
+        st2 = CardStatement(group=self.group, payment_source=card, pdf_sha256=st.pdf_sha256)
+        self.assertIsNone(find_duplicate(st2))
+
+        # Automatic retry recovers the FAILED statement once extraction succeeds
+        with (
+            mock.patch('expenses.ai.ai_available', return_value=True),
+            mock.patch('expenses.statements.pdf_text', return_value=STATEMENT_TEXT),
+        ):
+            recovered = retry_failed_statements(self.group)
+        self.assertEqual(recovered, 1)
+        st.refresh_from_db()
+        self.assertEqual(st.status, 'PARSED')
+        self.assertIsNone(st.pdf_blob)
+        self.assertEqual(st.added_count, 2)
+
+    def test_owner_encrypted_pdf_with_empty_user_password_unlocks(self):
+        import io
+        from pypdf import PdfWriter
+        from .statements import pdf_text
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        writer.encrypt(user_password='', owner_password='bank-owner-secret')
+        buf = io.BytesIO()
+        writer.write(buf)
+        # Should NOT raise PdfPasswordRequired when user_password is empty
+        extracted = pdf_text(buf.getvalue(), '')
+        self.assertIsInstance(extracted, str)
+
+    def test_source_save_immediately_unlocks_locked_statements_in_card_family(self):
+        sibling_card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC', last4='8066')
+        primary_card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='8066')
+        data = _pdf(password='SECRET123')
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=sibling_card, status='NEEDS_PASSWORD',
+            pdf_blob=crypto.encrypt_bytes(data),
+        )
+
+        self.client.force_login(self.user)
+        with mock.patch('expenses.statements.pdf_text', side_effect=lambda b, pw='': STATEMENT_TEXT if pw == 'SECRET123' else (_ for _ in ()).throw(
+            __import__('expenses.statements', fromlist=['PdfPasswordRequired']).PdfPasswordRequired()
+        )):
+            resp = self.client.post(reverse('expenses_source_edit', args=[primary_card.pk]), {
+                'nickname': 'HDFC Regalia',
+                'kind': 'CREDIT_CARD',
+                'institution': 'HDFC Bank',
+                'last4': '8066',
+                'statement_password': 'SECRET123',
+            })
+        self.assertEqual(resp.status_code, 302)
+        st.refresh_from_db()
+        self.assertEqual(st.status, 'PARSED')
+
+    def test_statement_summary_newline_layout_and_card_bill_classification(self):
+        from .parsing import looks_like_card_statement
+
+        self.assertEqual(
+            classify('alerts@hdfcbank.net', 'Your HDFC Credit Card Bill - Nov 2026', 'Total Dues\nRs. 42,150.00\nPayment Due Date\n05 Dec 2026'),
+            'STATEMENT',
+        )
+        self.assertTrue(looks_like_card_statement('SBI Card Monthly Statement', 'Please find attached PDF.', has_pdf=True))
+        summary = parse_statement_summary(
+            'alerts@hdfcbank.net',
+            'HDFC Bank Credit Card Statement',
+            'Card No: XXXX 8066\nTotal Dues\n₹ 42,150.00\nMinimum Dues\n₹ 2,110.00\nPayment Due Date\n05/12/2026',
+        )
+        self.assertEqual(summary.total_due, Decimal('42150.00'))
+        self.assertEqual(summary.min_due, Decimal('2110.00'))
+        self.assertEqual(summary.due_date, datetime.date(2026, 12, 5))
+        self.assertEqual(summary.last4, '8066')
+
+    def test_ai_categorize_day_default_rolling_window_catches_older_pending(self):
+        today = datetime.date(2026, 11, 20)
+        # Expense from 4 days ago (e.g. statement line or delayed alert) + yesterday's expense
+        older = Expense.objects.create(
+            group=self.group, amount=Decimal('750.00'), direction='DEBIT',
+            txn_date=today - datetime.timedelta(days=4), merchant='Local Artisan Bakery',
+            merchant_key='LOCALARTISANBAKERY', source='STATEMENT', category=None, category_source='NONE',
+        )
+        yesterday = Expense.objects.create(
+            group=self.group, amount=Decimal('250.00'), direction='DEBIT',
+            txn_date=today - datetime.timedelta(days=1), merchant='Corner Chai',
+            merchant_key='CORNERCHAI', source='EMAIL', category=None, category_source='NONE',
+        )
+        with (
+            mock.patch('expenses.management.commands.ai_categorize_day.timezone.localdate', return_value=today),
+            mock.patch('expenses.ai.ai_available', return_value=True),
+            mock.patch('expenses.ai.categorise', side_effect=lambda items, cats, examples: {
+                it['id']: ('Food & Dining', 0.92) for it in items
+            }),
+        ):
+            call_command('ai_categorize_day', stdout=mock.MagicMock())
+
+        older.refresh_from_db()
+        yesterday.refresh_from_db()
+        self.assertEqual((older.category.name, older.category_source), ('Food & Dining', 'AI'))
+        self.assertEqual((yesterday.category.name, yesterday.category_source), ('Food & Dining', 'AI'))
+
+    def test_link_propagates_emi_metadata_to_matched_alert(self):
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='8066')
+        alert = Expense.objects.create(
+            group=self.group, amount=Decimal('45000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 10), merchant='Vijay Sales', merchant_key='VIJAYSALES',
+            payment_source=card, source='EMAIL', is_emi=False,
+        )
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='PARSED', statement_date=datetime.date(2026, 11, 20),
+        )
+        StatementLine.objects.create(
+            statement=st, txn_date=datetime.date(2026, 11, 11),
+            description='EMI VIJAY SALES INDIA PRI', amount=Decimal('45000.00'), is_credit=False,
+        )
+        reconcile(st)
+        alert.refresh_from_db()
+        self.assertTrue(alert.is_emi)
+        self.assertEqual(alert.emi_component, 'PURCHASE')
+
+    def test_gmail_message_parts_prefers_html_over_short_boilerplate_plain(self):
+        from .gmail import message_parts
+
+        plain_stub = 'This is a multi-part message in MIME format. Please view this email in HTML.'
+        html_body = '<div><p>HDFC Bank Credit Card ending 8066</p><p>Total Amount Due: Rs 32,450.00</p></div>'
+        msg = {
+            'id': 'm_html',
+            'payload': {
+                'mimeType': 'multipart/alternative',
+                'headers': [{'name': 'Subject', 'value': 'HDFC Credit Card Statement'}],
+                'parts': [
+                    {'mimeType': 'text/plain', 'body': {'data': base64.urlsafe_b64encode(plain_stub.encode()).decode()}},
+                    {'mimeType': 'text/html', 'body': {'data': base64.urlsafe_b64encode(html_body.encode()).decode()}},
+                ],
+            },
+        }
+        _, body, _ = message_parts(msg)
+        self.assertIn('32,450.00', body)
+        self.assertIn('8066', body)
+
+
