@@ -52,6 +52,7 @@ from .services import (
     refresh_commodity_prices,
     refresh_us_stock_prices,
     fetch_and_fill_us_stock_prices,
+    summarize_us_stocks,
     get_growth_data,
     take_monthly_snapshot,
 )
@@ -1065,6 +1066,52 @@ def commodities_detail(request):
         'total_invested': comm['commodity_invested'],
         'total_returns': comm['commodity_returns'],
         'form': CommodityHoldingForm(),
+    })
+
+
+@login_required
+@_require_portfolio
+def us_stocks_detail(request):
+    group = _user_group(request)
+    all_holdings = list(USStockHolding.objects.filter(group=group))
+    all_summary = summarize_us_stocks(all_holdings)
+    valid_symbols = [s['symbol'] for s in all_summary]
+
+    raw_symbol = (request.GET.get('symbol') or '').strip().upper()
+    active_symbol = raw_symbol if raw_symbol in valid_symbols else ''
+    holdings = (
+        [h for h in all_holdings if (h.symbol or '').strip().upper() == active_symbol]
+        if active_symbol else all_holdings
+    )
+    summary_rows = summarize_us_stocks(holdings)
+
+    total_qty = sum((h.quantity for h in holdings), 0)
+    total_invested = sum((h.purchase_value for h in holdings), _ZERO)
+    total_current = sum((h.current_value for h in holdings), _ZERO)
+    total_pnl = total_current - total_invested
+    total_pnl_pct = (
+        (total_pnl / total_invested * Decimal('100')).quantize(Decimal('0.01'))
+        if total_invested else _ZERO
+    )
+    total_current_usd = sum((s['current_value_usd'] for s in summary_rows), _ZERO)
+    latest_usd_inr = next((h.current_usd_inr for h in holdings if h.current_usd_inr), _ZERO)
+    refreshed_dates = [h.last_refreshed for h in holdings if h.last_refreshed]
+    last_refreshed = max(refreshed_dates) if refreshed_dates else None
+
+    return render(request, 'portfolio/us_stocks_detail.html', {
+        'holdings': holdings,
+        'summary_rows': summary_rows,
+        'all_symbols': valid_symbols,
+        'active_symbol': active_symbol,
+        'total_qty': total_qty,
+        'total_invested': total_invested,
+        'total_current': total_current,
+        'total_pnl': total_pnl,
+        'total_pnl_pct': total_pnl_pct,
+        'total_current_usd': total_current_usd,
+        'latest_usd_inr': latest_usd_inr,
+        'last_refreshed': last_refreshed,
+        'form': USStockHoldingForm(),
     })
 
 

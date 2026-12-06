@@ -715,6 +715,91 @@ class ExcludeRealEstateToggleTests(TestCase):
         resp_ex = self.client.get('/portfolio/?ex_re=1')
         self.assertNotIn('Real Estate', [c['name'] for c in resp_ex.context['consolidated_matrix']])
 
+    def test_us_stocks_master_summary_and_detail_view(self):
+        from portfolio.models import USStockHolding
+        from portfolio.services import summarize_us_stocks
+        from tracker.models import AccountGroup, User
+
+        USStockHolding.objects.create(
+            group=self.group, symbol='UBER', company_name='Uber Technologies',
+            quantity=10, vest_date=datetime.date(2026, 3, 15),
+            purchase_price_usd=Decimal('60.00'), current_price_usd=Decimal('75.00'),
+            purchase_usd_inr=Decimal('85.00'), current_usd_inr=Decimal('90.00'),
+            remarks='Q1 Vest',
+        )
+        USStockHolding.objects.create(
+            group=self.group, symbol='uber', company_name='Uber Technologies',
+            quantity=20, vest_date=datetime.date(2026, 9, 15),
+            purchase_price_usd=Decimal('75.00'), current_price_usd=Decimal('75.00'),
+            purchase_usd_inr=Decimal('88.00'), current_usd_inr=Decimal('90.00'),
+            remarks='Q3 Vest',
+        )
+        USStockHolding.objects.create(
+            group=self.group, symbol='GOOG', company_name='Alphabet Inc.',
+            quantity=5, vest_date=datetime.date(2026, 6, 1),
+            purchase_price_usd=Decimal('150.00'), current_price_usd=Decimal('170.00'),
+            purchase_usd_inr=Decimal('86.00'), current_usd_inr=Decimal('90.00'),
+            remarks='Broker lot',
+        )
+        # Another household's holding must never leak
+        other_group = AccountGroup.objects.create(name='OtherUSGroup')
+        USStockHolding.objects.create(
+            group=other_group, symbol='MSFT', company_name='Microsoft Secret',
+            quantity=50, vest_date=datetime.date(2026, 5, 1),
+            purchase_price_usd=Decimal('400.00'), current_price_usd=Decimal('420.00'),
+            purchase_usd_inr=Decimal('85.00'), current_usd_inr=Decimal('90.00'),
+        )
+
+        # 1. Grouping helper math
+        rows = summarize_us_stocks(list(USStockHolding.objects.filter(group=self.group)))
+        self.assertEqual([r['symbol'] for r in rows], ['UBER', 'GOOG'])
+        uber = rows[0]
+        self.assertEqual(uber['vest_count'], 2)
+        self.assertEqual(uber['quantity'], 30)
+        # Weighted avg buy USD: (10*60 + 20*75) / 30 = 2100 / 30 = 70.00
+        self.assertEqual(uber['avg_buy_usd'], Decimal('70.00'))
+        self.assertEqual(uber['current_value_usd'], Decimal('2250.00'))
+        self.assertEqual(uber['current'], Decimal('202500.00'))
+
+        # 2. Master page shows grouped summary + total + links to detail (not raw per-vest rows)
+        master_resp = self.client.get('/portfolio/')
+        self.assertEqual(master_resp.status_code, 200)
+        self.assertEqual(len(master_resp.context['us_stocks_summary']), 2)
+        self.assertEqual(master_resp.context['us_stocks_qty'], 35)
+        self.assertContains(master_resp, '/portfolio/us-stocks/')
+        self.assertContains(master_resp, '2 vests')
+        self.assertContains(master_resp, 'Total US Stocks (3 Vests)')
+        self.assertNotContains(master_resp, 'Q1 Vest')
+        self.assertNotContains(master_resp, 'MSFT')
+
+        # 3. Detail page shows all individual vest lots, supports ?symbol= filter, and ignores XSS/invalid symbol
+        detail_resp = self.client.get('/portfolio/us-stocks/')
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertEqual(len(detail_resp.context['holdings']), 3)
+        self.assertContains(detail_resp, 'Q1 Vest')
+        self.assertContains(detail_resp, 'Q3 Vest')
+        self.assertContains(detail_resp, 'Broker lot')
+        self.assertNotContains(detail_resp, 'Microsoft Secret')
+
+        uber_resp = self.client.get('/portfolio/us-stocks/?symbol=UBER')
+        self.assertEqual(uber_resp.status_code, 200)
+        self.assertEqual(uber_resp.context['active_symbol'], 'UBER')
+        self.assertEqual(len(uber_resp.context['holdings']), 2)
+        self.assertEqual(uber_resp.context['total_qty'], 30)
+        self.assertNotContains(uber_resp, 'Broker lot')
+
+        xss_resp = self.client.get('/portfolio/us-stocks/', {'symbol': '<script>alert(1)</script>'})
+        self.assertEqual(xss_resp.status_code, 200)
+        self.assertEqual(xss_resp.context['active_symbol'], '')
+        self.assertNotContains(xss_resp, '<script>alert(1)</script>')
+
+        # 4. RBAC: user without portfolio permission gets 403
+        no_pf_user = User.objects.create_user(
+            username='no_pf_us_stock', password='x', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(no_pf_user)
+        self.assertEqual(self.client.get('/portfolio/us-stocks/').status_code, 403)
+
     def test_toggle_rebases_goals_roadmap(self):
         from portfolio.models import FinancialGoal
         from portfolio.services import fy_start_year
