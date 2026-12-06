@@ -518,6 +518,73 @@ def without_real_estate(summary, group):
     }
 
 
+def summarize_us_stocks(holdings):
+    """Group USStockHolding vest lots by ticker symbol into summary rows sorted by value."""
+    grouped = {}
+    for h in holdings:
+        sym = (h.symbol or 'US').strip().upper()
+        rec = grouped.get(sym)
+        if rec is None:
+            rec = {
+                'symbol': sym,
+                'company_name': h.company_name,
+                'vest_count': 0,
+                'quantity': 0,
+                'cost_usd_total': _ZERO,
+                'current_price_usd': h.current_price_usd or _ZERO,
+                'current_usd_inr': h.current_usd_inr or _ZERO,
+                'invested': _ZERO,
+                'current': _ZERO,
+                'latest_vest_date': h.vest_date,
+                'last_refreshed': h.last_refreshed,
+            }
+            grouped[sym] = rec
+        rec['vest_count'] += 1
+        qty = h.quantity or 0
+        rec['quantity'] += qty
+        rec['cost_usd_total'] += Decimal(qty) * (h.purchase_price_usd or _ZERO)
+        rec['invested'] += h.purchase_value
+        rec['current'] += h.current_value
+        if h.vest_date and (rec['latest_vest_date'] is None or h.vest_date > rec['latest_vest_date']):
+            rec['latest_vest_date'] = h.vest_date
+            if h.company_name:
+                rec['company_name'] = h.company_name
+        if not rec['current_price_usd'] and h.current_price_usd:
+            rec['current_price_usd'] = h.current_price_usd
+        if not rec['current_usd_inr'] and h.current_usd_inr:
+            rec['current_usd_inr'] = h.current_usd_inr
+        if h.last_refreshed and (rec['last_refreshed'] is None or h.last_refreshed > rec['last_refreshed']):
+            rec['last_refreshed'] = h.last_refreshed
+
+    rows = []
+    for rec in grouped.values():
+        qty = rec['quantity']
+        avg_buy_usd = (
+            (rec['cost_usd_total'] / Decimal(qty)).quantize(Decimal('0.01'))
+            if qty else _ZERO
+        )
+        current_value_usd = (Decimal(qty) * rec['current_price_usd']).quantize(Decimal('0.01'))
+        pnl = rec['current'] - rec['invested']
+        rows.append({
+            'symbol': rec['symbol'],
+            'company_name': rec['company_name'],
+            'vest_count': rec['vest_count'],
+            'quantity': qty,
+            'avg_buy_usd': avg_buy_usd,
+            'current_price_usd': rec['current_price_usd'],
+            'current_usd_inr': rec['current_usd_inr'],
+            'current_value_usd': current_value_usd,
+            'invested': rec['invested'],
+            'current': rec['current'],
+            'pnl': pnl,
+            'pnl_pct': _pct(pnl, rec['invested']),
+            'latest_vest_date': rec['latest_vest_date'],
+            'last_refreshed': rec['last_refreshed'],
+        })
+    rows.sort(key=lambda r: (r['current'], r['quantity']), reverse=True)
+    return rows
+
+
 def get_portfolio_summary(group=None, is_baby=False):
     """Aggregate every asset class into a master portfolio summary dict, scoped to group."""
 
@@ -587,8 +654,11 @@ def get_portfolio_summary(group=None, is_baby=False):
     crypto_current = crypto_agg['current'] or _ZERO
 
     us_stocks = list(_gf(USStockHolding.objects.filter(is_baby=is_baby), group).all())
+    us_stocks_summary = summarize_us_stocks(us_stocks)
+    us_stocks_qty = sum((h.quantity for h in us_stocks), 0)
     us_stocks_invested = sum((h.purchase_value for h in us_stocks), _ZERO)
     us_stocks_current = sum((h.current_value for h in us_stocks), _ZERO)
+    us_stocks_returns = us_stocks_current - us_stocks_invested
 
     real_estate_holdings = list(_gf(RealEstateHolding.objects.filter(is_baby=is_baby), group).all())
     real_estate_invested = sum((h.total_cost_basis for h in real_estate_holdings), _ZERO)
@@ -730,9 +800,12 @@ def get_portfolio_summary(group=None, is_baby=False):
         'pf_entries': get_pf_fy_breakdown(group=group, is_baby=is_baby)[:10],
         'nps_entries': [] if is_baby else _gf(NPSEntry.objects, group).all()[:10],
         'us_stocks': us_stocks,
+        'us_stocks_summary': us_stocks_summary,
+        'us_stocks_qty': us_stocks_qty,
         'us_stocks_invested': us_stocks_invested,
         'us_stocks_current': us_stocks_current,
-        'us_stocks_returns': us_stocks_current - us_stocks_invested,
+        'us_stocks_returns': us_stocks_returns,
+        'us_stocks_pnl_pct': _pct(us_stocks_returns, us_stocks_invested),
         'real_estate_holdings': real_estate_holdings,
         'real_estate_invested': real_estate_invested,
         'real_estate_current': real_estate_current,

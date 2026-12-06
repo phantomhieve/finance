@@ -19,6 +19,7 @@ urlpatterns = [
     path('bonds/', views.bonds_detail, name='bonds_detail'),
     path('crypto/', views.crypto_detail, name='crypto_detail'),
     path('commodities/', views.commodities_detail, name='commodities_detail'),
+    path('us-stocks/', views.us_stocks_detail, name='us_stocks_detail'),
     path('real-estate/', views.real_estate_detail, name='real_estate_detail'),
 
     # Actions

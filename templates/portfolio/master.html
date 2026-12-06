@@ -659,103 +659,117 @@
     </div>
   </div>
 
-  {# US Stocks & RSUs Ledger #}
+  {# US Stocks & RSUs Summary Ledger #}
   <div class="v-panel mt-4">
-    <div class="v-panel-header">
+    <div class="v-panel-header flex-wrap gap-2">
       <div class="flex items-center gap-2">
         <h3 class="v-panel-title">US Stocks &amp; RSUs</h3>
         <span class="v-delta v-delta-neutral text-xs font-semibold tabular-nums">{{ us_stocks_current|inr }}</span>
       </div>
-      <button type="button" class="v-btn v-btn-secondary v-btn-sm" onclick="openAddUSStockModal()">
-        <span class="material-symbols-outlined text-sm">add</span>Add RSU Vest
-      </button>
+      <div class="flex items-center gap-1.5">
+        <a href="{% url 'us_stocks_detail' %}" class="v-btn v-btn-ghost v-btn-xs text-primary">
+          View All <span class="material-symbols-outlined text-xs">arrow_forward</span>
+        </a>
+        <button type="button" class="v-btn v-btn-secondary v-btn-sm" onclick="openAddUSStockModal()">
+          <span class="material-symbols-outlined text-sm">add</span>Add RSU Vest
+        </button>
+      </div>
     </div>
     <div class="v-panel-body p-0">
-      {% if us_stocks %}
+      {% if us_stocks_summary %}
       <div class="hidden md:block v-panel-table overflow-x-auto">
         <table class="v-table">
           <thead>
             <tr>
               <th>Symbol &amp; Company</th>
-              <th class="v-num">Qty</th>
-              <th>Vest Date</th>
-              <th class="v-num">Buy Price ($)</th>
+              <th class="v-num">Shares</th>
+              <th class="v-num">Avg Buy ($)</th>
               <th class="v-num">LTP ($)</th>
               <th class="v-num">Invested (₹)</th>
               <th class="v-num">Current (₹)</th>
               <th class="v-num">Unrealized P&amp;L</th>
-              <th class="text-right w-14">Action</th>
+              <th class="text-right">Details</th>
             </tr>
           </thead>
           <tbody>
-            {% for h in us_stocks %}
+            {% for s in us_stocks_summary %}
             <tr>
               <td>
-                <div class="font-bold text-xs text-base-content">{{ h.symbol }}</div>
-                <div class="text-xs text-base-content/50">{{ h.company_name }}</div>
+                <div class="font-bold text-xs text-base-content">{{ s.symbol }}</div>
+                <div class="text-xs text-base-content/50">{{ s.company_name }} &middot; {{ s.vest_count }} vest{{ s.vest_count|pluralize }}</div>
               </td>
-              <td class="v-num text-xs font-semibold">{{ h.quantity }}</td>
-              <td class="text-xs text-base-content/65 whitespace-nowrap tabular-nums">{{ h.vest_date|date:"d M Y" }}</td>
-              <td class="v-num text-xs text-base-content/65">${{ h.purchase_price_usd|floatformat:2 }}</td>
-              <td class="v-num text-xs font-semibold text-base-content">${{ h.current_price_usd|floatformat:2 }}</td>
-              <td class="v-num text-xs text-base-content/80">{{ h.purchase_value|inr }}</td>
-              <td class="v-num text-xs font-bold text-base-content">{{ h.current_value|inr }}</td>
-              <td class="v-num text-xs font-semibold {% if h.pnl >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
-                {% if h.pnl >= 0 %}+{% endif %}{{ h.pnl|inr }}
-                <div class="text-xs opacity-75">{{ h.pnl_pct }}%</div>
+              <td class="v-num text-xs font-semibold tabular-nums">{{ s.quantity }}</td>
+              <td class="v-num text-xs text-base-content/65 tabular-nums">${{ s.avg_buy_usd|floatformat:2 }}</td>
+              <td class="v-num text-xs font-semibold text-base-content tabular-nums">${{ s.current_price_usd|floatformat:2 }}</td>
+              <td class="v-num text-xs text-base-content/80 tabular-nums">{{ s.invested|inr }}</td>
+              <td class="v-num text-xs font-bold text-base-content tabular-nums">{{ s.current|inr }}</td>
+              <td class="v-num text-xs font-semibold tabular-nums {% if s.pnl >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
+                {% if s.pnl >= 0 %}+{% endif %}{{ s.pnl|inr }}
+                <div class="text-xs opacity-75">{% if s.pnl >= 0 %}+{% endif %}{{ s.pnl_pct }}%</div>
               </td>
               <td class="text-right">
-                <button type="button" class="v-icon-btn" aria-label="Edit {{ h.symbol }} RSU" data-edit-usstock
-                        data-id="{{ h.id }}" data-symbol="{{ h.symbol }}" data-company="{{ h.company_name }}"
-                        data-qty="{{ h.quantity }}" data-vest="{{ h.vest_date|date:'Y-m-d' }}"
-                        data-buyprice="{{ h.purchase_price_usd }}" data-buyrate="{{ h.purchase_usd_inr }}"
-                        data-remarks="{{ h.remarks }}">
-                  <span class="material-symbols-outlined text-sm">edit</span>
-                </button>
+                <a href="{% url 'us_stocks_detail' %}?symbol={{ s.symbol|urlencode }}" class="v-btn v-btn-ghost v-btn-xs text-primary">
+                  Detail <span class="material-symbols-outlined text-xs">arrow_forward</span>
+                </a>
               </td>
             </tr>
             {% endfor %}
           </tbody>
+          <tfoot>
+            <tr class="total-row border-t-2 border-[var(--v-hairline)] font-bold">
+              <td class="text-xs text-base-content">Total US Stocks ({{ us_stocks|length }} Vest{{ us_stocks|length|pluralize }})</td>
+              <td class="v-num text-xs text-base-content tabular-nums">{{ us_stocks_qty }}</td>
+              <td colspan="2"></td>
+              <td class="v-num text-xs text-base-content tabular-nums">{{ us_stocks_invested|inr }}</td>
+              <td class="v-num text-xs text-base-content tabular-nums">{{ us_stocks_current|inr }}</td>
+              <td class="v-num text-xs font-bold tabular-nums {% if us_stocks_returns >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
+                {% if us_stocks_returns >= 0 %}+{% endif %}{{ us_stocks_returns|inr }}
+                <div class="text-xs opacity-75">{% if us_stocks_returns >= 0 %}+{% endif %}{{ us_stocks_pnl_pct }}%</div>
+              </td>
+              <td></td>
+            </tr>
+          </tfoot>
         </table>
       </div>
 
-      {# Mobile & Small Tablet Rows #}
+      {# Mobile & Small Tablet Summary Rows #}
       <div class="md:hidden divide-y divide-[var(--v-hairline)]">
-        {% for h in us_stocks %}
-        <div class="v-mobile-row flex-col !items-stretch gap-2">
+        {% for s in us_stocks_summary %}
+        <a href="{% url 'us_stocks_detail' %}?symbol={{ s.symbol|urlencode }}"
+           class="v-mobile-row flex-col !items-stretch gap-2 text-inherit no-underline active:bg-base-content/5">
           <div class="w-full flex items-start justify-between gap-2">
             <div class="min-w-0">
-              <div class="font-bold text-sm text-base-content truncate">{{ h.symbol }} &middot; {{ h.company_name }}</div>
+              <div class="font-bold text-sm text-base-content truncate">{{ s.symbol }} &middot; {{ s.company_name }}</div>
               <div class="text-xs text-base-content/55 mt-0.5 tabular-nums">
-                <span class="font-semibold">{{ h.quantity }} shares</span> &middot; Vest {{ h.vest_date|date:"d M Y" }}
+                <span class="font-semibold">{{ s.quantity }} shares</span> &middot; {{ s.vest_count }} vest{{ s.vest_count|pluralize }}
               </div>
             </div>
-            <button type="button" class="v-icon-btn shrink-0" aria-label="Edit {{ h.symbol }} RSU" data-edit-usstock
-                    data-id="{{ h.id }}" data-symbol="{{ h.symbol }}" data-company="{{ h.company_name }}"
-                    data-qty="{{ h.quantity }}" data-vest="{{ h.vest_date|date:'Y-m-d' }}"
-                    data-buyprice="{{ h.purchase_price_usd }}" data-buyrate="{{ h.purchase_usd_inr }}"
-                    data-remarks="{{ h.remarks }}">
-              <span class="material-symbols-outlined text-base">edit</span>
-            </button>
+            <span class="inline-flex items-center gap-0.5 text-xs font-semibold text-primary shrink-0">
+              Detail <span class="material-symbols-outlined text-sm">arrow_forward</span>
+            </span>
           </div>
           <div class="w-full grid grid-cols-3 gap-2 pt-2 border-t border-[var(--v-hairline)] text-xs tabular-nums">
             <div>
               <span class="text-xs text-base-content/45 block">LTP ($)</span>
-              <span class="font-medium text-base-content mt-0.5 block">${{ h.current_price_usd|floatformat:2 }}</span>
+              <span class="font-medium text-base-content mt-0.5 block">${{ s.current_price_usd|floatformat:2 }}</span>
             </div>
             <div>
               <span class="text-xs text-base-content/45 block">Current (₹)</span>
-              <span class="font-bold text-base-content mt-0.5 block">{{ h.current_value|inr }}</span>
+              <span class="font-bold text-base-content mt-0.5 block">{{ s.current|inr }}</span>
             </div>
             <div class="text-right">
               <span class="text-xs text-base-content/45 block">P&amp;L</span>
-              <span class="font-bold mt-0.5 block {% if h.pnl >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
-                {% if h.pnl >= 0 %}+{% endif %}{{ h.pnl|inr }}
+              <span class="font-bold mt-0.5 block {% if s.pnl >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
+                {% if s.pnl >= 0 %}+{% endif %}{{ s.pnl|inr }}
               </span>
             </div>
           </div>
-        </div>
+        </a>
         {% endfor %}
+        <div class="px-4 py-3 bg-base-200/40 flex items-center justify-between text-xs font-bold tabular-nums">
+          <span class="text-base-content/80">Total ({{ us_stocks_qty }} shares)</span>
+          <span class="text-base-content">{{ us_stocks_current|inr }}</span>
+        </div>
       </div>
       {% else %}
       <div class="p-6 text-center text-xs text-base-content/50">No US RSU stock holdings recorded. Track foreign equity grants here.</div>
@@ -1606,79 +1620,7 @@
 {% include 'portfolio/_commodity_form_modal.html' with modal_id="addCommodityModal" form_id="commodityForm" title_id="commodityModalTitle" delete_btn_id="commodityDeleteBtn" delete_form_id="deleteCommodityForm" form_obj=commodity_form is_baby=False %}
 
 {# US Stock Modal #}
-<dialog class="modal modal-bottom sm:modal-middle" id="addUSStockModal">
-  <div class="modal-box max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain">
-    <div class="v-modal-header flex items-center justify-between gap-3 pb-3 mb-4 border-b border-[var(--v-hairline)]">
-      <h3 class="font-semibold text-base text-base-content flex items-center gap-2" id="usStockModalTitle">
-        <span class="material-symbols-outlined text-primary text-xl">language</span>Add RSU Holding
-      </h3>
-      <button type="button" class="v-icon-btn" onclick="closeModal('addUSStockModal')" aria-label="Close">
-        <span class="material-symbols-outlined text-lg">close</span>
-      </button>
-    </div>
-
-    <form id="usStockForm" method="post" action="{% url 'add_us_stock' %}">
-      {% csrf_token %}
-      <input type="hidden" name="next" value="{{ request.get_full_path }}">
-
-      <div class="v-form-grid">
-        <div class="v-form-grid-2">
-          <label class="form-field v-field">
-            <span class="v-label">Stock Ticker Symbol</span>
-            {{ us_stock_form.symbol }}
-          </label>
-          <label class="form-field v-field">
-            <span class="v-label">Company Name</span>
-            {{ us_stock_form.company_name }}
-          </label>
-        </div>
-
-        <div class="v-form-grid-2">
-          <label class="form-field v-field">
-            <span class="v-label">Quantity (Shares)</span>
-            {{ us_stock_form.quantity }}
-          </label>
-          <label class="form-field v-field">
-            <span class="v-label">Vest Date</span>
-            {{ us_stock_form.vest_date }}
-          </label>
-        </div>
-
-        <div class="v-form-grid-2">
-          <label class="form-field v-field">
-            <span class="v-label">Buy Price (USD) <span class="text-base-content/40 font-normal normal-case tracking-normal">auto if blank</span></span>
-            {{ us_stock_form.purchase_price_usd }}
-          </label>
-          <label class="form-field v-field">
-            <span class="v-label">USD/INR Rate <span class="text-base-content/40 font-normal normal-case tracking-normal">auto</span></span>
-            {{ us_stock_form.purchase_usd_inr }}
-          </label>
-        </div>
-
-        <label class="form-field v-field">
-          <span class="v-label">Remarks <span class="text-base-content/40 font-normal normal-case tracking-normal">optional</span></span>
-          {{ us_stock_form.remarks }}
-        </label>
-      </div>
-
-      <div class="v-modal-footer modal-action flex-wrap items-center gap-2 mt-6 pt-3 border-t border-[var(--v-hairline)]">
-        <button type="button" id="usStockDeleteBtn" class="v-btn v-btn-danger mr-auto hidden" style="display:none" onclick="confirmDelete('deleteUSStockForm')">
-          <span class="material-symbols-outlined text-base">delete</span>Delete
-        </button>
-        <button type="button" class="v-btn v-btn-ghost" onclick="closeModal('addUSStockModal')">Cancel</button>
-        <button type="submit" class="v-btn v-btn-primary">
-          <span class="material-symbols-outlined text-base">save</span>Save Holding
-        </button>
-      </div>
-    </form>
-
-    <form id="deleteUSStockForm" method="post" action="" class="hidden">
-      {% csrf_token %}
-      <input type="hidden" name="next" value="{{ request.get_full_path }}">
-    </form>
-  </div>
-  <form method="dialog" class="modal-backdrop"><button aria-label="Close modal">close</button></form>
-</dialog>
+{% include 'portfolio/_us_stock_form_modal.html' with form_obj=us_stock_form is_baby=False %}
 
 {# Real Estate Modal #}
 {% include 'portfolio/_real_estate_form_modal.html' with form_obj=real_estate_form is_baby=False %}
