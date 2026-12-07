@@ -46,7 +46,6 @@ from .services import (
     get_pf_summary,
     get_pf_fy_breakdown,
     _parse_inr,
-    without_real_estate,
     get_commodity_summary,
     sync_zerodha_from_sheets,
     refresh_commodity_prices,
@@ -470,7 +469,7 @@ def _insight_cooldown_hint(group=None):
 def _insight_can_generate(group):
     """Check if enough time has passed since the last AI insight generation."""
     from django.utils import timezone as _tz
-    qs = PortfolioInsight.objects.filter(group=group).order_by('-generated_at')
+    qs = PortfolioInsight.objects.filter(group=group).defer('prompt_data').order_by('-generated_at')
     latest = qs.first()
     if not latest:
         return latest, True
@@ -479,12 +478,17 @@ def _insight_can_generate(group):
     return latest, can
 
 
-def _pf_member_names(group):
+def _pf_member_names(group, existing_pf_names=None):
     """Return suggested family member names for PF entries (from existing entries + household users)."""
     from tracker.models import User as TrackerUser
     names = {'Atul', 'Kanika'}
     if group:
-        for n in PFEntry.objects.filter(group=group).values_list('account_name', flat=True).distinct():
+        pf_names = (
+            existing_pf_names
+            if existing_pf_names is not None
+            else PFEntry.objects.filter(group=group).values_list('account_name', flat=True).distinct()
+        )
+        for n in pf_names:
             if n and n.strip():
                 names.add(n.strip())
         for first_name, username in TrackerUser.objects.filter(group=group).values_list('first_name', 'username'):
@@ -499,13 +503,12 @@ def _pf_member_names(group):
 def master_portfolio(request):
     group = _user_group(request)
     _auto_snapshot(group)
-    summary = get_portfolio_summary(group)
     if request.GET.get('ex_re') in ('0', '1'):
         request.session['pf_exclude_re'] = request.GET['ex_re'] == '1'
+    want_ex_re = request.session.get('pf_exclude_re', True)
+    summary = get_portfolio_summary(group, exclude_real_estate=want_ex_re)
     has_real_estate = summary['real_estate_current'] > 0
-    exclude_re = has_real_estate and request.session.get('pf_exclude_re', True)
-    if exclude_re:
-        summary = without_real_estate(summary, group)
+    exclude_re = has_real_estate and want_ex_re
     latest_insight, can_generate = _insight_can_generate(group)
     if latest_insight and latest_insight.insights.get('insights'):
         sev_order = {'critical': 0, 'warning': 1, 'info': 2, 'positive': 3}
@@ -526,7 +529,9 @@ def master_portfolio(request):
         'insight_cooldown_days_hint': _insight_cooldown_hint(group),
         'epf_form': EPFEntryForm(),
         'pf_form': PFEntryForm(),
-        'pf_member_names': _pf_member_names(group),
+        'pf_member_names': _pf_member_names(
+            group, existing_pf_names=[a['account_name'] for a in summary['pf_accounts']],
+        ),
         'nps_form': NPSEntryForm(group=group),
         'fd_form': FixedDepositForm(),
         'cash_form': CashPositionForm(),
@@ -1502,12 +1507,20 @@ def baby_portfolio(request):
     group = _user_group(request)
     summary = get_portfolio_summary(group, is_baby=True)
     
-    # Query baby holdings to list them in the template
-    acct_ids = ZerodhaAccount.objects.filter(group=group).values_list('id', flat=True)
-    baby_stocks = StockHolding.objects.filter(account_id__in=acct_ids, is_baby=True).select_related('account').order_by('symbol')
-    baby_index_mf = MutualFundHolding.objects.filter(account_id__in=acct_ids, fund_type='INDEX', is_baby=True).select_related('account').order_by('fund_name')
-    baby_other_mf = MutualFundHolding.objects.filter(account_id__in=acct_ids, fund_type='OTHER', is_baby=True).select_related('account').order_by('fund_name')
-    
+    # Reuse Zerodha account IDs from summary and fetch holdings once (2 queries instead of 7)
+    acct_ids = [a['account'].id for a in summary['accounts']]
+    all_stocks = list(
+        StockHolding.objects.filter(account_id__in=acct_ids).select_related('account').order_by('symbol')
+    ) if acct_ids else []
+    all_mfs = list(
+        MutualFundHolding.objects.filter(account_id__in=acct_ids).select_related('account').order_by('fund_name')
+    ) if acct_ids else []
+    all_index_mf = [m for m in all_mfs if m.fund_type == 'INDEX']
+    all_other_mf = [m for m in all_mfs if m.fund_type == 'OTHER']
+    baby_stocks = [s for s in all_stocks if s.is_baby]
+    baby_index_mf = [m for m in all_index_mf if m.is_baby]
+    baby_other_mf = [m for m in all_other_mf if m.is_baby]
+
     labels = []
     values = []
     for a in summary['assets']:
@@ -1515,7 +1528,7 @@ def baby_portfolio(request):
         if val > 0:
             labels.append(a['name'])
             values.append(val)
-            
+
     pf_chart_data = {
         'labels': labels,
         'values': values,
@@ -1527,12 +1540,14 @@ def baby_portfolio(request):
         'baby_index_mf': baby_index_mf,
         'baby_other_mf': baby_other_mf,
         # ALL Zerodha holdings from master portfolio (used by the "Select Holdings" modal)
-        'all_stocks': StockHolding.objects.filter(account_id__in=acct_ids).select_related('account').order_by('symbol'),
-        'all_index_mf': MutualFundHolding.objects.filter(account_id__in=acct_ids, fund_type='INDEX').select_related('account').order_by('fund_name'),
-        'all_other_mf': MutualFundHolding.objects.filter(account_id__in=acct_ids, fund_type='OTHER').select_related('account').order_by('fund_name'),
+        'all_stocks': all_stocks,
+        'all_index_mf': all_index_mf,
+        'all_other_mf': all_other_mf,
         'epf_form': EPFEntryForm(),
         'pf_form': PFEntryForm(initial={'is_baby': True}),
-        'pf_member_names': _pf_member_names(group),
+        'pf_member_names': _pf_member_names(
+            group, existing_pf_names=[a['account_name'] for a in summary['pf_accounts']],
+        ),
         'nps_form': NPSEntryForm(group=group),
         'fd_form': FixedDepositForm(initial={'is_baby': True}),
         'cash_form': CashPositionForm(initial={'is_baby': True}),

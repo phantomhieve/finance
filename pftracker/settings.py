@@ -181,9 +181,11 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'pftracker.middleware.SlidingSessionMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'django.middleware.csp.ContentSecurityPolicyMiddleware',
+    'pftracker.middleware.AdminUnfoldCSPMiddleware',
     'allauth.account.middleware.AccountMiddleware',
 ]
 
@@ -318,14 +320,14 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 CRISPY_ALLOWED_TEMPLATE_PACKS = "bootstrap5"
 CRISPY_TEMPLATE_PACK = "bootstrap5"
 
-# Content-Security-Policy: allow inline scripts and Chart.js CDN so dashboard/forms work.
-# (If you use Cloudflare and still see CSP blocking, relax or remove CSP in Cloudflare.)
+# Content-Security-Policy: allow inline scripts and Chart.js/Tailwind CDN so dashboard/forms work.
+# 'unsafe-eval' is intentionally omitted here and scoped only to /vault-manage/ (Unfold Alpine.js)
+# via AdminUnfoldCSPMiddleware.
 SECURE_CSP = {
     "default-src": [CSP.SELF],
     "script-src": [
         CSP.SELF,
         CSP.UNSAFE_INLINE,
-        CSP.UNSAFE_EVAL,
         "https://cdn.jsdelivr.net",
     ],
     "style-src": [
@@ -370,12 +372,12 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'
 
-# Session expiry — 30 days, persistent across browser restarts, renewed on activity (sliding).
+# Session expiry — 30 days, persistent across browser restarts, renewed daily via SlidingSessionMiddleware.
 # The portfolio / jewellery vaults and the expenses vault keep their own short unlock TTL on top of this,
 # so a long login session does not weaken the second factor on sensitive data.
 SESSION_COOKIE_AGE = int(os.environ.get('DJANGO_SESSION_DAYS', '30')) * 24 * 60 * 60
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
-SESSION_SAVE_EVERY_REQUEST = True
+SESSION_SAVE_EVERY_REQUEST = False
 
 # How long a password/passkey unlock keeps Expenses open (portfolio & jewellery stay at 30 min).
 EXPENSES_UNLOCK_TTL = int(os.environ.get('EXPENSES_UNLOCK_TTL_SECONDS', str(4 * 60 * 60)))
@@ -445,7 +447,7 @@ OAUTH2_PROVIDER = {
     'DCR_REGISTRATION_PERMISSION_CLASSES': (
         'mcp_server.oauth.AuthorizationCodeOnlyDCRPermission',
     ),
-    'CIMD_ENABLED': True,
+    'CIMD_ENABLED': False,
     # RFC 9700 (OAuth 2.0 Security BCP) hardening. Left off on purpose (would force every MCP client
     # to re-authorise or break loopback redirects): COMPLIANT_BCP_RFC9700_TOKEN_STORAGE,
     # ..._AUTHZ_RESPONSE_ISS and removing 'http' from ALLOWED_REDIRECT_URI_SCHEMES.

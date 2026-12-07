@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import cloudscraper
 import requests
 from django.conf import settings
-from django.db.models import Case, F, Sum, When
+from django.db.models import Case, Sum, When
 from django.utils import timezone
 
 from pftracker.utils import (
@@ -40,7 +40,8 @@ def _parse_inr(value):
     if cleaned in ('-', '', '—'):
         return _ZERO
     try:
-        return Decimal(cleaned)
+        val = Decimal(cleaned)
+        return val if val.is_finite() else _ZERO
     except (InvalidOperation, TypeError, ValueError):
         return _ZERO
 
@@ -93,17 +94,40 @@ def get_pf_summary(group=None, is_baby=False):
     }
 
 
-def get_pf_fy_breakdown(group=None, selected_member=None, is_baby=False):
-    """
-    Aggregate PF (Provident Fund) entries into Financial Year milestones per account/member.
-    Computes opening balance, contributions, interest earned, annual addition, closing balance,
-    and effective annual yield percentage.
-    """
-    qs = _gf(PFEntry.objects.filter(is_baby=is_baby), group)
-    if selected_member:
-        qs = qs.filter(account_name__iexact=selected_member.strip())
+def _build_pf_summary_from_entries(entries):
+    """Compute PF summary totals and per-member breakdown from pre-fetched PFEntry rows."""
+    member_map = {}
+    for e in entries:
+        raw_name = (e.account_name or 'Primary').strip()
+        key = raw_name.lower()
+        contrib = e.contribution or _ZERO
+        interest = e.interest or _ZERO
+        rec = member_map.setdefault(key, {
+            'account_name': raw_name,
+            'contrib': _ZERO,
+            'interest': _ZERO,
+            'balance': _ZERO,
+        })
+        rec['contrib'] += contrib
+        rec['interest'] += interest
+        rec['balance'] = rec['contrib'] + rec['interest']
 
-    entries = list(qs)
+    pf_accounts = sorted(member_map.values(), key=lambda x: x['balance'], reverse=True)
+    pf_total_contrib = sum((m['contrib'] for m in pf_accounts), _ZERO)
+    pf_total_interest = sum((m['interest'] for m in pf_accounts), _ZERO)
+    pf_balance = pf_total_contrib + pf_total_interest
+    for m in pf_accounts:
+        m['pct'] = _pct(m['balance'], pf_balance)
+    return {
+        'pf_total_contrib': pf_total_contrib,
+        'pf_total_interest': pf_total_interest,
+        'pf_balance': pf_balance,
+        'pf_accounts': pf_accounts,
+    }
+
+
+def _build_pf_fy_rows(entries):
+    """Build sorted FY breakdown rows from pre-fetched PFEntry rows."""
     if not entries:
         return []
 
@@ -148,8 +172,21 @@ def get_pf_fy_breakdown(group=None, selected_member=None, is_baby=False):
     return fy_rows
 
 
-def get_commodity_summary(group=None, is_baby=False):
-    """Aggregate commodity holdings into gold/silver weights, values, and P&L."""
+def get_pf_fy_breakdown(group=None, selected_member=None, is_baby=False):
+    """
+    Aggregate PF (Provident Fund) entries into Financial Year milestones per account/member.
+    Computes opening balance, contributions, interest earned, annual addition, closing balance,
+    and effective annual yield percentage.
+    """
+    qs = _gf(PFEntry.objects.filter(is_baby=is_baby), group)
+    if selected_member:
+        qs = qs.filter(account_name__iexact=selected_member.strip())
+
+    return _build_pf_fy_rows(list(qs))
+
+
+def _build_commodity_summary_from_holdings(holdings):
+    """Build commodity totals, rates, and pre-cached gold/silver lists from pre-fetched CommodityHolding rows."""
     prices = {p.commodity_type: p for p in CommodityPrice.objects.filter(
         commodity_type__in=('GOLD', 'SILVER'),
     )}
@@ -158,17 +195,25 @@ def get_commodity_summary(group=None, is_baby=False):
     gold_rate = gold_price.rate_per_gram if gold_price else _ZERO
     silver_rate = silver_price.rate_per_gram if silver_price else _ZERO
 
-    comm_agg = _gf(CommodityHolding.objects.filter(is_baby=is_baby), group).aggregate(
-        gold_weight=Sum(Case(When(commodity_type='GOLD', then='weight_grams'), default=_ZERO)),
-        silver_weight=Sum(Case(When(commodity_type='SILVER', then='weight_grams'), default=_ZERO)),
-        invested=Sum(F('weight_grams') * F('purchase_price_per_gram')),
-    )
-    gold_weight = comm_agg['gold_weight'] or _ZERO
-    silver_weight = comm_agg['silver_weight'] or _ZERO
+    gold_holdings = []
+    silver_holdings = []
+    gold_weight = _ZERO
+    silver_weight = _ZERO
+    invested = _ZERO
+    for h in holdings:
+        if h.commodity_type == 'GOLD':
+            h._cached_rate = gold_rate
+            gold_holdings.append(h)
+            gold_weight += h.weight_grams
+        elif h.commodity_type == 'SILVER':
+            h._cached_rate = silver_rate
+            silver_holdings.append(h)
+            silver_weight += h.weight_grams
+        invested += h.weight_grams * h.purchase_price_per_gram
+
     gold_value = (gold_weight * gold_rate).quantize(_ROUND2) if gold_rate else _ZERO
     silver_value = (silver_weight * silver_rate).quantize(_ROUND2) if silver_rate else _ZERO
     total = gold_value + silver_value
-    invested = comm_agg['invested'] or _ZERO
 
     return {
         'gold_price_obj': gold_price,
@@ -182,7 +227,15 @@ def get_commodity_summary(group=None, is_baby=False):
         'commodity_total': total,
         'commodity_invested': invested,
         'commodity_returns': total - invested,
+        'gold_holdings': gold_holdings,
+        'silver_holdings': silver_holdings,
     }
+
+
+def get_commodity_summary(group=None, is_baby=False):
+    """Aggregate commodity holdings into gold/silver weights, values, and P&L."""
+    holdings = list(_gf(CommodityHolding.objects.filter(is_baby=is_baby), group))
+    return _build_commodity_summary_from_holdings(holdings)
 
 
 def _zerodha_account_sums(z_accounts, is_baby=False):
@@ -227,6 +280,9 @@ def _zerodha_account_sums(z_accounts, is_baby=False):
 # FY goals roadmap
 # ---------------------------------------------------------------------------
 
+_UNSET = object()
+
+
 def _fy_opening_snapshot(group, fy_start):
     """Snapshot closest to the start of an FY: prior March, else first snapshot inside the FY."""
     qs = _gf(MonthlySnapshot.objects, group)
@@ -239,11 +295,11 @@ def _fy_opening_snapshot(group, fy_start):
     return snap
 
 
-def get_fy_performance(group, total_value, total_invested, today=None, exclude_real_estate=False):
+def get_fy_performance(group, total_value, total_invested, today=None, exclude_real_estate=False, opening_snap=_UNSET):
     """FY-to-date change split into fresh money vs market gains (needs an opening snapshot)."""
     today = today or datetime.date.today()
     fy = fy_start_year(today)
-    opening = _fy_opening_snapshot(group, fy)
+    opening = _fy_opening_snapshot(group, fy) if opening_snap is _UNSET else opening_snap
     if opening is None:
         return None
     opening_value, opening_invested = opening.total_current_value, opening.total_invested
@@ -274,7 +330,7 @@ def _months_until(today, deadline):
     return max(1, round((deadline - today).days / 30.44)) if deadline and deadline > today else 1
 
 
-def build_goal_roadmap(group, total_value, today=None, exclude_real_estate=False, real_estate_value=None):
+def build_goal_roadmap(group, total_value, today=None, exclude_real_estate=False, real_estate_value=None, opening_snap=_UNSET):
     """Group portfolio goals by Indian FY with a frozen achieved/missed verdict for closed years.
 
     - Closed FY:  judged strictly on ``closing_value`` (March snapshot); if no closing snapshot
@@ -315,7 +371,7 @@ def build_goal_roadmap(group, total_value, today=None, exclude_real_estate=False
             if re and 'current' in re:
                 march_close_re[fy_idx] = float(Decimal(str(re.get('current', 0))))
 
-    opening_snap = _fy_opening_snapshot(group, cur_fy)
+    opening_snap = _fy_opening_snapshot(group, cur_fy) if opening_snap is _UNSET else opening_snap
     opening_value = float(opening_snap.total_current_value) if opening_snap else None
     if exclude_real_estate and opening_snap:
         re = (opening_snap.data or {}).get('real_estate')
@@ -502,6 +558,8 @@ def without_real_estate(summary, group):
     total_value = summary['total_value'] - summary['real_estate_current']
     total_invested = summary['total_invested'] - summary['real_estate_invested']
     total_returns = total_value - total_invested
+    need_snap = bool(summary.get('fy_performance') or summary.get('goal_roadmap'))
+    opening_snap = _fy_opening_snapshot(group, fy_start_year(datetime.date.today())) if need_snap else None
     return {
         **summary,
         'total_value': total_value,
@@ -513,8 +571,11 @@ def without_real_estate(summary, group):
         'consolidated': [dict(c, pct=_pct(c['value'], total_value))
                          for c in summary['consolidated'] if c['name'] != 'Real Estate'],
         'fy_performance': summary['fy_performance'] and get_fy_performance(
-            group, total_value, total_invested, exclude_real_estate=True),
-        'goal_roadmap': build_goal_roadmap(group, total_value, exclude_real_estate=True, real_estate_value=summary['real_estate_current']) if summary.get('goal_roadmap') else None,
+            group, total_value, total_invested, exclude_real_estate=True, opening_snap=opening_snap),
+        'goal_roadmap': build_goal_roadmap(
+            group, total_value, exclude_real_estate=True,
+            real_estate_value=summary['real_estate_current'], opening_snap=opening_snap,
+        ) if summary.get('goal_roadmap') else None,
     }
 
 
@@ -585,27 +646,17 @@ def summarize_us_stocks(holdings):
     return rows
 
 
-def get_portfolio_summary(group=None, is_baby=False):
+def get_portfolio_summary(group=None, is_baby=False, exclude_real_estate=False):
     """Aggregate every asset class into a master portfolio summary dict, scoped to group."""
 
-    acct_ids = ZerodhaAccount.objects.filter(group=group).values_list('id', flat=True) if group else []
-    stocks_agg = StockHolding.objects.filter(account_id__in=acct_ids, is_baby=is_baby).aggregate(
-        purchased=Sum('purchase_value'),
-        current=Sum('current_value'),
-    )
-    all_stocks_purchased = stocks_agg['purchased'] or _ZERO
-    all_stocks_current = stocks_agg['current'] or _ZERO
-
-    mf_agg = MutualFundHolding.objects.filter(account_id__in=acct_ids, is_baby=is_baby).aggregate(
-        index_purchased=Sum(Case(When(fund_type='INDEX', then='purchase_value'), default=_ZERO)),
-        index_current=Sum(Case(When(fund_type='INDEX', then='current_value'), default=_ZERO)),
-        other_purchased=Sum(Case(When(fund_type='OTHER', then='purchase_value'), default=_ZERO)),
-        other_current=Sum(Case(When(fund_type='OTHER', then='current_value'), default=_ZERO)),
-    )
-    index_purchased = mf_agg['index_purchased'] or _ZERO
-    index_current = mf_agg['index_current'] or _ZERO
-    other_purchased = mf_agg['other_purchased'] or _ZERO
-    other_current = mf_agg['other_current'] or _ZERO
+    z_accounts = list(_gf(ZerodhaAccount.objects, group).all()) if group else []
+    acct_sums = _zerodha_account_sums(z_accounts, is_baby=is_baby) if z_accounts else {}
+    all_stocks_purchased = sum((rec.get('stocks_inv', _ZERO) for rec in acct_sums.values()), _ZERO)
+    all_stocks_current = sum((rec.get('stocks_cur', _ZERO) for rec in acct_sums.values()), _ZERO)
+    index_purchased = sum((rec.get('index_inv', _ZERO) for rec in acct_sums.values()), _ZERO)
+    index_current = sum((rec.get('index_cur', _ZERO) for rec in acct_sums.values()), _ZERO)
+    other_purchased = sum((rec.get('other_inv', _ZERO) for rec in acct_sums.values()), _ZERO)
+    other_current = sum((rec.get('other_cur', _ZERO) for rec in acct_sums.values()), _ZERO)
 
     if not is_baby:
         epf_agg = _gf(EPFEntry.objects, group).aggregate(
@@ -633,25 +684,27 @@ def get_portfolio_summary(group=None, is_baby=False):
         nps_total_contrib = _ZERO
         nps_total_interest = _ZERO
 
-    pf = get_pf_summary(group, is_baby=is_baby)
+    pf_raw_entries = list(_gf(PFEntry.objects.filter(is_baby=is_baby), group))
+    pf = _build_pf_summary_from_entries(pf_raw_entries)
     pf_total_contrib = pf['pf_total_contrib']
     pf_total_interest = pf['pf_total_interest']
     pf_balance = pf['pf_balance']
     pf_accounts = pf['pf_accounts']
+    pf_fy_entries = _build_pf_fy_rows(pf_raw_entries)[:10]
 
     active_fds = list(_gf(FixedDeposit.objects.filter(is_active=True, is_baby=is_baby), group))
     fd_principal = sum(fd.principal for fd in active_fds)
     fd_current = sum(fd.current_value for fd in active_fds)
 
-    cash_total = _sum_qs(_gf(CashPosition.objects.filter(is_baby=is_baby), group).all(), 'amount')
-    bonds_total = _sum_qs(_gf(BondHolding.objects.filter(is_baby=is_baby), group).all(), 'amount')
+    cash_positions = list(_gf(CashPosition.objects.filter(is_baby=is_baby), group).order_by('-amount'))
+    cash_total = sum((c.amount for c in cash_positions), _ZERO)
 
-    crypto_agg = _gf(CryptoHolding.objects.filter(is_baby=is_baby), group).aggregate(
-        invested=Sum('amount_invested'),
-        current=Sum('current_value'),
-    )
-    crypto_invested = crypto_agg['invested'] or _ZERO
-    crypto_current = crypto_agg['current'] or _ZERO
+    bonds = list(_gf(BondHolding.objects.filter(is_baby=is_baby), group).order_by('-amount'))
+    bonds_total = sum((b.amount for b in bonds), _ZERO)
+
+    crypto_holdings = list(_gf(CryptoHolding.objects.filter(is_baby=is_baby), group).order_by('-current_value'))
+    crypto_invested = sum((c.amount_invested for c in crypto_holdings), _ZERO)
+    crypto_current = sum((c.current_value for c in crypto_holdings), _ZERO)
 
     us_stocks = list(_gf(USStockHolding.objects.filter(is_baby=is_baby), group).all())
     us_stocks_summary = summarize_us_stocks(us_stocks)
@@ -729,12 +782,34 @@ def get_portfolio_summary(group=None, is_baby=False):
     total_returns = total_value - total_invested
     return_pct = _pct(total_returns, total_invested)
 
-    # Goals are household-level targets against the master portfolio only
-    roadmap = build_goal_roadmap(group, total_value, real_estate_value=real_estate_current) if not is_baby else None
+    # Apply exclude_real_estate once before building goals/FY performance to avoid duplicate queries
+    apply_ex_re = bool(exclude_real_estate and real_estate_current > 0)
+    if apply_ex_re:
+        total_value = total_value - real_estate_current
+        total_invested = total_invested - real_estate_invested
+        total_returns = total_value - total_invested
+        return_pct = _pct(total_returns, total_invested)
+        assets = [dict(a, pct=_pct(a['value'], total_value)) for a in assets if a['name'] != 'Real Estate']
+        consolidated = [dict(c, pct=_pct(c['value'], total_value)) for c in consolidated if c['name'] != 'Real Estate']
 
-    # Zerodha account summaries (prefetch totals to avoid N+1)
-    z_accounts = _gf(ZerodhaAccount.objects, group).all()
-    acct_sums = _zerodha_account_sums(z_accounts, is_baby=is_baby)
+    # Goals and FY performance share a single opening snapshot lookup (master portfolio only)
+    if not is_baby:
+        today = datetime.date.today()
+        opening_snap = _fy_opening_snapshot(group, fy_start_year(today))
+        roadmap = build_goal_roadmap(
+            group, total_value, today=today,
+            exclude_real_estate=apply_ex_re, real_estate_value=real_estate_current,
+            opening_snap=opening_snap,
+        )
+        fy_perf = get_fy_performance(
+            group, total_value, total_invested, today=today,
+            exclude_real_estate=apply_ex_re, opening_snap=opening_snap,
+        )
+    else:
+        roadmap = None
+        fy_perf = None
+
+    # Zerodha account summaries (reusing pre-fetched z_accounts & acct_sums)
     accounts = []
     for acct in z_accounts:
         rec = acct_sums.get(acct.id, {})
@@ -759,6 +834,9 @@ def get_portfolio_summary(group=None, is_baby=False):
         'total_invested': total_invested,
         'total_returns': total_returns,
         'return_pct': return_pct,
+        'stocks_purchased': all_stocks_purchased,
+        'index_purchased': index_purchased,
+        'other_purchased': other_purchased,
         'equity_items': equity_items,
         'equity_total': equity_total,
         'equity_invested': equity_invested,
@@ -766,7 +844,7 @@ def get_portfolio_summary(group=None, is_baby=False):
         'consolidated': consolidated,
         'goals': roadmap['goals'] if roadmap else [],
         'goal_roadmap': roadmap,
-        'fy_performance': None if is_baby else get_fy_performance(group, total_value, total_invested),
+        'fy_performance': fy_perf,
         'accounts': accounts,
         'epf_balance': epf_balance,
         'epf_total_contrib': epf_total_contrib,
@@ -781,15 +859,15 @@ def get_portfolio_summary(group=None, is_baby=False):
         'active_fds': sorted(active_fds, key=lambda fd: fd.current_value, reverse=True),
         'fd_principal': fd_principal,
         'fd_current': fd_current,
-        'cash_positions': _gf(CashPosition.objects.filter(is_baby=is_baby), group).order_by('-amount'),
+        'cash_positions': cash_positions,
         'cash_total': cash_total,
-        'bonds': _gf(BondHolding.objects.filter(is_baby=is_baby), group).order_by('-amount'),
+        'bonds': bonds,
         'bonds_total': bonds_total,
-        'crypto_holdings': _gf(CryptoHolding.objects.filter(is_baby=is_baby), group).order_by('-current_value'),
+        'crypto_holdings': crypto_holdings,
         'crypto_invested': crypto_invested,
         'crypto_current': crypto_current,
-        'gold_holdings': _gf(CommodityHolding.objects.filter(commodity_type='GOLD', is_baby=is_baby), group),
-        'silver_holdings': _gf(CommodityHolding.objects.filter(commodity_type='SILVER', is_baby=is_baby), group),
+        'gold_holdings': comm['gold_holdings'],
+        'silver_holdings': comm['silver_holdings'],
         **{k: comm[k] for k in (
             'gold_rate', 'silver_rate', 'gold_weight', 'silver_weight',
             'gold_value', 'silver_value', 'commodity_total',
@@ -797,7 +875,7 @@ def get_portfolio_summary(group=None, is_baby=False):
             'gold_price_obj', 'silver_price_obj',
         )},
         'epf_entries': [] if is_baby else _gf(EPFEntry.objects, group).all()[:10],
-        'pf_entries': get_pf_fy_breakdown(group=group, is_baby=is_baby)[:10],
+        'pf_entries': pf_fy_entries,
         'nps_entries': [] if is_baby else _gf(NPSEntry.objects, group).all()[:10],
         'us_stocks': us_stocks,
         'us_stocks_summary': us_stocks_summary,
@@ -853,13 +931,14 @@ def sync_zerodha_from_sheets(account=None, group=None):
             continue
 
         synced = {'account': acct.name, 'stocks': 0, 'index_mf': 0, 'other_mf': 0}
+        sheet_cache = {}
 
         if acct.sheet_range_stocks:
-            synced['stocks'] = _sync_stocks(acct, spreadsheet, acct.sheet_range_stocks)
+            synced['stocks'] = _sync_stocks(acct, spreadsheet, acct.sheet_range_stocks, sheet_cache=sheet_cache)
         if acct.sheet_range_index_mf:
-            synced['index_mf'] = _sync_mf(acct, spreadsheet, acct.sheet_range_index_mf, 'INDEX')
+            synced['index_mf'] = _sync_mf(acct, spreadsheet, acct.sheet_range_index_mf, 'INDEX', sheet_cache=sheet_cache)
         if acct.sheet_range_other_mf:
-            synced['other_mf'] = _sync_mf(acct, spreadsheet, acct.sheet_range_other_mf, 'OTHER')
+            synced['other_mf'] = _sync_mf(acct, spreadsheet, acct.sheet_range_other_mf, 'OTHER', sheet_cache=sheet_cache)
 
         acct.last_synced = timezone.now()
         acct.save(update_fields=['last_synced'])
@@ -868,14 +947,19 @@ def sync_zerodha_from_sheets(account=None, group=None):
     return results
 
 
-def _get_worksheet_rows(spreadsheet, range_name, acct_name, label):
+def _get_worksheet_rows(spreadsheet, range_name, acct_name, label, sheet_cache=None):
     """Open a worksheet by range_name and return all rows, or [] on failure."""
+    sheet_name = range_name.split('!')[0] if '!' in range_name else range_name
+    if sheet_cache is not None and sheet_name in sheet_cache:
+        return sheet_cache[sheet_name]
     try:
-        sheet_name = range_name.split('!')[0] if '!' in range_name else range_name
-        return spreadsheet.worksheet(sheet_name).get_all_values()
+        rows = spreadsheet.worksheet(sheet_name).get_all_values()
     except Exception as e:
         logger.error("Failed to read %s for %s: %s", label, acct_name, e)
-        return []
+        rows = []
+    if sheet_cache is not None:
+        sheet_cache[sheet_name] = rows
+    return rows
 
 
 def _norm_cell(v) -> str:
@@ -927,8 +1011,8 @@ def _slice_section_rows(all_rows, section_keyword: str):
     return data
 
 
-def _sync_stocks(acct, spreadsheet, range_name):
-    all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, 'stocks')
+def _sync_stocks(acct, spreadsheet, range_name, sheet_cache=None):
+    all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, 'stocks', sheet_cache=sheet_cache)
     rows = _slice_section_rows(all_rows, "stock holdings") or all_rows
     if not rows:
         return 0
@@ -961,8 +1045,8 @@ def _sync_stocks(acct, spreadsheet, range_name):
     return len(bulk)
 
 
-def _sync_mf(acct, spreadsheet, range_name, fund_type):
-    all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, f'MF-{fund_type}')
+def _sync_mf(acct, spreadsheet, range_name, fund_type, sheet_cache=None):
+    all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, f'MF-{fund_type}', sheet_cache=sheet_cache)
     section = "index mutual funds" if fund_type == "INDEX" else "other mutual funds"
     rows = _slice_section_rows(all_rows, section) or all_rows
     if not rows:
@@ -1408,12 +1492,9 @@ def _take_snapshot_for_group(month, group):
             for m in summary['pf_accounts']
         ],
     }
-    data.setdefault('index_funds', {})['invested'] = float(
-        _sum_qs(MutualFundHolding.objects.filter(account__group=group, fund_type='INDEX', is_baby=False), 'purchase_value'))
-    data.setdefault('individual_stocks', {})['invested'] = float(
-        _sum_qs(StockHolding.objects.filter(account__group=group, is_baby=False), 'purchase_value'))
-    data.setdefault('other_mutual_funds', {})['invested'] = float(
-        _sum_qs(MutualFundHolding.objects.filter(account__group=group, fund_type='OTHER', is_baby=False), 'purchase_value'))
+    data.setdefault('index_funds', {})['invested'] = float(summary['index_purchased'])
+    data.setdefault('individual_stocks', {})['invested'] = float(summary['stocks_purchased'])
+    data.setdefault('other_mutual_funds', {})['invested'] = float(summary['other_purchased'])
     data.setdefault('crypto', {})['invested'] = float(summary['crypto_invested'])
     data.setdefault('fd', {})['principal'] = float(summary['fd_principal'])
     data.setdefault('us_stocks', {})['invested'] = float(summary['us_stocks_invested'])

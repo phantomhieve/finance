@@ -10,6 +10,8 @@ Run with:
 """
 
 import datetime
+import functools
+import inspect
 import json
 import logging
 import os
@@ -44,6 +46,7 @@ django.setup()
 # Now safe to import Django models and app code
 # ---------------------------------------------------------------------------
 from django.apps import apps as django_apps  # noqa: E402
+from django.db import close_old_connections  # noqa: E402
 from django.db.models import Sum  # noqa: E402
 
 from mcp.server import MCPServer  # noqa: E402
@@ -152,30 +155,45 @@ def _parse_date(date_str: str, default: datetime.date | None = None) -> datetime
         return default or datetime.date.today()
 
 
+_MIN_FY_YEAR = 2000
+_MAX_FY_YEAR = 2099
+
+
+def _parse_fy_year(fy_year: str) -> int | None:
+    """Parse and bound a financial year start integer (2000..2099), else None."""
+    try:
+        fy = int(str(fy_year).strip())
+    except (ValueError, TypeError):
+        return None
+    if not (_MIN_FY_YEAR <= fy <= _MAX_FY_YEAR):
+        return None
+    return fy
+
+
 def _parse_decimal(value) -> Decimal:
-    """Parse a decimal value from string or number."""
+    """Parse a finite decimal value from string or number; returns _ZERO on invalid/NaN/Inf."""
     if value is None:
         return _ZERO
     try:
-        return Decimal(str(value))
+        d = Decimal(str(value))
+        return d if d.is_finite() else _ZERO
     except (InvalidOperation, ValueError):
         return _ZERO
 
 
 def _model_to_dict(instance, exclude=None):
-    """Convert a model instance to a dict, handling special types."""
+    """Convert a model instance to a dict using attname (avoids N+1 FK lookups)."""
     exclude = exclude or set()
     data = {}
     for field in instance._meta.concrete_fields:
-        name = field.name
-        if name in exclude:
+        if field.name in exclude or field.attname in exclude:
             continue
-        value = getattr(instance, name)
+        value = getattr(instance, field.attname)
         if isinstance(value, Decimal):
             value = str(value)
         elif isinstance(value, (datetime.date, datetime.datetime)):
             value = value.isoformat()
-        data[name] = value
+        data[field.attname] = value
     return data
 
 
@@ -198,6 +216,40 @@ mcp = MCPServer(
         )
     ],
 )
+
+
+def _wrap_sync_db_cleanup(fn):
+    """Ensure close_old_connections() runs inside sync MCP worker threads."""
+    if inspect.iscoroutinefunction(fn):
+        return fn
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        close_old_connections()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            close_old_connections()
+
+    return _wrapped
+
+
+_orig_mcp_tool = mcp.tool
+_orig_mcp_resource = mcp.resource
+
+
+def _db_safe_tool(*d_args, **d_kwargs):
+    decorator = _orig_mcp_tool(*d_args, **d_kwargs)
+    return lambda fn: decorator(_wrap_sync_db_cleanup(fn))
+
+
+def _db_safe_resource(*d_args, **d_kwargs):
+    decorator = _orig_mcp_resource(*d_args, **d_kwargs)
+    return lambda fn: decorator(_wrap_sync_db_cleanup(fn))
+
+
+mcp.tool = _db_safe_tool
+mcp.resource = _db_safe_resource
 
 
 # =====================================================================
@@ -412,9 +464,12 @@ def portfolio_commodities() -> str:
     """Commodity (gold/silver) holdings with current market prices."""
     group = _get_group()
     qs = _group_qs(CommodityHolding, group)
-    prices = {p.commodity_type: str(p.rate_per_gram) for p in CommodityPrice.objects.all()}
+    price_rows = list(CommodityPrice.objects.all())
+    rate_map = {p.commodity_type: p.rate_per_gram for p in price_rows}
+    prices = {k: str(v) for k, v in rate_map.items()}
     result = []
     for h in qs:
+        h._cached_rate = rate_map.get(h.commodity_type, _ZERO)
         d = _model_to_dict(h)
         d['purchase_value'] = str(h.purchase_value)
         d['current_value'] = str(h.current_value)
@@ -487,10 +542,9 @@ def portfolio_snapshots() -> str:
 @mcp.resource("vault://tracker/transactions/{fy_year}")
 def tracker_transactions(fy_year: str) -> str:
     """Savings transactions for a financial year (e.g. fy_year=2025 for FY 2025-26)."""
-    try:
-        fy = int(fy_year)
-    except ValueError:
-        return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (e.g. 2025).'})
+    fy = _parse_fy_year(fy_year)
+    if fy is None:
+        return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (2000-2099).'})
     start = datetime.date(fy, 4, 1)
     end = datetime.date(fy + 1, 3, 31)
     user = _get_primary_user()
@@ -520,10 +574,9 @@ def tracker_transactions(fy_year: str) -> str:
 @mcp.resource("vault://tracker/hra/{fy_year}")
 def tracker_hra(fy_year: str) -> str:
     """HRA expenses for a financial year."""
-    try:
-        fy = int(fy_year)
-    except ValueError:
-        return _to_json({'error': f'Invalid fy_year: {fy_year}.'})
+    fy = _parse_fy_year(fy_year)
+    if fy is None:
+        return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (2000-2099).'})
     start = datetime.date(fy, 4, 1)
     end = datetime.date(fy + 1, 3, 31)
     user = _get_primary_user()
@@ -585,9 +638,14 @@ def mcp_audit_log() -> str:
     group = _get_group()
     if group is None:
         return _to_json([])
+    group_users = list(User.objects.filter(group=group).values_list('pk', 'user_type'))
+    group_user_ids = {pk for pk, _ in group_users}
+    primary_user_ids = {pk for pk, ut in group_users if ut == 'PRIMARY'}
     result = []
     for e in MCPAuditLog.objects.all()[:150]:
-        if not _entry_belongs_to_group(e, group):
+        if not _entry_belongs_to_group(
+            e, group, group_user_ids=group_user_ids, primary_user_ids=primary_user_ids
+        ):
             continue
         result.append({
             'id': e.id,
@@ -1051,13 +1109,12 @@ def get_transactions(
         return _to_json({'error': 'No primary user found.'})
     qs = Transaction.objects.filter(user__group=user.group).select_related('category')
     if fy_year:
-        try:
-            fy = int(fy_year)
-            start = datetime.date(fy, 4, 1)
-            end = datetime.date(fy + 1, 3, 31)
-            qs = qs.filter(date__gte=start, date__lte=end)
-        except ValueError:
-            return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (e.g. 2025).'})
+        fy = _parse_fy_year(fy_year)
+        if fy is None:
+            return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (2000-2099).'})
+        start = datetime.date(fy, 4, 1)
+        end = datetime.date(fy + 1, 3, 31)
+        qs = qs.filter(date__gte=start, date__lte=end)
     if category_name:
         qs = qs.filter(category__name__icontains=category_name)
     if type:
@@ -1088,13 +1145,12 @@ def get_hra_expenses(fy_year: str = "") -> str:
         return _to_json({'error': 'No primary user found.'})
     qs = HRAExpense.objects.filter(user__group=user.group)
     if fy_year:
-        try:
-            fy = int(fy_year)
-            start = datetime.date(fy, 4, 1)
-            end = datetime.date(fy + 1, 3, 31)
-            qs = qs.filter(date__gte=start, date__lte=end)
-        except ValueError:
-            return _to_json({'error': f'Invalid fy_year: {fy_year}.'})
+        fy = _parse_fy_year(fy_year)
+        if fy is None:
+            return _to_json({'error': f'Invalid fy_year: {fy_year}. Use YYYY format (2000-2099).'})
+        start = datetime.date(fy, 4, 1)
+        end = datetime.date(fy + 1, 3, 31)
+        qs = qs.filter(date__gte=start, date__lte=end)
     return _to_json([_model_to_dict(h) for h in qs])
 
 
@@ -1550,6 +1606,8 @@ def add_pf_entry(
         match = re.search(r'(\d{4})', fy_str)
         if match:
             fy_y = int(match.group(1))
+            if not (1950 <= fy_y <= 2100):
+                return f"Error: financial_year {fy_y} is out of valid range (1950-2100)."
             fy_str = fy_label(fy_y)
     elif entry_date:
         fy_y = fy_start_year(entry_date)
@@ -1657,7 +1715,10 @@ def update_pf_entry(
         import re
         match = re.search(r'(\d{4})', financial_year.strip())
         if match:
-            entry.fy_year = int(match.group(1))
+            parsed_fy = int(match.group(1))
+            if not (1950 <= parsed_fy <= 2100):
+                return f"Error: financial_year {parsed_fy} is out of valid range (1950-2100)."
+            entry.fy_year = parsed_fy
             entry.financial_year = fy_label(entry.fy_year)
     if contribution:
         entry.contribution = _parse_decimal(contribution)
@@ -2767,9 +2828,14 @@ def list_mcp_audit_log(
         qs = qs.filter(action=action.upper())
     if model_name:
         qs = qs.filter(model_name=model_name)
+    group_users = list(User.objects.filter(group=group).values_list('pk', 'user_type'))
+    group_user_ids = {pk for pk, _ in group_users}
+    primary_user_ids = {pk for pk, ut in group_users if ut == 'PRIMARY'}
     entries = []
     for e in qs[:limit * 3]:
-        if not _entry_belongs_to_group(e, group):
+        if not _entry_belongs_to_group(
+            e, group, group_user_ids=group_user_ids, primary_user_ids=primary_user_ids
+        ):
             continue
         entries.append({
             'id': e.id,

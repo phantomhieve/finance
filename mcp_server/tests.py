@@ -406,5 +406,48 @@ class MCPServerToolsAndResourcesTests(TestCase):
         self.assertNotIn('evil.example.com', captured['headers']['www-authenticate'])
         self.assertIn('finance.phantomhive.in', captured['headers']['www-authenticate'])
 
+    def test_dcr_ip_does_not_trust_spoofed_cf_header_from_public_ip(self):
+        from django.test import RequestFactory
+        from mcp_server.oauth import _dcr_client_ip
+
+        rf = RequestFactory()
+        # Public REMOTE_ADDR cannot spoof HTTP_CF_CONNECTING_IP
+        req_public = rf.post('/o/register/', REMOTE_ADDR='198.51.100.9', HTTP_CF_CONNECTING_IP='1.2.3.4')
+        self.assertEqual(_dcr_client_ip(req_public), '198.51.100.9')
+        # Loopback proxy (Cloudflare Tunnel / local nginx) honours HTTP_CF_CONNECTING_IP
+        req_tunnel = rf.post('/o/register/', REMOTE_ADDR='127.0.0.1', HTTP_CF_CONNECTING_IP='203.0.113.5')
+        self.assertEqual(_dcr_client_ip(req_tunnel), '203.0.113.5')
+
+    def test_mcp_decimal_and_fy_bounds_and_query_efficiency(self):
+        from mcp_server.server import (
+            _parse_decimal, get_hra_expenses, get_transactions,
+            portfolio_commodities, tracker_hra, tracker_transactions,
+        )
+        from portfolio.models import CommodityHolding, CommodityPrice
+
+        # Non-finite decimals return 0
+        for bad in ('NaN', 'Infinity', '-Infinity', 'sNaN'):
+            self.assertEqual(_parse_decimal(bad), Decimal('0'))
+
+        # Out-of-range FY years return JSON error cleanly (never raise ValueError)
+        for bad_fy in ('99999', '1999', '-5', 'abc'):
+            self.assertIn('error', json.loads(tracker_transactions(bad_fy)))
+            self.assertIn('error', json.loads(tracker_hra(bad_fy)))
+            self.assertIn('error', json.loads(get_transactions(fy_year=bad_fy)))
+            self.assertIn('error', json.loads(get_hra_expenses(fy_year=bad_fy)))
+
+        # portfolio_commodities caches rates & uses attname (no N+1 queries)
+        CommodityPrice.objects.create(commodity_type='GOLD', rate_per_gram=Decimal('7500.00'))
+        for i in range(5):
+            CommodityHolding.objects.create(
+                group=self.group, commodity_type='GOLD',
+                description=f'Coin {i}', weight_grams=Decimal('10'),
+                purchase_price_per_gram=Decimal('6000'),
+            )
+        with self.assertNumQueries(3):  # AccountGroup + CommodityHolding + CommodityPrice
+            data = json.loads(portfolio_commodities())
+        self.assertEqual(len(data['holdings']), 5)
+        self.assertEqual(data['holdings'][0]['group_id'], self.group.pk)
+
 
 

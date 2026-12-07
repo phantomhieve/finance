@@ -486,5 +486,25 @@ class LegacyHRADecouplingTests(TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertContains(resp, 'will be discarded shortly')
 
+    def test_hra_totals_and_fy_context_minmax_range(self):
+        from tracker.models import HRAExpense
+
+        # Data spanning FY 2023-24 and FY 2026-27 -> fy_options must fill 2023..2027 continuously
+        Transaction.objects.create(user=self.owner, date=datetime.date(2023, 6, 1), amount=Decimal('1000'), type='SAVINGS')
+        HRAExpense.objects.create(user=self.owner, date=datetime.date(2026, 4, 15), amount=Decimal('25000'), expense_type='Rent', hra_type='RENT_PAID')
+        HRAExpense.objects.create(user=self.owner, date=datetime.date(2026, 5, 10), amount=Decimal('5000'), expense_type='Revert', hra_type='REVERT')
+        HRAExpense.objects.create(user=self.owner, date=datetime.date(2026, 6, 5), amount=Decimal('12000'), expense_type='Maint', hra_type='EXPENSE')
+
+        self.client.force_login(self.owner)
+        resp = self.client.get('/hra/?fy=2026')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['total_additions'], 30000.0)
+        self.assertEqual(resp.context['total_expense'], 12000.0)
+        self.assertEqual(resp.context['remaining_balance'], 18000.0)
+        self.assertIn(2023, resp.context['fy_options'])
+        self.assertIn(2024, resp.context['fy_options'])
+        self.assertIn(2025, resp.context['fy_options'])
+        self.assertIn(2026, resp.context['fy_options'])
+
 
 

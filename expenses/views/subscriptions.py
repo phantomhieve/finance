@@ -8,12 +8,13 @@ from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from pftracker.utils import fy_start_year, safe_redirect
+from pftracker.utils import fy_label, fy_start_year, safe_redirect
 from tracker.services import parse_fy_param
 
+from ..analytics import ZERO, _spend, _sum, subscription_summary
 from ..forms import ManualSubscriptionForm
 from ..models import ManualSubscription, PaymentSource
-from ..services import available_fys, ensure_default_categories, fy_summary
+from ..services import available_fys, ensure_default_categories
 from ..subscriptions import (
     link_expense_to_subscription,
     log_manual_subscription_expense,
@@ -41,8 +42,12 @@ def expenses_subscriptions(request):
     current = fy_start_year(today)
     fy_start = parse_fy_param(request.GET.get('fy'), current)
     ensure_default_categories(group)
-    summary = fy_summary(group, fy_start, today=today, hide_investments=hide_inv)
-    subs = summary['subscriptions']
+    start, end = datetime.date(fy_start, 4, 1), datetime.date(fy_start + 1, 3, 31)
+    qs = _spend(group, start, end, mail_only=False, hide_investments=hide_inv)
+    subs = subscription_summary(group, fy_start, qs=qs, today=today, hide_investments=hide_inv)
+    fy_total = _sum(qs)
+    subs['share_pct'] = round(float(subs['total'] / fy_total * 100), 1) if fy_total > ZERO else 0
+    summary = {'label': fy_label(fy_start), 'fy_start': fy_start, 'total': fy_total}
     manual_subs = subs.get('manual_subscriptions', [])
     return render(request, 'expenses/subscriptions.html', {
         'summary': summary,
@@ -77,7 +82,7 @@ def subscription_save(request, pk=None):
         sub.save()
         extra_msg = ''
         if sub.payment_mode == 'ONLINE' and sub.match_keyword and sub.is_active:
-            matched = reconcile_manual_subscriptions(group, since=sub.start_date)
+            matched = reconcile_manual_subscriptions(group, since=sub.start_date, hide_investments=hide_inv)
             if matched:
                 extra_msg = f' Auto-linked {matched} matching online transaction{"s" if matched != 1 else ""}.'
         elif pk is None and sub.payment_mode == 'CASH' and form.cleaned_data.get('log_current_month') and sub.is_active:

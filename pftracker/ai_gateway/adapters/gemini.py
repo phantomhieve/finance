@@ -8,7 +8,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ..sanitizer import clean_json_text
+from ..sanitizer import clean_json_text, scrub_diagnostics
 from ..types import AINode
 from .base import BaseAIAdapter
 
@@ -220,7 +220,11 @@ class GeminiAdapter(BaseAIAdapter):
         key = api_key or (node.api_keys[0] if node.api_keys else "")
         if not key:
             raise ValueError(f"No API key provided for Gemini node '{node.id}'")
-        return genai.Client(api_key=key)
+        timeout_ms = max(1000, int((node.timeout or 60.0) * 1000))
+        return genai.Client(
+            api_key=key,
+            http_options=genai.types.HttpOptions(timeout=timeout_ms),
+        )
 
     def generate_text(
         self,
@@ -342,7 +346,7 @@ class GeminiAdapter(BaseAIAdapter):
                     logger.warning(
                         "Gemini combined search grounding + response_schema rejected for %s (%s); retrying structured without tools...",
                         target_model,
-                        exc,
+                        scrub_diagnostics(str(exc)),
                     )
                     config_kwargs.pop("tools", None)
                     continue
@@ -350,12 +354,15 @@ class GeminiAdapter(BaseAIAdapter):
                     logger.warning(
                         "Gemini thinking_config rejected for model %s (%s); retrying without it...",
                         target_model,
-                        exc,
+                        scrub_diagnostics(str(exc)),
                     )
                     config_kwargs.pop("thinking_config", None)
                     continue
                 if "response_schema" in config_kwargs and ("additionalproperties" in exc_str or "schema" in exc_str):
-                    logger.warning("Gemini response_schema failed (%s); retrying with JSON mode fallback...", exc)
+                    logger.warning(
+                        "Gemini response_schema failed (%s); retrying with JSON mode fallback...",
+                        scrub_diagnostics(str(exc)),
+                    )
                     config_kwargs.pop("response_schema", None)
                     schema_json = json.dumps(schema.model_json_schema()) if hasattr(schema, "model_json_schema") else ""
                     if schema_json:
@@ -400,5 +407,5 @@ class GeminiAdapter(BaseAIAdapter):
             cleaned = clean_json_text(raw)
             return json.loads(cleaned)
         except Exception as e:
-            logger.warning("Failed to fetch macro grounding via Gemini: %s", e)
+            logger.warning("Failed to fetch macro grounding via Gemini: %s", scrub_diagnostics(str(e)))
             return None

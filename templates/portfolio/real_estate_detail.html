@@ -413,12 +413,17 @@ function openAddRealEstateModal() {
 }
 
 function openValuationModal(id, name, valuation, vdate, rent, remarks) {
+  var safeId = parseInt(id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
   var form = document.getElementById('valUpdateForm');
   if (!form) return;
-  form.action = "{% url 'update_real_estate_valuation' pk=0 %}".replace('/0/', '/' + id + '/');
+  form.action = "{% url 'update_real_estate_valuation' pk=0 %}".replace('/0/', '/' + safeId + '/');
   var titleEl = document.getElementById('valModalTitle');
   if (titleEl) {
-    titleEl.innerHTML = '<span class="material-symbols-outlined text-emerald-400">price_change</span> Valuation &mdash; ' + escapeHtml(name);
+    var icon = document.createElement('span');
+    icon.className = 'material-symbols-outlined text-emerald-400';
+    icon.textContent = 'price_change';
+    titleEl.replaceChildren(icon, document.createTextNode(' Valuation \u2014 ' + (name || '')));
   }
   form.querySelector('[name=current_valuation]').value = valuation || '';
   form.querySelector('[name=last_valuation_date]').value = vdate || new Date().toISOString().split('T')[0];
@@ -428,9 +433,14 @@ function openValuationModal(id, name, valuation, vdate, rent, remarks) {
 }
 
 function openLlmPromptModal(id, name) {
+  var safeId = parseInt(id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
   var titleEl = document.getElementById('llmPromptTitle');
   if (titleEl) {
-    titleEl.innerHTML = '<span class="material-symbols-outlined text-primary">psychology</span> AI Market Research &mdash; ' + escapeHtml(name);
+    var icon = document.createElement('span');
+    icon.className = 'material-symbols-outlined text-primary';
+    icon.textContent = 'psychology';
+    titleEl.replaceChildren(icon, document.createTextNode(' AI Market Research \u2014 ' + (name || '')));
   }
   var txtEl = document.getElementById('llmPromptText');
   if (txtEl) txtEl.value = 'Loading prompt data...';
@@ -438,7 +448,7 @@ function openLlmPromptModal(id, name) {
   if (copyBtn) copyBtn.textContent = 'Copy Prompt';
   openModal('llmPromptModal');
 
-  fetch("{% url 'real_estate_llm_prompt_json' pk=0 %}".replace('/0/', '/' + id + '/'))
+  fetch("{% url 'real_estate_llm_prompt_json' pk=0 %}".replace('/0/', '/' + safeId + '/'))
     .then(function(r) { return r.json(); })
     .then(function(data) {
       if (data.prompt && txtEl) {
@@ -465,10 +475,11 @@ document.addEventListener('click', function(e) {
   var btn = e.target.closest('[data-edit-re]');
   if (!btn) return;
   var form = document.getElementById('realEstateForm');
-  var id = btn.dataset.id;
-  form.action = "{% url 'edit_real_estate' pk=0 %}".replace('/0/', '/' + id + '/');
+  var safeId = parseInt(btn.dataset.id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
+  form.action = "{% url 'edit_real_estate' pk=0 %}".replace('/0/', '/' + safeId + '/');
   var delForm = document.getElementById('deleteRealEstateForm');
-  if (delForm) delForm.action = "{% url 'delete_real_estate' pk=0 %}".replace('/0/', '/' + id + '/');
+  if (delForm) delForm.action = "{% url 'delete_real_estate' pk=0 %}".replace('/0/', '/' + safeId + '/');
   var delBtn = document.getElementById('realEstateDeleteBtn');
   if (delBtn) {
     delBtn.classList.remove('hidden');

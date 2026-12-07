@@ -267,23 +267,37 @@ def build_land_appraisal_context(results, fy, group=None):
     }
 
 
+def _is_primary_group(group):
+    """Return True when group is None or is the primary/first AccountGroup."""
+    if group is None:
+        return True
+    from tracker.models import AccountGroup
+    first_pk = AccountGroup.objects.order_by('pk').values_list('pk', flat=True).first()
+    return first_pk is None or group.pk == first_pk
+
+
 def send_land_appraisal_email(results, fy, group=None, target_email=None):
     """Render and dispatch the Land Appraisal Email to the household."""
     active_results = [r for r in results if not r.get('skipped')]
     if not active_results:
         return False, "No active land revaluations to report."
 
-    if not target_email:
+    if not target_email and group is not None:
+        primary_member = group.members.filter(user_type='PRIMARY').first()
+        if primary_member and primary_member.email:
+            target_email = primary_member.email.strip()
+
+    # Only fall back to deployment-wide VAULT_REPORT_EMAIL for the primary/default household
+    if not target_email and _is_primary_group(group):
         target_email = (
             os.environ.get('VAULT_REPORT_EMAIL')
             or getattr(settings, 'VAULT_REPORT_EMAIL', '')
             or getattr(settings, 'EMAIL_HOST_USER', '')
         )
-    if not target_email and group:
-        primary = group.members.filter(user_type='PRIMARY').first()
-        target_email = primary.email if primary and primary.email else ''
 
     if not target_email:
+        if group is not None:
+            return False, f"No recipient email configured for household '{group.name}'."
         return False, "No recipient email configured. Set VAULT_REPORT_EMAIL in .env."
 
     ctx = build_land_appraisal_context(results, fy, group=group)

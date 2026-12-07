@@ -21,9 +21,10 @@ django_app = get_asgi_application()
 
 # 2. Imports that depend on Django being initialized
 from starlette.applications import Starlette
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import Response
 from starlette.routing import Mount
 
 from mcp.server.transport_security import TransportSecuritySettings
@@ -104,9 +105,9 @@ class MCPRouterApp:
         await self.streamable_app(new_scope, receive, send)
 
 
-class DatabaseConnectionLifecycleMiddleware:
-    """Ensure database connections opened by MCP tool calls in worker threads
-    are properly closed and unusable/stale connections cleaned up.
+class MCPSecurityMiddleware:
+    """Enforce ALLOWED_HOSTS and security response headers on the Starlette `/mcp` mount
+    (which bypasses Django's SecurityMiddleware).
     """
     def __init__(self, app):
         self.app = app
@@ -115,16 +116,35 @@ class DatabaseConnectionLifecycleMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
-        from django.db import close_old_connections, connections
-        close_old_connections()
-        try:
-            return await self.app(scope, receive, send)
-        finally:
-            close_old_connections()
-            try:
-                connections.close_all()
-            except Exception:
-                pass
+        from django.conf import settings
+        from django.http.request import split_domain_port, validate_host
+
+        req_headers = Headers(scope=scope)
+        if not settings.DEBUG:
+            raw_host = (req_headers.get("host") or "").strip()
+            domain, _ = split_domain_port(raw_host)
+            if not domain or not validate_host(domain, settings.ALLOWED_HOSTS):
+                await Response("Invalid HTTP_HOST header", status_code=400)(scope, receive, send)
+                return
+
+        is_https = (
+            scope.get("scheme") == "https"
+            or (req_headers.get("x-forwarded-proto") or "").lower() == "https"
+        )
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                resp_headers = MutableHeaders(scope=message)
+                resp_headers.setdefault("x-content-type-options", "nosniff")
+                resp_headers.setdefault("x-frame-options", "DENY")
+                if not settings.DEBUG and is_https:
+                    resp_headers.setdefault(
+                        "strict-transport-security",
+                        "max-age=31536000; includeSubDomains; preload",
+                    )
+            await send(message)
+
+        return await self.app(scope, receive, send_with_headers)
 
 
 # CORS is scoped to /mcp only. Bearer tokens travel in headers, so cookies are never
@@ -134,7 +154,7 @@ mcp_app = Starlette(
         Mount("/", app=MCPRouterApp(sse_app, streamable_app))
     ],
     middleware=[
-        Middleware(DatabaseConnectionLifecycleMiddleware),
+        Middleware(MCPSecurityMiddleware),
         Middleware(
             CORSMiddleware,
             allow_origins=["*"],

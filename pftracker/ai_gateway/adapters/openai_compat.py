@@ -7,12 +7,13 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ..sanitizer import clean_json_text
+from ..sanitizer import clean_json_text, scrub_diagnostics
 from ..types import AINode
 from .base import BaseAIAdapter
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+_MAX_STREAM_CHARS = 256_000
 
 
 class OpenAICompatibleAdapter(BaseAIAdapter):
@@ -64,10 +65,29 @@ class OpenAICompatibleAdapter(BaseAIAdapter):
             # Accumulate streaming chunks to prevent intermediate proxy disconnects
             response = client.chat.completions.create(stream=True, **create_kwargs)
             chunks = []
+            total_chars = 0
             for chunk in response:
                 if chunk.choices and len(chunk.choices) > 0 and chunk.choices[0].delta:
                     content = chunk.choices[0].delta.content or ""
+                    remaining = _MAX_STREAM_CHARS - total_chars
+                    if remaining <= 0:
+                        logger.warning(
+                            "Streamed response from node '%s' exceeded %d chars; truncating.",
+                            node.id,
+                            _MAX_STREAM_CHARS,
+                        )
+                        break
+                    if len(content) > remaining:
+                        chunks.append(content[:remaining])
+                        total_chars = _MAX_STREAM_CHARS
+                        logger.warning(
+                            "Streamed response from node '%s' exceeded %d chars; truncating.",
+                            node.id,
+                            _MAX_STREAM_CHARS,
+                        )
+                        break
                     chunks.append(content)
+                    total_chars += len(content)
             return "".join(chunks).strip()
         else:
             response = client.chat.completions.create(stream=False, **create_kwargs)
@@ -116,9 +136,10 @@ class OpenAICompatibleAdapter(BaseAIAdapter):
         try:
             return schema.model_validate_json(cleaned)
         except Exception as stage1_err:
+            safe_stage1_err = scrub_diagnostics(str(stage1_err))
             logger.warning(
                 "Node '%s' Direct JSON validation failed (%s); triggering Stage 2 DAG Structurer...",
-                node.id, stage1_err
+                node.id, safe_stage1_err
             )
             # Stage 2: DAG AI Structurer fallback
             try:
@@ -131,12 +152,13 @@ class OpenAICompatibleAdapter(BaseAIAdapter):
                 logger.info("Successfully structured output via Stage 2 DAG AI Structurer!")
                 return structured_data
             except Exception as stage2_err:
+                safe_stage2_err = scrub_diagnostics(str(stage2_err))
                 logger.error(
                     "Both direct parsing and Stage 2 DAG Structurer failed for node '%s': %s | Stage 1 error: %s",
-                    node.id, stage2_err, stage1_err
+                    node.id, safe_stage2_err, safe_stage1_err
                 )
                 raise RuntimeError(
-                    f"Failed to generate structured data from node '{node.id}': {stage2_err}"
+                    f"Failed to generate structured data from node '{node.id}': {safe_stage2_err}"
                 ) from stage2_err
 
     def _stage2_dag_structure(

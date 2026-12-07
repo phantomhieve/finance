@@ -222,3 +222,194 @@ class PortfolioSecurityTests(TestCase):
         self.assertTrue(nps_form.is_valid(), nps_form.errors)
         self.assertNotEqual(nps_form.cleaned_data['total_balance'], Decimal('10009999'))
         self.assertEqual(nps_form.cleaned_data['total_balance'], Decimal('10000'))
+
+    def test_load_investor_profile_isolates_secondary_group_from_local_file(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from portfolio.ai.prompts import _load_investor_profile
+
+        sentinel = "PRIVATE_OPERATOR_PROFILE_SENTINEL_XYZ"
+        with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False, encoding='utf-8') as tf:
+            tf.write(sentinel)
+            tmp_path = tf.name
+        try:
+            with patch.dict(os.environ, {'VAULT_INVESTOR_PROFILE_PATH': tmp_path}):
+                # Primary group (first AccountGroup) falls back to the local file when config is blank
+                self.assertEqual(_load_investor_profile(self.group), sentinel)
+
+                # Secondary group with blank config MUST NOT receive the operator's local file
+                sec_profile = _load_investor_profile(self.other_group)
+                self.assertNotIn(sentinel, sec_profile)
+
+                # Secondary group with explicit HouseholdConfig.investor_profile receives its own profile
+                self.other_group.config.investor_profile = "Secondary household custom profile"
+                self.other_group.config.save()
+                self.assertEqual(
+                    _load_investor_profile(self.other_group),
+                    "Secondary household custom profile",
+                )
+        finally:
+            os.unlink(tmp_path)
+
+    def test_appreciate_land_partitions_emails_per_household_and_group_filter(self):
+        import os
+        from io import StringIO
+        from unittest.mock import patch
+
+        from django.core.management import call_command
+
+        self.primary.email = 'primary@household1.test'
+        self.primary.save(update_fields=['email'])
+        self.outsider.email = 'outsider@household2.test'
+        self.outsider.save(update_fields=['email'])
+
+        RealEstateHolding.objects.create(
+            group=self.group,
+            name='Alpha Plot H1',
+            property_type='PLOT_LAND',
+            locality='Sector 1',
+            city='Jaipur',
+            area_value=Decimal('200'),
+            purchase_date=datetime.date(2024, 1, 1),
+            purchase_price=Decimal('1000000'),
+            current_valuation=Decimal('1500000'),
+        )
+        RealEstateHolding.objects.create(
+            group=self.other_group,
+            name='Beta Farm H2',
+            property_type='AGRICULTURAL',
+            locality='Sector 9',
+            city='Pune',
+            area_value=Decimal('500'),
+            purchase_date=datetime.date(2024, 1, 1),
+            purchase_price=Decimal('2000000'),
+            current_valuation=Decimal('2500000'),
+        )
+
+        sent = []
+
+        def fake_send(subject, text, html, recipients):
+            sent.append({'subject': subject, 'text': text, 'html': html, 'recipients': recipients})
+
+        with patch('portfolio.emails.send_html_email', side_effect=fake_send):
+            call_command(
+                'appreciate_land', '--no-ai', '--pct', '5', '--dry-run', '--send-email',
+                stdout=StringIO(),
+            )
+
+        self.assertEqual(len(sent), 2)
+        by_rcpt = {tuple(m['recipients']): m for m in sent}
+        self.assertIn(('primary@household1.test',), by_rcpt)
+        self.assertIn(('outsider@household2.test',), by_rcpt)
+        self.assertIn('Alpha Plot H1', by_rcpt[('primary@household1.test',)]['html'])
+        self.assertNotIn('Beta Farm H2', by_rcpt[('primary@household1.test',)]['html'])
+        self.assertIn('Beta Farm H2', by_rcpt[('outsider@household2.test',)]['html'])
+        self.assertNotIn('Alpha Plot H1', by_rcpt[('outsider@household2.test',)]['html'])
+
+        # Secondary household without primary email must NOT fall back to VAULT_REPORT_EMAIL
+        sent.clear()
+        self.outsider.email = ''
+        self.outsider.save(update_fields=['email'])
+        with patch.dict(os.environ, {'VAULT_REPORT_EMAIL': 'operator@global.test'}):
+            with patch('portfolio.emails.send_html_email', side_effect=fake_send):
+                call_command(
+                    'appreciate_land', '--group', str(self.other_group.pk),
+                    '--no-ai', '--pct', '5', '--dry-run', '--send-email',
+                    stdout=StringIO(),
+                )
+        self.assertEqual(sent, [])
+
+    def test_parse_inr_rejects_non_finite_decimals(self):
+        from portfolio.services import _parse_inr
+
+        for bad in ('NaN', 'sNaN', 'Infinity', '-Infinity', 'inf', '-inf'):
+            self.assertEqual(_parse_inr(bad), Decimal('0'), bad)
+        self.assertEqual(_parse_inr('₹1,25,000.50'), Decimal('125000.50'))
+
+    def test_sync_zerodha_caches_worksheet_per_sheet(self):
+        from unittest.mock import MagicMock, patch
+
+        from portfolio.models import ZerodhaAccount
+        from portfolio.services import sync_zerodha_from_sheets
+
+        acct = ZerodhaAccount.objects.create(
+            group=self.group,
+            name='Primary Z',
+            slug='primary-z',
+            sheet_id='sheet-123',
+            sheet_range_stocks='Holdings!A1:E50',
+            sheet_range_index_mf='Holdings!A1:E50',
+            sheet_range_other_mf='Holdings!A1:E50',
+        )
+        ws = MagicMock()
+        ws.get_all_values.return_value = [
+            ['Stock Holdings'],
+            ['Symbol', 'Qty', 'Buy', 'Cur', 'PnL'],
+            ['INFY', '10', '10000', '12000', '2000'],
+            [],
+            ['Index Mutual Funds'],
+            ['Fund', 'Units', 'Buy', 'Cur', 'PnL'],
+            ['Nifty 50', '100', '20000', '25000', '5000'],
+        ]
+        spreadsheet = MagicMock()
+        spreadsheet.worksheet.return_value = ws
+        gc = MagicMock()
+        gc.open_by_key.return_value = spreadsheet
+
+        with patch('portfolio.services.get_google_credentials', return_value={'type': 'service_account'}):
+            with patch('gspread.service_account_from_dict', return_value=gc):
+                res = sync_zerodha_from_sheets(account=acct, group=self.group)
+
+        self.assertEqual(ws.get_all_values.call_count, 1)
+        self.assertEqual(res[0]['stocks'], 1)
+        self.assertEqual(res[0]['index_mf'], 1)
+
+    def test_master_and_baby_portfolio_deduplicated_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from portfolio.models import (
+            FinancialGoal, MonthlySnapshot, MutualFundHolding, PFEntry,
+            PortfolioInsight, StockHolding, ZerodhaAccount,
+        )
+
+        acct = ZerodhaAccount.objects.create(group=self.group, name='Main', slug='main')
+        StockHolding.objects.create(account=acct, symbol='TCS', quantity=5, purchase_value=Decimal('10000'), current_value=Decimal('12000'))
+        StockHolding.objects.create(account=acct, symbol='HDFC', quantity=2, purchase_value=Decimal('5000'), current_value=Decimal('6000'), is_baby=True)
+        MutualFundHolding.objects.create(account=acct, fund_name='Nifty 50', fund_type='INDEX', units=Decimal('10'), purchase_value=Decimal('10000'), current_value=Decimal('11000'))
+        MutualFundHolding.objects.create(account=acct, fund_name='Flexi', fund_type='OTHER', units=Decimal('5'), purchase_value=Decimal('5000'), current_value=Decimal('5500'), is_baby=True)
+        PFEntry.objects.create(group=self.group, account_name='Atul', date=datetime.date(2026, 4, 1), contribution=Decimal('100000'), interest=Decimal('8000'))
+        RealEstateHolding.objects.create(
+            group=self.group, name='Home Plot', property_type='PLOT_LAND',
+            locality='L1', city='Jaipur', area_value=Decimal('100'),
+            purchase_date=datetime.date(2024, 1, 1),
+            purchase_price=Decimal('500000'), current_valuation=Decimal('600000'),
+        )
+        today = datetime.date.today()
+        MonthlySnapshot.objects.create(
+            group=self.group, month=today.replace(day=1),
+            total_invested=Decimal('600000'), total_current_value=Decimal('700000'),
+            total_returns=Decimal('100000'),
+            data={'real_estate': {'current': 600000, 'invested': 500000}},
+        )
+        FinancialGoal.objects.create(group=self.group, financial_year='FY 2026-27', label='Target', target_amount=Decimal('2000000'))
+        PortfolioInsight.objects.create(group=self.group, model_used='test', prompt_data={'big': 'x' * 5000}, insights={'insights': []})
+
+        self.client.force_login(self.primary)
+        self.client.post(reverse('portfolio_unlock'), {'password': 'CorrectHorseBatteryStaple1!'})
+
+        with CaptureQueriesContext(connection) as master_ctx:
+            resp = self.client.get(reverse('portfolio_tracker'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertLessEqual(len(master_ctx), 30, f"Too many master_portfolio queries: {len(master_ctx)}")
+        # prompt_data should be deferred in PortfolioInsight query
+        insight_sqls = [q['sql'] for q in master_ctx if 'portfolio_portfolioinsight' in q['sql'].lower()]
+        self.assertTrue(insight_sqls)
+        self.assertNotIn('prompt_data', insight_sqls[0])
+
+        with CaptureQueriesContext(connection) as baby_ctx:
+            resp_baby = self.client.get(reverse('baby_portfolio'))
+        self.assertEqual(resp_baby.status_code, 200)
+        self.assertLessEqual(len(baby_ctx), 25, f"Too many baby_portfolio queries: {len(baby_ctx)}")

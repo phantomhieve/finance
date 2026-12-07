@@ -1,8 +1,10 @@
+from collections import defaultdict
 from decimal import Decimal
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from portfolio.services import apply_annual_land_appreciation
+from tracker.models import AccountGroup
 
 
 class Command(BaseCommand):
@@ -12,6 +14,11 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser):
+        parser.add_argument(
+            '--group',
+            default=None,
+            help='Optional AccountGroup ID or name to restrict appreciation and reporting to a single household.',
+        )
         parser.add_argument(
             '--pct',
             type=Decimal,
@@ -45,11 +52,21 @@ class Command(BaseCommand):
         use_ai = not no_ai if pct is None else False
         dry_run = options.get('dry_run', False)
 
-        fy, results = apply_annual_land_appreciation(
-            pct=pct,
-            dry_run=dry_run,
-            use_ai=use_ai,
-        )
+        group_arg = options.get('group')
+        target_group = None
+        if group_arg is not None:
+            raw = str(group_arg).strip()
+            if raw.isdigit():
+                target_group = AccountGroup.objects.filter(pk=int(raw)).first()
+            else:
+                target_group = AccountGroup.objects.filter(name__iexact=raw).first()
+            if target_group is None:
+                raise CommandError(f'AccountGroup not found: {group_arg}')
+
+        apply_kwargs = dict(pct=pct, dry_run=dry_run, use_ai=use_ai)
+        if target_group is not None:
+            apply_kwargs['group'] = target_group
+        fy, results = apply_annual_land_appreciation(**apply_kwargs)
         prefix = '[dry-run] ' if dry_run else ''
         if not results:
             self.stdout.write(f'{prefix}No land holdings pending appreciation for {fy}.')
@@ -80,9 +97,19 @@ class Command(BaseCommand):
         should_send = (not dry_run and not options.get('no_email')) or options.get('send_email')
         if should_send:
             from portfolio.emails import send_land_appraisal_email
-            ok, msg = send_land_appraisal_email(results, fy)
-            if ok:
-                self.stdout.write(self.style.SUCCESS(f"{prefix}{msg}"))
-            else:
-                self.stdout.write(self.style.WARNING(f"{prefix}{msg}"))
+
+            by_group = defaultdict(list)
+            for r in results:
+                by_group[r['holding'].group_id].append(r)
+
+            group_ids = [gid for gid in by_group if gid is not None]
+            groups_map = AccountGroup.objects.in_bulk(group_ids) if group_ids else {}
+
+            for gid, grp_results in by_group.items():
+                grp = groups_map.get(gid) if gid is not None else None
+                ok, msg = send_land_appraisal_email(grp_results, fy, group=grp)
+                if ok:
+                    self.stdout.write(self.style.SUCCESS(f"{prefix}{msg}"))
+                else:
+                    self.stdout.write(self.style.WARNING(f"{prefix}{msg}"))
 

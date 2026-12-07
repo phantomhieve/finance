@@ -6,6 +6,7 @@ from decimal import Decimal
 from itertools import groupby
 
 from django.contrib import messages
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.http import Http404, JsonResponse
@@ -20,7 +21,7 @@ from tracker.services import parse_fy_param
 from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
 from ..emi import emi_projection
 from ..forms import ExpenseForm
-from ..models import CardStatement, Expense, GmailAccount, PaymentSource
+from ..models import CardStatement, GmailAccount, PaymentSource
 from ..services import (
     all_refunds_q,
     available_fys,
@@ -34,7 +35,7 @@ from ..services import (
     shift_month,
     subscription_q,
 )
-from ..statements import upcoming_dues
+from ..statements import auto_track_statement_payments, upcoming_dues
 from ..subscriptions import pending_subscriptions_for_month
 from ._common import (
     _collapse_transfer_legs,
@@ -255,8 +256,8 @@ def _save_expense(request, form, previous_category=None, creating=False):
     new_category = obj.category
     obj.save()
     if obj.is_emi and obj.emi_reference and obj.emi_total_installments:
-        Expense.objects.filter(
-            group=obj.group, is_emi=True, emi_reference=obj.emi_reference
+        _expenses(request).filter(
+            is_emi=True, emi_reference=obj.emi_reference
         ).exclude(pk=obj.pk).update(emi_total_installments=obj.emi_total_installments)
     if new_category and (creating or new_category.pk != previous_category or remember):
         learned = learn_category(obj, new_category, request.user, apply_to_similar=remember)
@@ -272,6 +273,8 @@ def _save_expense(request, form, previous_category=None, creating=False):
         obj.category_confidence = None
         obj.save(update_fields=['category_source', 'category_confidence', 'updated_at'])
     apply_flags(obj)
+    if obj.direction == 'CREDIT' or (obj.category and obj.category.name in ('Credit Card Payment', 'Transfers')):
+        auto_track_statement_payments(obj.group)
     return obj
 
 
@@ -330,6 +333,8 @@ def expense_quick_category(request, pk):
             return safe_redirect(request, 'expenses_home')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
         learned = learn_category(expense, category, request.user, apply_to_similar=remember)
+        if category.name in ('Credit Card Payment', 'Transfers'):
+            auto_track_statement_payments(expense.group)
         cat_payload = {
             'id': category.pk,
             'name': category.name,
@@ -445,7 +450,8 @@ def expense_review(request, pk):
 def expense_set_emi_tenure(request):
     visible_qs = _expenses(request)
     ref = request.POST.get('ref', '').strip()
-    expense_id = request.POST.get('expense_id')
+    expense_id_raw = (request.POST.get('expense_id') or '').strip()
+    expense_id = int(expense_id_raw) if expense_id_raw.isdigit() else None
     total_raw = request.POST.get('total_installments', '').strip()
     num_raw = request.POST.get('installment_num', '').strip()
 
@@ -497,7 +503,14 @@ def expenses_ai_audit(request):
         )
         return safe_redirect(request, 'expenses_home')
 
-    flagged_count = ai_audit_expenses(group, limit=60, user=request.user, hide_investments=_hides_investments(request))
+    lock_key = f'exp_ai_audit_lock:{group.pk}'
+    if not cache.add(lock_key, 1, timeout=180):
+        messages.warning(request, 'An AI forensic audit is already running for your household. Please wait a moment.')
+        return safe_redirect(request, 'expenses_home')
+    try:
+        flagged_count = ai_audit_expenses(group, limit=60, user=request.user, hide_investments=_hides_investments(request))
+    finally:
+        cache.delete(lock_key)
     if flagged_count > 0:
         messages.warning(
             request,

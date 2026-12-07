@@ -457,7 +457,7 @@ class ReconcileTests(ExpenseTestCase):
         self.assertTrue(st.is_paid)
 
     def test_auto_track_statement_payments_multi_part(self):
-        from .statements import upcoming_dues
+        from .statements import auto_track_statement_payments, upcoming_dues
         card, _ = PaymentSource.objects.get_or_create(group=self.group, kind='CREDIT_CARD', institution='HDFC', last4='1383')
         st = CardStatement.objects.create(
             group=self.group, payment_source=card, status='PARSED',
@@ -469,6 +469,7 @@ class ReconcileTests(ExpenseTestCase):
             group=self.group, payment_source=card, direction='CREDIT', amount=Decimal('8000.00'),
             txn_date=datetime.date(2026, 10, 10), merchant='Credit Card Bill Payment',
         )
+        auto_track_statement_payments(self.group)
         dues = upcoming_dues(self.group, datetime.date(2026, 10, 15))
         st.refresh_from_db()
         self.assertFalse(st.is_paid)
@@ -481,6 +482,7 @@ class ReconcileTests(ExpenseTestCase):
             group=self.group, payment_source=card, direction='CREDIT', amount=Decimal('12000.00'),
             txn_date=datetime.date(2026, 10, 18), merchant='Credit Card Bill Payment',
         )
+        auto_track_statement_payments(self.group)
         dues2 = upcoming_dues(self.group, datetime.date(2026, 10, 19))
         st.refresh_from_db()
         self.assertTrue(st.is_paid)
@@ -1571,7 +1573,7 @@ class RefundAndEmiTrackingTests(TestCase):
     def test_partial_card_statement_payment_tracking(self):
         from .categories import categories_by_name
         from .models import CardStatement, Expense, PaymentSource
-        from .statements import upcoming_dues
+        from .statements import auto_track_statement_payments, upcoming_dues
 
         card2 = PaymentSource.objects.create(
             group=self.group, kind='CREDIT_CARD', institution='HDFC', last4='2555',
@@ -1599,6 +1601,7 @@ class RefundAndEmiTrackingTests(TestCase):
             category=transfer_cat,
         )
 
+        auto_track_statement_payments(self.group)
         dues = upcoming_dues(self.group, today=datetime.date(2026, 10, 26))
         st.refresh_from_db()
         credit.refresh_from_db()
@@ -3351,6 +3354,244 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertEqual(resp_nb.status_code, 302)
         st_no_blob.refresh_from_db()
         self.assertEqual(st_no_blob.status, 'NEEDS_PASSWORD')
+
+
+class ExpensesSecurityAndPerfRegressionTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        from .categories import ensure_default_categories
+        cache.clear()
+        self.group = AccountGroup.objects.create(name='SecPerf Group')
+        self.group.config.feature_expenses = True
+        self.group.config.save()
+        self.user = User.objects.create_user(
+            username='secperf_primary', password='pw', group=self.group, user_type='PRIMARY',
+        )
+        self.non_pf_user = User.objects.create_user(
+            username='secperf_member', password='pw', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        ensure_default_categories(self.group)
+        self.cats = categories_by_name(self.group)
+
+    def test_brand_knowledge_not_polluted_by_tenant_learning_or_ai(self):
+        from .categories import categorise_expenses_with_ai, learn_category
+        from .models import BrandKnowledge
+
+        exp = Expense.objects.create(
+            group=self.group, amount=Decimal('450.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 1), merchant='Private Clinic SecretName',
+            merchant_key='PRIVATECLINICSECRETNAME',
+        )
+        learn_category(exp, self.cats['Food & Dining'], self.user, apply_to_similar=False)
+        self.assertFalse(BrandKnowledge.objects.filter(merchant_key='PRIVATECLINICSECRETNAME').exists())
+
+        exp2 = Expense.objects.create(
+            group=self.group, amount=Decimal('990.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 2), merchant='Another Secret Corp',
+            merchant_key='ANOTHERSECRETCORP',
+        )
+        with mock.patch('expenses.categories.ai.ai_available', return_value=True), \
+             mock.patch('expenses.categories.ai.categorise', return_value={exp2.pk: ('Shopping', 0.95)}):
+            categorise_expenses_with_ai(self.group, [exp2])
+        self.assertFalse(BrandKnowledge.objects.filter(merchant_key='ANOTHERSECRETCORP').exists())
+        self.assertTrue(MerchantRule.objects.filter(group=self.group, merchant_key='ANOTHERSECRETCORP').exists())
+
+    def test_non_portfolio_user_cannot_relink_investments_via_subscription_or_emi(self):
+        inv_cat = self.cats['Investments']
+        food_cat = self.cats['Food & Dining']
+        inv_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('5000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 3), merchant='Zerodha SIP',
+            merchant_key='ZERODHASIP', category=inv_cat, category_source='RULE',
+            is_emi=True, emi_reference='9999', emi_total_installments=None,
+        )
+        self.client.force_login(self.non_pf_user)
+        resp = self.client.post(reverse('expenses_subscription_add'), {
+            'name': 'Probe SIP',
+            'amount': '5000.00',
+            'category': str(food_cat.pk),
+            'frequency': 'MONTHLY',
+            'payment_mode': 'ONLINE',
+            'match_keyword': 'zerodha',
+            'billing_day': '3',
+            'start_date': '2026-12-01',
+        })
+        self.assertEqual(resp.status_code, 302)
+        inv_exp.refresh_from_db()
+        self.assertIsNone(inv_exp.manual_subscription_id)
+        self.assertEqual(inv_exp.category_id, inv_cat.pk)
+
+        # Adding a visible EMI with the same emi_reference must not mutate hidden Investments sibling EMI
+        resp_emi = self.client.post(reverse('expense_add'), {
+            'amount': '1000.00',
+            'direction': 'DEBIT',
+            'txn_date': '2026-12-04',
+            'merchant': 'Laptop EMI',
+            'category': str(food_cat.pk),
+            'is_emi': 'on',
+            'emi_reference': '9999',
+            'emi_total_installments': '12',
+        })
+        self.assertEqual(resp_emi.status_code, 302)
+        inv_exp.refresh_from_db()
+        self.assertIsNone(inv_exp.emi_total_installments)
+
+    def test_parsing_redos_and_html_to_text_linear_time(self):
+        import time
+        from .parsing import html_to_text, parse_last4
+
+        t0 = time.monotonic()
+        res = parse_last4('card ' + 'x' * 5000 + '!')
+        elapsed_last4 = time.monotonic() - t0
+        self.assertEqual(res, '')
+        self.assertLess(elapsed_last4, 0.2)
+        self.assertEqual(parse_last4('Card ending XXXX 4321 debited'), '4321')
+
+        t1 = time.monotonic()
+        txt = html_to_text('<script>' * 2000 + '</script><style>body{color:red}</style><p>Paid Rs. 500</p>')
+        elapsed_html = time.monotonic() - t1
+        self.assertLess(elapsed_html, 0.2)
+        self.assertIn('Paid Rs. 500', txt)
+        self.assertNotIn('color:red', txt)
+
+    def test_statement_upload_reuses_locked_statement_and_enforces_session_lockout(self):
+        from django.core.cache import cache
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC', last4='8811')
+        pdf_bytes = b'%PDF-1.4\n%fake-encrypted-statement-bytes\n%%EOF'
+
+        def fake_locked_read(statement, data, password=''):
+            statement.status = 'NEEDS_PASSWORD'
+            statement.save(update_fields=['status'])
+            return statement
+
+        self.client.force_login(self.user)
+        with mock.patch('expenses.views.read_pdf', side_effect=fake_locked_read) as mocked_read:
+            for i in range(5):
+                f = SimpleUploadedFile('stmt.pdf', pdf_bytes, content_type='application/pdf')
+                resp = self.client.post(reverse('expenses_statement_upload'), {
+                    'payment_source': str(card.pk),
+                    'pdf': f,
+                    'password': f'wrong{i}',
+                })
+                self.assertEqual(resp.status_code, 302)
+            # All 5 attempts reused a single CardStatement row
+            self.assertEqual(CardStatement.objects.filter(group=self.group).count(), 1)
+            self.assertEqual(mocked_read.call_count, 5)
+
+            # Clearing cache must NOT bypass session-mirrored lockout
+            cache.clear()
+            f_blocked = SimpleUploadedFile('stmt.pdf', pdf_bytes, content_type='application/pdf')
+            resp_blocked = self.client.post(reverse('expenses_statement_upload'), {
+                'payment_source': str(card.pk),
+                'pdf': f_blocked,
+                'password': 'wrong_after_cache_clear',
+            })
+            self.assertEqual(resp_blocked.status_code, 302)
+            self.assertEqual(mocked_read.call_count, 5)
+
+    def test_emi_tenure_invalid_expense_id_and_ai_audit_concurrent_lock(self):
+        from django.core.cache import cache
+
+        self.client.force_login(self.user)
+        resp = self.client.post(reverse('expense_set_emi_tenure'), {
+            'expense_id': 'not-an-int',
+            'total_installments': '12',
+        })
+        self.assertEqual(resp.status_code, 302)
+
+        lock_key = f'exp_ai_audit_lock:{self.group.pk}'
+        cache.set(lock_key, 1, timeout=60)
+        try:
+            with mock.patch('expenses.views.ledger.ai_audit_expenses') as mocked_audit:
+                resp_audit = self.client.post(reverse('expenses_ai_audit'))
+            self.assertEqual(resp_audit.status_code, 302)
+            mocked_audit.assert_not_called()
+        finally:
+            cache.delete(lock_key)
+
+    def test_expenses_query_counts_deferred_pdf_blob_and_single_evaluate(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+        from .anomaly import ai_detect_anomalies_for_expenses
+        from .models import ManualSubscription
+
+        card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC', last4='5544')
+        today = timezone.localdate()
+        for i in range(10):
+            Expense.objects.create(
+                group=self.group, amount=Decimal('300.00') + i * 10, direction='DEBIT',
+                txn_date=today.replace(day=max(1, (i % 15) + 1)),
+                merchant=f'Shop {i % 3}', merchant_key=f'SHOP{i % 3}',
+                category=self.cats['Food & Dining'], payment_source=card, member=self.user,
+            )
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='PARSED',
+            statement_date=today - datetime.timedelta(days=5),
+            due_date=today + datetime.timedelta(days=10),
+            total_due=Decimal('5000.00'), is_paid=False,
+            pdf_blob=b'B' * 512,
+        )
+        ManualSubscription.objects.create(
+            group=self.group, name='Maid', amount=Decimal('3000.00'),
+            category=self.cats['Subscriptions'], frequency='MONTHLY',
+            payment_mode='CASH', billing_day=5, start_date=today.replace(day=1),
+            created_by=self.user,
+        )
+
+        self.client.force_login(self.user)
+        # Warmup once
+        self.client.get(reverse('expenses_home'))
+        with CaptureQueriesContext(connection) as ctx_home:
+            resp_home = self.client.get(reverse('expenses_home'))
+        self.assertEqual(resp_home.status_code, 200)
+        self.assertLessEqual(len(ctx_home), 35)
+        writes = [q['sql'] for q in ctx_home.captured_queries if not q['sql'].lstrip().upper().startswith('SELECT')]
+        self.assertEqual(writes, [])
+
+        self.client.get(reverse('expenses_subscriptions'))
+        with CaptureQueriesContext(connection) as ctx_subs:
+            resp_subs = self.client.get(reverse('expenses_subscriptions'))
+        self.assertEqual(resp_subs.status_code, 200)
+        self.assertLessEqual(len(ctx_subs), 15)
+
+        with CaptureQueriesContext(connection) as ctx_detail:
+            resp_detail = self.client.get(reverse('expenses_statement_detail', args=[st.pk]))
+        self.assertEqual(resp_detail.status_code, 200)
+        self.assertTrue(resp_detail.context['has_pdf_blob'])
+        blob_selects = [
+            q['sql'] for q in ctx_detail.captured_queries
+            if '"pdf_blob"' in q['sql'] and 'IS NOT NULL' not in q['sql']
+        ]
+        self.assertEqual(blob_selects, [])
+
+        # Verify ai_detect_anomalies_for_expenses evaluates each expense once
+        exps = list(Expense.objects.filter(group=self.group)[:3])
+        with mock.patch('expenses.anomaly.ai.ai_available', return_value=False), \
+             mock.patch('expenses.anomaly.evaluate', return_value=['High amount']) as mocked_eval:
+            ai_detect_anomalies_for_expenses(exps, group=self.group)
+        self.assertEqual(mocked_eval.call_count, 3)
+
+    def test_pdf_text_uses_pypdf_configuration_without_legacy_mutation(self):
+        import io
+        import pypdf
+        from pypdf import PdfWriter, filters as pypdf_filters
+        from .statements import pdf_text
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        orig_legacy = getattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH', None)
+        with mock.patch.object(pypdf, 'apply_configuration', wraps=pypdf.apply_configuration) as mocked_cfg:
+            extracted = pdf_text(buf.getvalue(), '')
+        self.assertIsInstance(extracted, str)
+        mocked_cfg.assert_called_once_with(zlib_maximum_output_length=20 * 1024 * 1024)
+        self.assertEqual(getattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH', None), orig_legacy)
+
 
 
 

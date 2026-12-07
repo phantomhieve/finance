@@ -408,7 +408,7 @@
       </button>
     </div>
     <div class="p-3 sm:p-4 flex items-center justify-center bg-black/50 min-h-[40vh]">
-      <img src="{% url 'jewellery_photo' item.pk %}?size=full&t={{ item.updated_at.timestamp }}" alt="{{ item.display_label }}" class="max-h-[75dvh] object-contain rounded-lg" />
+      <img id="photoModalImg" alt="{{ item.display_label }}" loading="lazy" class="max-h-[75dvh] object-contain rounded-lg" />
     </div>
   </div>
   <form method="dialog" class="modal-backdrop"><button aria-label="Close modal">close</button></form>
@@ -456,7 +456,14 @@ function toggleEditMode() {
 
 function openPhotoModal() {
   var modal = document.getElementById('photoModal');
-  if (modal) modal.showModal();
+  if (!modal) return;
+  {% if item.photo %}
+  var img = document.getElementById('photoModalImg');
+  if (img && !img.getAttribute('src')) {
+    img.src = "{% url 'jewellery_photo' item.pk %}?size=full&t={{ item.updated_at.timestamp }}";
+  }
+  {% endif %}
+  modal.showModal();
 }
 
 document.addEventListener('DOMContentLoaded', function() {

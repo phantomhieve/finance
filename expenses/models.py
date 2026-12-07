@@ -306,6 +306,8 @@ class Expense(models.Model):
             models.Index(fields=['group', 'merchant_key']),
             models.Index(fields=['group', 'is_emi']),
             models.Index(fields=['group', 'is_deleted', 'txn_date'], name='exp_grp_del_date_idx'),
+            models.Index(fields=['group', 'is_deleted', 'direction', 'txn_date'], name='exp_grp_del_dir_date_idx'),
+            models.Index(fields=['group', 'is_deleted', 'is_flagged'], name='exp_grp_del_flag_idx'),
             models.Index(fields=['group', 'is_emi', 'emi_reference'], name='exp_grp_emi_ref_idx'),
         ]
         constraints = [

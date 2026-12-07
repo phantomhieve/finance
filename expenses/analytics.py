@@ -149,21 +149,76 @@ def _period_summary(
 
     qs = month_all.filter(currency='INR')
     spend_qs = qs.filter(spend_q())
-    total = _sum(spend_qs)
     days = (end - start).days + 1
-    daily = _daily(spend_qs, days, start=start) if days <= 62 else []
+    net_expr = Case(
+        When(refunded_amount__gte=F('amount'), then=ZERO),
+        When(refunded_amount__gt=ZERO, then=F('amount') - F('refunded_amount')),
+        default=F('amount'),
+        output_field=models.DecimalField(max_digits=12, decimal_places=2),
+    )
+    if days <= 62:
+        by_day: dict[int, Decimal] = defaultdict(lambda: ZERO)
+        total = ZERO
+        gross_total = ZERO
+        debit_refunds = ZERO
+        for d, amt, ref in spend_qs.values_list('txn_date', 'amount', 'refunded_amount'):
+            gross_total += amt
+            if ref and ref > ZERO:
+                debit_refunds += ref
+            if ref and ref >= amt:
+                continue
+            net = amt - (ref or ZERO)
+            total += net
+            idx = (d - start).days + 1
+            if 1 <= idx <= days:
+                by_day[idx] += net
+        daily = [by_day.get(i, ZERO) for i in range(1, days + 1)]
+    else:
+        agg = spend_qs.aggregate(
+            net=Sum(net_expr),
+            gross=Sum('amount'),
+            debit_refunds=Sum(
+                Case(
+                    When(refunded_amount__gt=ZERO, then=F('refunded_amount')),
+                    default=ZERO,
+                    output_field=models.DecimalField(max_digits=12, decimal_places=2),
+                )
+            ),
+        )
+        total = agg['net'] or ZERO
+        gross_total = agg['gross'] or ZERO
+        debit_refunds = agg['debit_refunds'] or ZERO
+        daily = []
 
     prev_qs = _spend(group, p_start, p_end, mail_only, hide_investments=hide_investments)
-    prev_total = _sum(prev_qs)
     prev_days = (p_end - p_start).days + 1
-    prev_daily = _daily(prev_qs, prev_days, start=p_start) if prev_days <= 62 else []
+    pace_active = is_month and start <= today <= end
+    elapsed = today.day if pace_active else 0
+    if prev_days <= 62:
+        prev_by_day: dict[int, Decimal] = defaultdict(lambda: ZERO)
+        prev_by_cat_acc: dict[str | None, Decimal] = defaultdict(lambda: ZERO)
+        prev_total = ZERO
+        for d, amt, ref, cat_name in prev_qs.values_list('txn_date', 'amount', 'refunded_amount', 'category__name'):
+            if (not pace_active) or d.day <= elapsed:
+                prev_by_cat_acc[cat_name] += amt
+            if ref and ref >= amt:
+                continue
+            net = amt - (ref or ZERO)
+            prev_total += net
+            idx = (d - p_start).days + 1
+            if 1 <= idx <= prev_days:
+                prev_by_day[idx] += net
+        prev_daily = [prev_by_day.get(i, ZERO) for i in range(1, prev_days + 1)]
+        prev_by_cat = dict(prev_by_cat_acc)
+    else:
+        prev_total = _sum(prev_qs)
+        prev_daily = []
+        compare_qs = prev_qs.filter(txn_date__day__lte=elapsed) if pace_active else prev_qs
+        prev_by_cat = dict(compare_qs.values_list('category__name').annotate(t=Sum('amount')))
 
     # A calendar month in progress is compared with last month up to the same day, not its full total.
     pace = None
-    compare_qs = prev_qs
-    if is_month and start <= today <= end:
-        elapsed = today.day
-        compare_qs = prev_qs.filter(txn_date__day__lte=elapsed)
+    if pace_active:
         prev_to_date = sum(prev_daily[:elapsed], ZERO)
         pace = {
             'day': elapsed,
@@ -174,7 +229,6 @@ def _period_summary(
             'delta_pct': round((total - prev_to_date) / prev_to_date * 100) if prev_to_date else None,
             'projected': total + max(ZERO, prev_total - prev_to_date) if prev_total else None,
         }
-    prev_by_cat = dict(compare_qs.values_list('category__name').annotate(t=Sum('amount')))
 
     categories = []
     for row in (spend_qs.values('category__id', 'category__name', 'category__icon', 'category__hue')
@@ -227,35 +281,36 @@ def _period_summary(
     frequent = (flexible.exclude(merchant='').values('merchant').annotate(total=Sum('amount'), count=Count('id'))
                 .filter(count__gte=2).order_by('-count', '-total').first())
 
-    agg = spend_qs.aggregate(
-        gross=Sum('amount'),
-        debit_refunds=Sum(
-            Case(
-                When(refunded_amount__gt=ZERO, then=F('refunded_amount')),
-                default=ZERO,
-                output_field=models.DecimalField(max_digits=12, decimal_places=2),
-            )
-        ),
+    flexible_q = (
+        Q(currency='INR', direction='DEBIT')
+        & (Q(category__isnull=True) | (Q(category__kind='SPEND') & ~Q(category__name__in=FIXED_CATEGORIES)))
     )
-    gross_total = agg['gross'] or ZERO
-    debit_refunds = agg['debit_refunds'] or ZERO
-    credit_refunds = (
-        month_all.filter(refund_of__isnull=True)
-        .filter(credit_refunds_q())
-        .aggregate(t=Sum('amount'))['t'] or ZERO
+    summary_aggs = month_all.aggregate(
+        credit_refunds=Sum('amount', filter=credit_refunds_q()),
+        refund_count=Count('id', filter=all_refunds_q()),
+        flexible_net=Sum(net_expr, filter=flexible_q),
+        income=Sum(net_expr, filter=Q(currency='INR', direction='CREDIT', category__kind='INCOME')),
+        transfers=Sum(net_expr, filter=Q(currency='INR', direction='DEBIT', category__kind='TRANSFER')),
+        uncategorised=Count('id', filter=Q(currency='INR', direction='DEBIT', category__isnull=True)),
+        from_statements=Count('id', filter=Q(currency='INR', source='STATEMENT')),
     )
+    credit_refunds = summary_aggs['credit_refunds'] or ZERO
     refunded_total = debit_refunds + credit_refunds
     total = max(ZERO, total - credit_refunds)
-    refund_count = month_all.filter(all_refunds_q()).count()
+    refund_count = summary_aggs['refund_count'] or 0
 
-    # Credit card EMI metrics
-    emi_qs = month_all.filter(is_emi=True, direction='DEBIT')
+    # Credit card EMI metrics (single query split in Python)
+    emi_rows = list(month_all.filter(is_emi=True, direction='DEBIT').select_related('payment_source'))
     ongoing_by_loan = defaultdict(lambda: {
         'ref': '', 'num': None, 'total_installments': None, 'pending_installments': None,
         'principal': ZERO, 'interest': ZERO, 'total': ZERO, 'payment_source': None,
         'item_id': None, 'items': []
     })
-    for e in emi_qs.exclude(emi_component='PURCHASE').select_related('payment_source'):
+    converted_purchases = []
+    for e in emi_rows:
+        if e.emi_component == 'PURCHASE':
+            converted_purchases.append(e)
+            continue
         key = (e.emi_reference, e.emi_installment_num)
         rec = ongoing_by_loan[key]
         rec['ref'] = e.emi_reference
@@ -272,17 +327,19 @@ def _period_summary(
         rec['total'] += e.amount
         rec['items'].append(e)
 
-    known_tenures_qs = (
-        Expense.objects.filter(group=group, is_emi=True, emi_total_installments__isnull=False)
-        .exclude(emi_reference='')
-    )
-    if hide_investments:
-        known_tenures_qs = known_tenures_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    known_tenures = dict(
-        known_tenures_qs
-        .order_by('updated_at')
-        .values_list('emi_reference', 'emi_total_installments')
-    )
+    missing_tenure_refs = {rec['ref'] for rec in ongoing_by_loan.values() if not rec['total_installments'] and rec['ref']}
+    known_tenures: dict[str, int] = {}
+    if missing_tenure_refs:
+        known_tenures_qs = Expense.objects.filter(
+            group=group, is_emi=True, emi_total_installments__isnull=False, emi_reference__in=missing_tenure_refs
+        )
+        if hide_investments:
+            known_tenures_qs = known_tenures_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        known_tenures = dict(
+            known_tenures_qs
+            .order_by('updated_at')
+            .values_list('emi_reference', 'emi_total_installments')
+        )
     for rec in ongoing_by_loan.values():
         if not rec['total_installments'] and rec['ref'] in known_tenures:
             rec['total_installments'] = known_tenures[rec['ref']]
@@ -292,10 +349,10 @@ def _period_summary(
     ongoing_emis = sorted(ongoing_by_loan.values(), key=lambda x: -x['total'])
     emi_installments_total = sum((x['total'] for x in ongoing_emis), ZERO)
 
-    converted_purchases = list(emi_qs.filter(emi_component='PURCHASE').select_related('payment_source').order_by('-amount'))
+    converted_purchases.sort(key=lambda e: -e.amount)
     converted_total = sum((e.amount for e in converted_purchases), ZERO)
 
-    emi_count = emi_qs.count()
+    emi_count = len(emi_rows)
     emi_summary = {
         'count': emi_count,
         'ongoing': ongoing_emis,
@@ -323,14 +380,14 @@ def _period_summary(
         'delta': total - prev_total,
         'delta_pct': round((total - prev_total) / prev_total * 100) if prev_total else None,
         'pace': pace,
-        'per_day': _sum(flexible) / (pace['day'] if pace else days),
+        'per_day': (summary_aggs['flexible_net'] or ZERO) / (pace['day'] if pace else days),
         'biggest': flexible.select_related('category').order_by('-amount').first(),
         'frequent': frequent,
         'riser': max(risers, key=lambda c: c['delta']) if risers else None,
         'prev_daily': [float(v) for v in prev_daily],
-        'income': _sum(qs.filter(direction='CREDIT', category__kind='INCOME')),
-        'transfers': _sum(qs.filter(direction='DEBIT', category__kind='TRANSFER')),
-        'count': spend_qs.count(),
+        'income': summary_aggs['income'] or ZERO,
+        'transfers': summary_aggs['transfers'] or ZERO,
+        'count': sum(c['count'] for c in categories),
         'categories': categories,
         'members': members,
         'sources': sources,
@@ -338,8 +395,8 @@ def _period_summary(
         'daily': [float(v) for v in daily],
         'flagged': list(month_all.filter(is_flagged=True).select_related('category', 'payment_source', 'member')
                         .order_by('-txn_date')),
-        'uncategorised': qs.filter(direction='DEBIT', category__isnull=True).count(),
-        'from_statements': qs.filter(source='STATEMENT').count(),
+        'uncategorised': summary_aggs['uncategorised'] or 0,
+        'from_statements': summary_aggs['from_statements'] or 0,
         'foreign': list(month_all.exclude(currency='INR')
                         .values('currency').annotate(total=Sum('amount'), count=Count('id'))),
     }
@@ -646,20 +703,32 @@ def subscription_summary(
             if m_id:
                 linked_msub_months.setdefault((m_id, m_dt.year, m_dt.month), 'CASH' if m_src == 'MANUAL' else 'ONLINE')
 
-    cur_month_debits = list(
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            direction='DEBIT',
-            manual_subscription__isnull=True,
-            txn_date__year=today.year,
-            txn_date__month=today.month,
+    needs_candidates = any(
+        msub.is_active
+        and not (
+            linked_msub_months.get((msub.pk, today.year, today.month))
+            or f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}' in logged_msub_keys
         )
-        .exclude(source='MANUAL')
-        .select_related('category', 'payment_source')
+        and msub.due_in_month(today.year, today.month)
+        for msub in manual_subs
     )
-    if hide_investments:
-        cur_month_debits = [e for e in cur_month_debits if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
+    if needs_candidates:
+        cur_month_debits = list(
+            Expense.objects.filter(
+                group=group,
+                is_deleted=False,
+                direction='DEBIT',
+                manual_subscription__isnull=True,
+                txn_date__year=today.year,
+                txn_date__month=today.month,
+            )
+            .exclude(source='MANUAL')
+            .select_related('category', 'payment_source')
+        )
+        if hide_investments:
+            cur_month_debits = [e for e in cur_month_debits if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
+    else:
+        cur_month_debits = []
 
     for msub in manual_subs:
         dkey_now = f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}'

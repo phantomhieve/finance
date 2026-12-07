@@ -1,4 +1,5 @@
 """OAuth hardening for the MCP endpoint: only user-bound (login) grants may mint tokens."""
+import ipaddress
 import json
 
 from django.conf import settings
@@ -19,13 +20,35 @@ class UserBoundGrantValidator(OAuth2Validator):
         return super().validate_grant_type(client_id, grant_type, client, request, *args, **kwargs)
 
 
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('fc00::/7'),
+)
+
+
+def _is_trusted_proxy_ip(addr: str) -> bool:
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr.strip())
+        return any(ip in net for net in _TRUSTED_PROXY_NETS)
+    except ValueError:
+        return False
+
+
 def _dcr_client_ip(request) -> str:
-    ip = (
-        request.META.get('HTTP_CF_CONNECTING_IP')
-        or request.META.get('REMOTE_ADDR')
-        or 'unknown'
-    )
-    return str(ip).strip()[:64]
+    remote_addr = str(request.META.get('REMOTE_ADDR') or '').strip()
+    cf_ip = str(request.META.get('HTTP_CF_CONNECTING_IP') or '').strip()
+    if cf_ip and (
+        getattr(settings, 'TRUST_CF_CONNECTING_IP', False)
+        or _is_trusted_proxy_ip(remote_addr)
+    ):
+        return cf_ip[:64]
+    return (remote_addr or 'unknown')[:64]
 
 
 class AuthorizationCodeOnlyDCRPermission:
@@ -47,9 +70,15 @@ class AuthorizationCodeOnlyDCRPermission:
         max_per_hour = int(getattr(settings, 'MCP_DCR_MAX_PER_HOUR', 10))
         if max_per_hour > 0:
             rate_key = f"mcp_dcr_rate:{_dcr_client_ip(request)}"
-            count = cache.get(rate_key, 0)
-            if count >= max_per_hour:
+            if cache.add(rate_key, 1, timeout=_DCR_RATE_WINDOW_SECONDS):
+                count = 1
+            else:
+                try:
+                    count = cache.incr(rate_key)
+                except ValueError:
+                    cache.set(rate_key, 1, timeout=_DCR_RATE_WINDOW_SECONDS)
+                    count = 1
+            if count > max_per_hour:
                 return False
-            cache.set(rate_key, count + 1, timeout=_DCR_RATE_WINDOW_SECONDS)
 
         return True

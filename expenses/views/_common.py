@@ -220,6 +220,10 @@ def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investm
     return [e for e in rows if e.pk not in hidden_credits]
 
 
+_STMT_UNLOCK_ATTEMPTS_SESSION_KEY = '_stmt_unlock_attempts'
+_STMT_UNLOCK_LOCKOUT_SESSION_KEY = '_stmt_unlock_lockout'
+
+
 def _unlock_cache_keys(statement_pk, user_pk):
     user_prefix = f"stmt_unlock_{statement_pk}_u_{user_pk}"
     stmt_prefix = f"stmt_unlock_{statement_pk}"
@@ -229,30 +233,68 @@ def _unlock_cache_keys(statement_pk, user_pk):
     )
 
 
-def _unlock_lockout_remaining(statement_pk, user_pk):
+def _unlock_lockout_remaining(statement_pk, user_pk, request=None):
     from django.core.cache import cache
 
+    now = time.time()
     _, user_lock_key, _, stmt_lock_key = _unlock_cache_keys(statement_pk, user_pk)
-    lockout_until = max(cache.get(user_lock_key, 0), cache.get(stmt_lock_key, 0))
-    if lockout_until and time.time() < lockout_until:
-        return int(lockout_until - time.time())
+    lockout_until = max(float(cache.get(user_lock_key, 0) or 0), float(cache.get(stmt_lock_key, 0) or 0))
+    if request is not None:
+        sess_locks = request.session.get(_STMT_UNLOCK_LOCKOUT_SESSION_KEY)
+        if isinstance(sess_locks, dict):
+            sess_until = float(sess_locks.get(str(statement_pk), 0) or 0)
+            if sess_until > lockout_until:
+                lockout_until = sess_until
+    if lockout_until and now < lockout_until:
+        return int(lockout_until - now)
     return 0
 
 
-def _record_unlock_failure(statement_pk, user_pk):
-    """Increment failure counters for a statement unlock attempt. Returns True if newly locked."""
+def _record_unlock_failure(statement_pk, user_pk, request=None):
+    """Increment failure counters for a statement unlock attempt (cache + session mirror). Returns True if newly locked."""
     from django.core.cache import cache
 
+    now = time.time()
+    sid = str(statement_pk)
     user_attempt_key, user_lock_key, stmt_attempt_key, stmt_lock_key = _unlock_cache_keys(statement_pk, user_pk)
-    u_attempts = cache.get(user_attempt_key, 0) + 1
-    s_attempts = cache.get(stmt_attempt_key, 0) + 1
+
+    u_attempts_sess = 0
+    if request is not None:
+        sess_attempts = request.session.get(_STMT_UNLOCK_ATTEMPTS_SESSION_KEY)
+        if isinstance(sess_attempts, dict):
+            rec = sess_attempts.get(sid)
+            if isinstance(rec, dict) and (now - float(rec.get('ts', 0) or 0)) <= _STATEMENT_LOCKOUT_SECONDS:
+                u_attempts_sess = int(rec.get('count', 0) or 0)
+
+    u_attempts = max(int(cache.get(user_attempt_key, 0) or 0), u_attempts_sess) + 1
+    s_attempts = int(cache.get(stmt_attempt_key, 0) or 0) + 1
     cache.set(user_attempt_key, u_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
     cache.set(stmt_attempt_key, s_attempts, timeout=_STATEMENT_LOCKOUT_SECONDS)
+
+    if request is not None:
+        sess_attempts = dict(request.session.get(_STMT_UNLOCK_ATTEMPTS_SESSION_KEY) or {})
+        sess_attempts = {
+            k: v for k, v in sess_attempts.items()
+            if isinstance(v, dict) and (now - float(v.get('ts', 0) or 0)) <= _STATEMENT_LOCKOUT_SECONDS
+        }
+        sess_attempts[sid] = {'count': u_attempts, 'ts': now}
+        request.session[_STMT_UNLOCK_ATTEMPTS_SESSION_KEY] = sess_attempts
+        request.session.modified = True
+
     if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS or s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
-        lock_until = time.time() + _STATEMENT_LOCKOUT_SECONDS
+        lock_until = now + _STATEMENT_LOCKOUT_SECONDS
         if u_attempts >= _MAX_STATEMENT_UNLOCK_ATTEMPTS:
             cache.set(user_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
             cache.delete(user_attempt_key)
+            if request is not None:
+                sess_locks = dict(request.session.get(_STMT_UNLOCK_LOCKOUT_SESSION_KEY) or {})
+                sess_locks = {k: float(v) for k, v in sess_locks.items() if float(v or 0) > now}
+                sess_locks[sid] = lock_until
+                request.session[_STMT_UNLOCK_LOCKOUT_SESSION_KEY] = sess_locks
+                sess_attempts = dict(request.session.get(_STMT_UNLOCK_ATTEMPTS_SESSION_KEY) or {})
+                sess_attempts.pop(sid, None)
+                request.session[_STMT_UNLOCK_ATTEMPTS_SESSION_KEY] = sess_attempts
+                request.session.modified = True
         if s_attempts >= _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS:
             cache.set(stmt_lock_key, lock_until, timeout=_STATEMENT_LOCKOUT_SECONDS)
             cache.delete(stmt_attempt_key)
@@ -260,7 +302,19 @@ def _record_unlock_failure(statement_pk, user_pk):
     return False
 
 
-def _clear_unlock_lockout(statement_pk, user_pk):
+def _clear_unlock_lockout(statement_pk, user_pk, request=None):
     from django.core.cache import cache
 
     cache.delete_many(list(_unlock_cache_keys(statement_pk, user_pk)))
+    if request is not None:
+        sid = str(statement_pk)
+        changed = False
+        for skey in (_STMT_UNLOCK_ATTEMPTS_SESSION_KEY, _STMT_UNLOCK_LOCKOUT_SESSION_KEY):
+            data = request.session.get(skey)
+            if isinstance(data, dict) and sid in data:
+                data = dict(data)
+                data.pop(sid, None)
+                request.session[skey] = data
+                changed = True
+        if changed:
+            request.session.modified = True

@@ -13,7 +13,6 @@ var Expenses = (function () {
   var selectMode = false;
   var lastCheckedIndex = -1;
   var _toastTimer = null;
-  var addUrl = (document.getElementById('expenseForm') || {}).action;
   var _reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   function getCsrfToken() {
@@ -138,7 +137,7 @@ var Expenses = (function () {
       toggle('expMeta', true);
       toggle('expDeleteBtn', true, 'inline-flex');
     } else {
-      form.action = addUrl || '/expenses/add/';
+      form.action = '/expenses/add/';
       setText('expModalTitle', 'Add expense');
       $('expDate').value = new Date().toLocaleDateString('en-CA');
       var self = document.querySelector('#expMember option[data-self]');
@@ -934,9 +933,47 @@ var Expenses = (function () {
       if (year && $('yearChart')) yearChart($('yearChart'), year);
 
       function reRenderExpenseCharts() {
-        if (_paceChartArgs) paceChart(_paceChartArgs[0], _paceChartArgs[1]);
-        if (_trendChartArgs) trendChart(_trendChartArgs[0], _trendChartArgs[1]);
-        if (_yearChartCanvas && _yearChartData) yearChart(_yearChartCanvas, _yearChartData);
+        var c = palette();
+        if (_paceChartInstance) {
+          var pDs = _paceChartInstance.data.datasets;
+          if (pDs[0]) pDs[0].pointBorderColor = c.pointBorder;
+          if (pDs[1]) pDs[1].borderColor = c.muted;
+          if (_paceChartInstance.options.scales && _paceChartInstance.options.scales.x && _paceChartInstance.options.scales.x.ticks) {
+            _paceChartInstance.options.scales.x.ticks.color = c.tick;
+          }
+          _paceChartInstance.update('none');
+        }
+        if (_trendChartInstance && _trendChartArgs) {
+          var td = _trendChartArgs[1];
+          var tDs = _trendChartInstance.data.datasets;
+          if (tDs[0] && td && td.values) {
+            tDs[0].backgroundColor = td.values.map(function (_, i) { return i === td.selected ? ORANGE : c.soft; });
+          }
+          if (tDs[1]) tDs[1].borderColor = c.muted;
+          if (_trendChartInstance.options.scales && _trendChartInstance.options.scales.x && _trendChartInstance.options.scales.x.ticks) {
+            _trendChartInstance.options.scales.x.ticks.color = c.tick;
+          }
+          _trendChartInstance.update('none');
+        }
+        if (_yearChartInstance) {
+          var yDs = _yearChartInstance.data.datasets;
+          yDs.forEach(function (ds) {
+            if (ds.type === 'line') ds.borderColor = c.muted;
+          });
+          if (_yearChartInstance.options.plugins && _yearChartInstance.options.plugins.legend && _yearChartInstance.options.plugins.legend.labels) {
+            _yearChartInstance.options.plugins.legend.labels.color = c.label;
+          }
+          if (_yearChartInstance.options.scales) {
+            if (_yearChartInstance.options.scales.x && _yearChartInstance.options.scales.x.ticks) {
+              _yearChartInstance.options.scales.x.ticks.color = c.tick;
+            }
+            if (_yearChartInstance.options.scales.y) {
+              if (_yearChartInstance.options.scales.y.grid) _yearChartInstance.options.scales.y.grid.color = c.grid;
+              if (_yearChartInstance.options.scales.y.ticks) _yearChartInstance.options.scales.y.ticks.color = c.tick;
+            }
+          }
+          _yearChartInstance.update('none');
+        }
       }
       window.addEventListener('vault:themechange', reRenderExpenseCharts);
     }

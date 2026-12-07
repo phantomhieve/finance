@@ -72,6 +72,8 @@ class JewelleryTrackerTests(TestCase):
                 JewelleryItem.objects.create(group=self.group, category='RING', metal_type='GOLD',
                                              purity='22k', weight_grams=Decimal('5'), location=location)
         add(2, 'BANK_LOCKER')
+        # Warm up HouseholdConfig cache and sliding session touch
+        self.client.get(reverse('jewellery_dashboard'))
         few = self._count_dashboard_queries()
         add(10, 'HOME_SAFE')
         response = self.client.get(reverse('jewellery_dashboard'))
@@ -452,6 +454,80 @@ class JewelleryEdgeCasesAndValuationTests(TestCase):
             404,
         )
         self.assertTrue(JewelleryItem.objects.filter(pk=other_item.pk).exists())
+
+    def test_upload_strips_exif_and_checks_pixels_before_verify(self):
+        from io import BytesIO
+        from unittest import mock
+        from PIL import Image
+        from jewellery.forms import JewelleryItemForm
+
+        # 1. EXIF metadata is stripped on JPEG upload while orientation is applied
+        im = Image.new('RGB', (40, 20), color='gold')
+        exif = im.getexif()
+        exif[0x010F] = 'SecretCameraMake'  # Make tag
+        exif[0x0112] = 6                   # Orientation: rotate 90° CW -> becomes 20x40
+        buf = BytesIO()
+        im.save(buf, format='JPEG', exif=exif.tobytes())
+        buf.seek(0)
+        uploaded = SimpleUploadedFile('ring.jpg', buf.read(), content_type='image/jpeg')
+
+        form = JewelleryItemForm(
+            data={
+                'category': 'RING', 'location': 'BANK_LOCKER',
+                'metal_type': 'GOLD', 'purity': '22k', 'weight_grams': '5.00',
+            },
+            files={'photo': uploaded},
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        cleaned_photo = form.cleaned_data['photo']
+        cleaned_photo.seek(0)
+        with Image.open(cleaned_photo) as out_img:
+            self.assertEqual(out_img.size, (20, 40))
+            self.assertNotIn(0x010F, out_img.getexif())
+
+        # 2. Decompression-bomb pixel cap runs BEFORE Image.verify()
+        buf.seek(0)
+        huge = SimpleUploadedFile('huge.jpg', buf.read(), content_type='image/jpeg')
+        with mock.patch('jewellery.forms.MAX_PHOTO_PIXELS', 100), \
+             mock.patch('PIL.Image.Image.verify') as mock_verify:
+            bomb_form = JewelleryItemForm(
+                data={
+                    'category': 'RING', 'location': 'BANK_LOCKER',
+                    'metal_type': 'GOLD', 'purity': '22k', 'weight_grams': '5.00',
+                },
+                files={'photo': huge},
+            )
+            self.assertFalse(bomb_form.is_valid())
+            mock_verify.assert_not_called()
+
+    def test_serve_photo_uses_private_no_cache_with_etag_revalidation(self):
+        from io import BytesIO
+        import tempfile
+        from PIL import Image
+        from django.test import override_settings
+
+        im = Image.new('RGB', (32, 32), color='gold')
+        buf = BytesIO()
+        im.save(buf, format='JPEG')
+        buf.seek(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(MEDIA_ROOT=tmpdir):
+            item = JewelleryItem.objects.create(
+                group=self.group, category='RING', metal_type='GOLD',
+                purity='22k', weight_grams=Decimal('5.00'), location='BANK_LOCKER',
+                photo=SimpleUploadedFile('p.jpg', buf.read(), content_type='image/jpeg'),
+            )
+            url = reverse('jewellery_photo', args=[item.pk])
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp['Cache-Control'], 'private, no-cache')
+            self.assertNotIn('immutable', resp['Cache-Control'])
+            etag = resp['ETag']
+            resp.close()
+
+            resp_304 = self.client.get(url, HTTP_IF_NONE_MATCH=etag)
+            self.assertEqual(resp_304.status_code, 304)
+            self.assertEqual(resp_304['Cache-Control'], 'private, no-cache')
 
     def test_detail_back_url_blocks_javascript_and_external_next(self):
         item = JewelleryItem.objects.create(

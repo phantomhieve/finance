@@ -34,7 +34,11 @@ from ..services import (
     ensure_default_categories,
     reconcile_refunds,
 )
-from ..statements import card_family_ids, retry_locked_statements as _default_retry_locked_statements
+from ..statements import (
+    auto_track_statement_payments,
+    card_family_ids,
+    retry_locked_statements as _default_retry_locked_statements,
+)
 from ..sync import sync_account
 from ._common import (
     INLINE_SYNC_SECONDS,
@@ -258,7 +262,7 @@ def source_save(request, pk=None):
                 .values_list('pk', flat=True)
             )
             if candidate_ids:
-                lockouts = [_unlock_lockout_remaining(sid, request.user.pk) for sid in candidate_ids]
+                lockouts = [_unlock_lockout_remaining(sid, request.user.pk, request=request) for sid in candidate_ids]
                 if any(lockouts):
                     locked_out_remaining = max(lockouts)
                 else:
@@ -269,13 +273,14 @@ def source_save(request, pk=None):
                     )
                     for sid in candidate_ids:
                         if sid in still_locked:
-                            if _record_unlock_failure(sid, request.user.pk):
+                            if _record_unlock_failure(sid, request.user.pk, request=request):
                                 newly_locked = True
                         else:
-                            _clear_unlock_lockout(sid, request.user.pk)
+                            _clear_unlock_lockout(sid, request.user.pk, request=request)
                     if unlocked:
                         reconcile_refunds(group)
                         ai_categorise_pending(group)
+                        auto_track_statement_payments(group)
         if locked_out_remaining:
             messages.error(
                 request,

@@ -18,8 +18,8 @@ from .parsing import (
 )
 from .services import ai_categorise_pending, build_expense, categories_by_name, settle_internal_movements
 from .statements import (
-    ingest_statement_email, reconcile_refunds, record_card_payment, retry_failed_statements,
-    retry_locked_statements,
+    auto_track_statement_payments, ingest_statement_email, reconcile_refunds, record_card_payment,
+    retry_failed_statements, retry_locked_statements,
 )
 
 logger = logging.getLogger(__name__)
@@ -194,6 +194,7 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
         if recovered:
             reconcile_refunds(account.group)
             ai_categorise_pending(account.group)
+            auto_track_statement_payments(account.group)
 
     account.last_sync_new = result.transactions
     account.last_error = ''
@@ -214,6 +215,7 @@ def _post_ingest(group, since_date, new_expense_ids=()):
     reconcile_manual_subscriptions(group, since=since_date)
     ai_categorise_pending(group)
     settled = settle_internal_movements(group, since_date)
+    auto_track_statement_payments(group)
     affected = list(
         Expense.objects.filter(pk__in=set(new_expense_ids) | set(settled))
         .select_related('category', 'payment_source')

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import hashlib
 import sys
 
 from django.contrib import messages
-from django.db.models import Q
+from django.db.models import BooleanField, Case, Q, Value, When
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -17,7 +18,12 @@ from .. import crypto
 from ..forms import StatementUploadForm
 from ..models import CardStatement, PaymentSource, StatementLine
 from ..services import INVESTMENT_CATEGORY, ai_categorise_pending, reconcile_refunds
-from ..statements import read_pdf as _default_read_pdf, reconcile, resolve_line
+from ..statements import (
+    auto_track_statement_payments,
+    read_pdf as _default_read_pdf,
+    reconcile,
+    resolve_line,
+)
 from ._common import (
     _STATEMENT_LOCKOUT_SECONDS,
     _clear_unlock_lockout,
@@ -40,7 +46,7 @@ def _read_pdf(statement, data, password=''):
 @_require_expenses
 def statements_list(request):
     group = _group(request)
-    all_statements = list(CardStatement.objects.filter(group=group).select_related('payment_source'))
+    all_statements = list(CardStatement.objects.defer('pdf_blob').filter(group=group).select_related('payment_source'))
     duplicate_count = sum(1 for st in all_statements if st.status == 'DUPLICATE')
     return render(request, 'expenses/statements.html', {
         'statements': all_statements,
@@ -55,7 +61,19 @@ def statements_list(request):
 @_require_expenses
 def statement_detail(request, pk):
     group = _group(request)
-    statement = get_object_or_404(CardStatement.objects.select_related('payment_source', 'duplicate_of'), pk=pk, group=group)
+    statement = get_object_or_404(
+        CardStatement.objects.defer('pdf_blob')
+        .annotate(
+            has_pdf_blob=Case(
+                When(pdf_blob__isnull=False, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            )
+        )
+        .select_related('payment_source', 'duplicate_of'),
+        pk=pk,
+        group=group,
+    )
     lines_qs = statement.lines.select_related(
         'matched_expense', 'matched_expense__category',
         'suggested_expense', 'suggested_expense__category',
@@ -83,6 +101,7 @@ def statement_detail(request, pk):
     }
     return render(request, 'expenses/statement_detail.html', {
         'statement': statement,
+        'has_pdf_blob': statement.has_pdf_blob,
         'lines': lines,
         'math': math,
         'today': timezone.localdate(),
@@ -99,14 +118,48 @@ def statement_upload(request):
         return redirect('expenses_statements')
     card = form.cleaned_data['payment_source']
     password = form.cleaned_data.get('password', '')
-    statement = CardStatement.objects.create(group=group, payment_source=card)
-    _read_pdf(statement, form.cleaned_data['pdf'].read(), password)
-    if password and form.cleaned_data.get('save_password') and statement.status == 'PARSED':
-        card.statement_password = password
-        card.save(update_fields=['statement_password_enc'])
-    if statement.status == 'PARSED' and statement.added_count:
-        reconcile_refunds(group)
-        ai_categorise_pending(group)
+    pdf_bytes = form.cleaned_data['pdf'].read()
+    pdf_sha256 = hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes else ''
+    existing_locked = (
+        CardStatement.objects.defer('pdf_blob')
+        .filter(group=group, pdf_sha256=pdf_sha256, status='NEEDS_PASSWORD')
+        .order_by('-created_at')
+        .first()
+        if pdf_sha256
+        else None
+    )
+    if existing_locked is not None:
+        remaining = _unlock_lockout_remaining(existing_locked.pk, request.user.pk, request=request)
+        if remaining:
+            messages.error(
+                request,
+                f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.',
+            )
+            return redirect('expenses_statement_detail', pk=existing_locked.pk)
+        statement = existing_locked
+    else:
+        statement = CardStatement.objects.create(group=group, payment_source=card, pdf_sha256=pdf_sha256)
+
+    _read_pdf(statement, pdf_bytes, password)
+    if statement.status == 'NEEDS_PASSWORD':
+        if (password or existing_locked is not None) and _record_unlock_failure(
+            statement.pk, request.user.pk, request=request
+        ):
+            messages.error(
+                request,
+                f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.',
+            )
+            return redirect('expenses_statement_detail', pk=statement.pk)
+    else:
+        _clear_unlock_lockout(statement.pk, request.user.pk, request=request)
+        if password and form.cleaned_data.get('save_password') and statement.status == 'PARSED':
+            card.statement_password = password
+            card.save(update_fields=['statement_password_enc'])
+        if statement.status == 'PARSED':
+            if statement.added_count:
+                reconcile_refunds(group)
+                ai_categorise_pending(group)
+            auto_track_statement_payments(group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -116,7 +169,7 @@ def statement_upload(request):
 @require_POST
 def statement_unlock(request, pk):
     statement = get_object_or_404(CardStatement, pk=pk, group=_group(request), status='NEEDS_PASSWORD')
-    remaining = _unlock_lockout_remaining(statement.pk, request.user.pk)
+    remaining = _unlock_lockout_remaining(statement.pk, request.user.pk, request=request)
     if remaining:
         messages.error(request, f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.')
         return redirect('expenses_statement_detail', pk=statement.pk)
@@ -128,17 +181,19 @@ def statement_unlock(request, pk):
     password = request.POST.get('password', '')
     _read_pdf(statement, crypto.decrypt_bytes(statement.pdf_blob), password)
     if statement.status == 'NEEDS_PASSWORD':
-        if _record_unlock_failure(statement.pk, request.user.pk):
+        if _record_unlock_failure(statement.pk, request.user.pk, request=request):
             messages.error(request, f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.')
             return redirect('expenses_statement_detail', pk=statement.pk)
     else:
-        _clear_unlock_lockout(statement.pk, request.user.pk)
+        _clear_unlock_lockout(statement.pk, request.user.pk, request=request)
         if request.POST.get('save_password') and password and statement.payment_source_id and statement.status == 'PARSED':
             statement.payment_source.statement_password = password
             statement.payment_source.save(update_fields=['statement_password_enc'])
-        if statement.status == 'PARSED' and statement.added_count:
-            reconcile_refunds(statement.group)
-            ai_categorise_pending(statement.group)
+        if statement.status == 'PARSED':
+            if statement.added_count:
+                reconcile_refunds(statement.group)
+                ai_categorise_pending(statement.group)
+            auto_track_statement_payments(statement.group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -187,9 +242,11 @@ def statement_reconcile(request, pk):
         data = crypto.decrypt_bytes(target.pdf_blob)
         if data:
             _read_pdf(target, data)
-            if target.status == 'PARSED' and target.added_count:
-                reconcile_refunds(target.group)
-                ai_categorise_pending(target.group)
+            if target.status == 'PARSED':
+                if target.added_count:
+                    reconcile_refunds(target.group)
+                    ai_categorise_pending(target.group)
+                auto_track_statement_payments(target.group)
             _statement_message(request, target)
             return redirect('expenses_statement_detail', pk=target.pk)
     if target.status != 'PARSED':
@@ -199,6 +256,7 @@ def statement_reconcile(request, pk):
     if added:
         reconcile_refunds(target.group)
         ai_categorise_pending(target.group)
+    auto_track_statement_payments(target.group)
     msg = f'Re-checked: {matched} matched, {added} newly added.'
     if target.review_count:
         msg += f' {target.review_count} lines need your confirmation.'

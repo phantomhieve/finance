@@ -1,6 +1,7 @@
 """Utilities for Jewellery photo processing, responsive thumbnail caching, and cleanup."""
 import logging
 import os
+import threading
 from django.conf import settings
 from PIL import Image, ImageOps
 
@@ -82,7 +83,7 @@ def get_or_create_thumbnail(original_path, size_variant='thumb', fallback_conten
             max_size = THUMBNAIL_SIZES[size_variant]
             img.thumbnail(max_size, Image.Resampling.LANCZOS)
 
-            temp_path = safe_media_path(f"{cached_path}.tmp.{os.getpid()}")
+            temp_path = safe_media_path(f"{cached_path}.tmp.{os.getpid()}.{threading.get_ident()}")
             if not temp_path:
                 return original_path, fallback_content_type
             quality = 80 if size_variant == 'thumb' else 85
