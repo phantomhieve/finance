@@ -447,15 +447,23 @@
 <script src="{% static 'js/commodity_purity.js' %}"></script>
 <script>
 function _editSetup(formId, delFormId, delBtnId, titleId, editUrlBase, delUrlBase, editTitle, modalId, d, fieldMap) {
+  var safeId = parseInt(d && d.id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
   var form = document.getElementById(formId);
-  form.action = editUrlBase.replace('/0/', '/' + d.id + '/');
-  document.getElementById(delFormId).action = delUrlBase.replace('/0/', '/' + d.id + '/');
+  form.action = editUrlBase.replace('/0/', '/' + safeId + '/');
+  document.getElementById(delFormId).action = delUrlBase.replace('/0/', '/' + safeId + '/');
   var delBtn = document.getElementById(delBtnId);
   if (delBtn) {
     delBtn.classList.remove('hidden');
     delBtn.style.display = 'inline-flex';
   }
-  document.getElementById(titleId).innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> ' + editTitle;
+  var titleEl = document.getElementById(titleId);
+  if (titleEl) {
+    var icon = document.createElement('span');
+    icon.className = 'material-symbols-outlined text-primary';
+    icon.textContent = 'edit';
+    titleEl.replaceChildren(icon, document.createTextNode(' ' + (editTitle || '')));
+  }
   for (var name in fieldMap) {
     var el = form.querySelector('[name=' + name + ']');
     if (!el) continue;

@@ -176,3 +176,153 @@ class ConcurrencyUtilitiesTests(TestCase):
 
         res = asyncio.run(_test())
         self.assertEqual(res, 40)
+
+
+class SecurityAndHardeningPhase2Tests(TestCase):
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_get_google_credentials_tenant_isolation_and_fail_closed(self):
+        from django.test import override_settings
+        from pftracker.utils import get_google_credentials
+
+        primary = AccountGroup.objects.create(name="PrimaryFamily")
+        secondary = AccountGroup.objects.create(name="SecondaryFamily")
+
+        with override_settings(GOOGLE_SHEETS_CREDENTIALS="/global/sa.json"):
+            # Primary household without per-group creds falls back to global path
+            self.assertEqual(get_google_credentials(primary), "/global/sa.json")
+            # Secondary household without per-group creds MUST NOT inherit global creds
+            with self.assertRaises(ValueError):
+                get_google_credentials(secondary)
+            # Corrupted per-household creds MUST fail closed (not fall back to global)
+            primary.config.google_credentials_json = "not-valid-encrypted-or-json"
+            primary.config.save()
+            with self.assertRaises(ValueError):
+                get_google_credentials(primary)
+            # Valid per-household JSON creds decrypt & return dict
+            secondary.config.google_credentials_json = '{"type": "service_account", "project_id": "sec"}'
+            secondary.config.save()
+            creds = get_google_credentials(secondary)
+            self.assertIsInstance(creds, dict)
+            self.assertEqual(creds["project_id"], "sec")
+
+    def test_household_config_cache_and_invalidation(self):
+        from django.core.cache import cache
+        from pftracker.utils import get_household_config
+
+        cache.clear()
+        group = AccountGroup.objects.create(name="CacheGroup")
+        cfg1 = get_household_config(group.pk)
+        self.assertTrue(cfg1.feature_portfolio)
+
+        # Second call hits cache with 0 DB queries
+        with self.assertNumQueries(0):
+            cfg2 = get_household_config(group.pk)
+        self.assertTrue(cfg2.feature_portfolio)
+
+        # Saving config invalidates cache immediately
+        cfg1.feature_portfolio = False
+        cfg1.save()
+        cfg3 = get_household_config(group.pk)
+        self.assertFalse(cfg3.feature_portfolio)
+
+    def test_unused_oauth_and_allauth_routes_return_404_and_cimd_disabled(self):
+        from django.conf import settings
+        from oauth2_provider.models import Application
+
+        self.assertFalse(settings.OAUTH2_PROVIDER.get('CIMD_ENABLED', True))
+
+        blocked_urls = [
+            '/o/register/some-client-id/',
+            '/o/device-authorization/',
+            '/o/device/',
+            '/o/device-confirm/cid/ucode',
+            '/o/device-grant-status/cid/ucode',
+            '/o/userinfo/',
+            '/o/logout/',
+            '/accounts/3rdparty/',
+            '/accounts/3rdparty/signup/',
+            '/accounts/social/connections/',
+            '/accounts/login/code/',
+            '/accounts/login/code/confirm/',
+            '/accounts/logout/',
+        ]
+        for url in blocked_urls:
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 404, url)
+
+        # CIMD disabled: POST /o/token/ with https client_id creates no Application row
+        before = Application.objects.count()
+        self.client.post('/o/token/', {
+            'grant_type': 'authorization_code',
+            'client_id': 'https://attacker.example/client.json',
+            'code': 'fake',
+            'redirect_uri': 'https://attacker.example/cb',
+        })
+        self.assertEqual(Application.objects.count(), before)
+
+    def test_csp_omits_unsafe_eval_on_app_and_keeps_it_on_unfold_admin(self):
+        app_resp = self.client.get('/login/')
+        self.assertEqual(app_resp.status_code, 200)
+        app_csp = app_resp.headers.get('Content-Security-Policy', '')
+        self.assertNotIn('unsafe-eval', app_csp)
+
+        admin_resp = self.client.get('/vault-manage/login/')
+        self.assertEqual(admin_resp.status_code, 200)
+        admin_csp = admin_resp.headers.get('Content-Security-Policy', '')
+        self.assertIn('unsafe-eval', admin_csp)
+
+    def test_sliding_session_middleware_touches_once_per_day(self):
+        group = AccountGroup.objects.create(name="SessionGroup")
+        user = User.objects.create_user(username="slide_user", password="pw", user_type="PRIMARY", group=group)
+        self.client.force_login(user)
+
+        resp1 = self.client.get('/hra/')
+        self.assertEqual(resp1.status_code, 200)
+        t1 = self.client.session.get('_session_touched_at')
+        self.assertIsNotNone(t1)
+
+        # Second immediate request must not rewrite session touch timestamp
+        resp2 = self.client.get('/hra/')
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(self.client.session.get('_session_touched_at'), t1)
+
+    def test_ai_gateway_hardening_timeout_scrubbing_boundary_and_stream_cap(self):
+        from unittest import mock
+        from pftracker.ai_gateway.adapters.gemini import GeminiAdapter
+        from pftracker.ai_gateway.adapters.openai_compat import OpenAICompatibleAdapter, _MAX_STREAM_CHARS
+        from pftracker.ai_gateway.circuit_breaker import CircuitBreakerManager
+        from pftracker.ai_gateway.config import TaskProfile, ai_config
+        from pftracker.ai_gateway.types import AINode
+
+        # 1. MONTHLY_EXPENSE_NOTE enables XML boundary tags
+        cfg = ai_config.resolve(TaskProfile.MONTHLY_EXPENSE_NOTE)
+        self.assertTrue(cfg.use_boundary_tags)
+
+        # 2. GeminiAdapter passes HttpOptions timeout from node.timeout
+        node = AINode(id="g1", provider="gemini", api_keys=["AIza" + "A" * 35], timeout=45.0)
+        with mock.patch("google.genai.Client") as mock_client_cls:
+            GeminiAdapter()._get_client(node)
+            _, kwargs = mock_client_cls.call_args
+            self.assertEqual(kwargs["http_options"].timeout, 45000)
+
+        # 3. CircuitBreakerManager scrubs secrets when logging failures
+        cb = CircuitBreakerManager()
+        s_node = AINode(id="s1", provider="gemini", api_keys=["k"], max_retries=1)
+        secret_key = "AIza" + "X" * 35
+        with self.assertLogs("pftracker.ai_gateway.circuit_breaker", level="ERROR") as logs:
+            cb.record_failure(s_node, RuntimeError(f"Auth failed with key {secret_key}"))
+        self.assertNotIn(secret_key, "\n".join(logs.output))
+        self.assertIn("[GEMINI_KEY_REDACTED]", "\n".join(logs.output))
+
+        # 4. OpenAICompatibleAdapter caps streamed output at _MAX_STREAM_CHARS
+        fake_chunk = mock.MagicMock()
+        fake_chunk.choices = [mock.MagicMock(delta=mock.MagicMock(content="A" * 100_000))]
+        fake_client = mock.MagicMock()
+        fake_client.chat.completions.create.return_value = [fake_chunk, fake_chunk, fake_chunk, fake_chunk]
+        oa_node = AINode(id="oa1", provider="openai_compatible", base_url="https://example.com", api_keys=["k"], default_model="m")
+        with mock.patch.object(OpenAICompatibleAdapter, "_get_client", return_value=fake_client):
+            out = OpenAICompatibleAdapter().generate_text(oa_node, "hi", stream=True)
+        self.assertEqual(len(out), _MAX_STREAM_CHARS)

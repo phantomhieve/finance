@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from .sanitizer import scrub_diagnostics
 from .types import AINode, CircuitState
 
 logger = logging.getLogger(__name__)
@@ -158,7 +159,7 @@ class CircuitBreakerManager:
                     node.id,
                     node.cooldown_seconds,
                     st.consecutive_failures,
-                    error,
+                    scrub_diagnostics(str(error)),
                 )
 
     def get_status_summary(self) -> dict[str, dict]:

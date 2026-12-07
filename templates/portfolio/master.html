@@ -1730,6 +1730,14 @@
 <script src="{% static 'js/nps_modal.js' %}"></script>
 
 <script>
+function _setModalTitle(el, iconName, text, iconCls) {
+  if (!el) return;
+  var icon = document.createElement('span');
+  icon.className = iconCls || 'material-symbols-outlined text-primary';
+  icon.textContent = iconName;
+  el.replaceChildren(icon, document.createTextNode(' ' + (text || '')));
+}
+
 function _resetAddModal(formId, addUrl, delBtnId, titleId, addTitle, modalId) {
   var form = document.getElementById(formId);
   if (!form) return;
@@ -1740,10 +1748,7 @@ function _resetAddModal(formId, addUrl, delBtnId, titleId, addTitle, modalId) {
     delBtn.classList.add('hidden');
     delBtn.style.display = 'none';
   }
-  var titleEl = document.getElementById(titleId);
-  if (titleEl) {
-    titleEl.innerHTML = '<span class="material-symbols-outlined text-primary">add_circle</span> ' + addTitle;
-  }
+  _setModalTitle(document.getElementById(titleId), 'add_circle', addTitle);
   openModal(modalId);
 }
 
@@ -1842,7 +1847,19 @@ function checkMasterPfExistingEntry() {
 
   if (masterExistingPfMap && masterExistingPfMap[key]) {
     var rec = masterExistingPfMap[key];
-    alertText.innerHTML = '<strong>' + escapeHtml(rec.label) + '</strong> already exists for this member. Saving will <strong>add</strong> the new amounts to the existing total (currently Contrib: ₹' + Number(rec.contrib).toLocaleString('en-IN') + ', Interest: ₹' + Number(rec.interest).toLocaleString('en-IN') + ').';
+    var strongLbl = document.createElement('strong');
+    strongLbl.textContent = rec.label;
+    var strongAdd = document.createElement('strong');
+    strongAdd.textContent = 'add';
+    var tail = ' the new amounts to the existing total (currently Contrib: ₹' +
+      Number(rec.contrib).toLocaleString('en-IN') + ', Interest: ₹' +
+      Number(rec.interest).toLocaleString('en-IN') + ').';
+    alertText.replaceChildren(
+      strongLbl,
+      document.createTextNode(' already exists for this member. Saving will '),
+      strongAdd,
+      document.createTextNode(tail)
+    );
     alertEl.classList.remove('hidden');
   } else {
     alertEl.classList.add('hidden');
@@ -1941,15 +1958,17 @@ function openAddCommodityModal() {
 }
 
 function _editSetup(formId, delFormId, delBtnId, titleId, editUrlBase, delUrlBase, editTitle, modalId, d, fieldMap) {
+  var safeId = parseInt(d && d.id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
   var form = document.getElementById(formId);
-  form.action = editUrlBase.replace('/0/', '/' + d.id + '/');
-  document.getElementById(delFormId).action = delUrlBase.replace('/0/', '/' + d.id + '/');
+  form.action = editUrlBase.replace('/0/', '/' + safeId + '/');
+  document.getElementById(delFormId).action = delUrlBase.replace('/0/', '/' + safeId + '/');
   var delBtn = document.getElementById(delBtnId);
   if (delBtn) {
     delBtn.classList.remove('hidden');
     delBtn.style.display = 'inline-flex';
   }
-  document.getElementById(titleId).innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> ' + editTitle;
+  _setModalTitle(document.getElementById(titleId), 'edit', editTitle);
   for (var name in fieldMap) {
     var el = form.querySelector('[name=' + name + ']');
     if (!el) continue;
@@ -2080,7 +2099,7 @@ document.addEventListener('click', function(e) {
     var member = btn.dataset.member || btn.dataset.account || 'Atul';
     var fy = btn.dataset.fy || '';
     var fyLabel = btn.dataset.fylabel || ('FY ' + fy);
-    document.getElementById('pfModalTitle').innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> Edit PF Entry &middot; ' + escapeHtml(fyLabel);
+    _setModalTitle(document.getElementById('pfModalTitle'), 'edit', 'Edit PF Entry \u00b7 ' + fyLabel);
     document.getElementById('pfAccountName').value = member;
     var origMem = document.getElementById('pfOrigMember');
     if (origMem) origMem.value = member;

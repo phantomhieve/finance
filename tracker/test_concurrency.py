@@ -101,17 +101,35 @@ class DBOptimizationsTests(TestCase):
 
 
 class ASGIMiddlewareTests(TestCase):
-    def test_database_connection_lifecycle_middleware(self):
-        from pftracker.asgi import DatabaseConnectionLifecycleMiddleware
+    def test_mcp_security_middleware_enforces_hosts_and_headers(self):
+        from django.test import override_settings
+        from pftracker.asgi import MCPSecurityMiddleware
 
         async def dummy_app(scope, receive, send):
-            return {"status": "ok"}
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
 
-        middleware = DatabaseConnectionLifecycleMiddleware(dummy_app)
+        middleware = MCPSecurityMiddleware(dummy_app)
 
-        scope = {"type": "http", "method": "GET", "path": "/mcp"}
-        receive = MagicMock()
-        send = MagicMock()
+        async def run_req(headers, scheme="https"):
+            sent = []
 
-        res = asyncio.run(middleware(scope, receive, send))
-        self.assertEqual(res, {"status": "ok"})
+            async def send(msg):
+                sent.append(msg)
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            scope = {"type": "http", "method": "GET", "path": "/sse", "scheme": scheme, "headers": headers}
+            await middleware(scope, receive, send)
+            return sent[0]["status"], {k.decode().lower(): v.decode() for k, v in sent[0].get("headers", [])}
+
+        with override_settings(DEBUG=False, ALLOWED_HOSTS=["vault.example.com"]):
+            status_bad, _ = asyncio.run(run_req([(b"host", b"evil.example.com")]))
+            self.assertEqual(status_bad, 400)
+
+            status_ok, hdrs = asyncio.run(run_req([(b"host", b"vault.example.com")], scheme="https"))
+            self.assertEqual(status_ok, 200)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+            self.assertIn("max-age=31536000", hdrs.get("strict-transport-security", ""))

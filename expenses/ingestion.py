@@ -1,11 +1,13 @@
 """Transaction ingestion pipeline, payment source resolution, and self-transfer reconciliation."""
 from __future__ import annotations
 
+from collections import defaultdict
 import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
+from django.utils import timezone
 
 from .analytics import live
 from .categories import categories_by_name, categorise_expense
@@ -215,16 +217,27 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
     statements = list(
         CardStatement.objects.filter(group=group, created_at__date__gte=since - datetime.timedelta(days=60))
         .exclude(status='DUPLICATE')
+        .defer('pdf_blob')
     )
-    credits = list(open_rows.filter(direction='CREDIT', payment_source__isnull=False))
+    credits = list(
+        open_rows.filter(direction='CREDIT', payment_source__isnull=False)
+        .select_related('payment_source')
+    )
+    credits_by_amount: dict[Decimal, list[Expense]] = defaultdict(list)
+    for c in credits:
+        credits_by_amount[c.amount].append(c)
+
     settled: list[int] = []
     used_credits: set[int] = set()
+    modified: dict[int, Expense] = {}
+    now = timezone.now()
 
     def refile(expense: Expense, category: ExpenseCategory) -> None:
         expense.category = category
         expense.category_source = 'MATCH'
         expense.category_confidence = 1.0
-        expense.save(update_fields=['category', 'category_source', 'category_confidence', 'updated_at'])
+        expense.updated_at = now
+        modified[expense.pk] = expense
 
     for debit in debits:
         matching_st = next((st for st in statements if _statement_paid_by(st, debit, window)), None)
@@ -233,9 +246,8 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
             settled.append(debit.pk)
             card_credit = next(
                 (
-                    c for c in credits
+                    c for c in credits_by_amount.get(debit.amount, ())
                     if c.pk not in used_credits
-                    and c.amount == debit.amount
                     and c.payment_source_id == matching_st.payment_source_id
                     and abs((c.txn_date - debit.txn_date).days) <= 3
                 ),
@@ -246,15 +258,13 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
                 refile(card_credit, bill)
                 if not card_credit.merchant or card_credit.merchant == 'Unknown merchant':
                     card_credit.merchant = 'Credit Card Bill Payment'
-                    card_credit.save(update_fields=['merchant'])
             continue
         if not transfer or not debit.payment_source_id:
             continue
         twin = next(
             (
-                c for c in credits
+                c for c in credits_by_amount.get(debit.amount, ())
                 if c.pk not in used_credits
-                and c.amount == debit.amount
                 and c.payment_source_id != debit.payment_source_id
                 and abs((c.txn_date - debit.txn_date).days) <= 3
             ),
@@ -268,7 +278,12 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
             if target_cat == bill:
                 if not twin.merchant or twin.merchant in ('Unknown merchant', 'Unknown'):
                     twin.merchant = 'Credit Card Bill Payment'
-                    twin.save(update_fields=['merchant'])
             settled.append(debit.pk)
+
+    if modified:
+        Expense.objects.bulk_update(
+            list(modified.values()),
+            ['category', 'category_source', 'category_confidence', 'merchant', 'updated_at'],
+        )
 
     return settled

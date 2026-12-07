@@ -473,26 +473,73 @@ function setJFilter(inputId, val) {
         .then(function(data) {
           if (seq !== acSeq) return;
           if (!data.results || data.results.length === 0) {
-            searchResults.innerHTML = '<div class="p-3 text-xs text-base-content/50 text-center">No matching jewellery items found</div>';
+            var emptyEl = document.createElement('div');
+            emptyEl.className = 'p-3 text-xs text-base-content/50 text-center';
+            emptyEl.textContent = 'No matching jewellery items found';
+            searchResults.replaceChildren(emptyEl);
           } else {
-            var html = '<ul class="menu menu-sm w-full p-1.5 gap-0.5">';
+            var ul = document.createElement('ul');
+            ul.className = 'menu menu-sm w-full p-1.5 gap-0.5';
             data.results.forEach(function(item) {
-              var avatar = '<span class="jw-type-avatar absolute inset-0" style="--h:' + item.hue + ';width:2.25rem;height:2.25rem;border-radius:0.5rem">' +
-                     '<span class="icon-filled material-symbols-outlined text-base">' + escapeHtml(item.icon) + '</span></span>';
-              var thumb = '<span class="relative w-9 h-9 shrink-0 block">' + avatar +
-                (item.photo_url ? '<img src="' + escapeHtml(item.photo_url) + '" onerror="this.remove()" class="absolute inset-0 w-9 h-9 rounded-lg object-cover" />' : '') +
-                '</span>';
-              html += '<li><a href="/jewellery/' + item.id + '/" class="flex items-center gap-2.5 py-2 rounded-lg">' +
-                         thumb +
-                         '<span class="flex-1 min-w-0">' +
-                           '<span class="font-semibold text-xs block truncate text-base-content">' + escapeHtml(item.label) + '</span>' +
-                           '<span class="text-xs text-base-content/50">' + escapeHtml(item.category) + '</span>' +
-                         '</span>' +
-                         '<span class="text-xs text-base-content/45 text-right shrink-0 tabular-nums">' + escapeHtml(item.location) + '<br>' + escapeHtml(item.weight) + '</span>' +
-                       '</a></li>';
+              var safeId = parseInt(item.id, 10);
+              if (isNaN(safeId) || safeId <= 0) return;
+              var safeHue = parseInt(item.hue, 10);
+              if (isNaN(safeHue) || safeHue < 0 || safeHue > 360) safeHue = 230;
+
+              var li = document.createElement('li');
+              var a = document.createElement('a');
+              a.href = '/jewellery/' + safeId + '/';
+              a.className = 'flex items-center gap-2.5 py-2 rounded-lg';
+
+              var thumb = document.createElement('span');
+              thumb.className = 'relative w-9 h-9 shrink-0 block';
+
+              var avatar = document.createElement('span');
+              avatar.className = 'jw-type-avatar absolute inset-0';
+              avatar.style.setProperty('--h', String(safeHue));
+              avatar.style.width = '2.25rem';
+              avatar.style.height = '2.25rem';
+              avatar.style.borderRadius = '0.5rem';
+
+              var iconSpan = document.createElement('span');
+              iconSpan.className = 'icon-filled material-symbols-outlined text-base';
+              iconSpan.textContent = item.icon || 'diamond';
+              avatar.appendChild(iconSpan);
+              thumb.appendChild(avatar);
+
+              if (item.photo_url && String(item.photo_url).indexOf('/jewellery/') === 0) {
+                var img = document.createElement('img');
+                img.src = String(item.photo_url);
+                img.alt = '';
+                img.className = 'absolute inset-0 w-9 h-9 rounded-lg object-cover';
+                img.addEventListener('error', function() { img.remove(); });
+                thumb.appendChild(img);
+              }
+
+              var mid = document.createElement('span');
+              mid.className = 'flex-1 min-w-0';
+              var lbl = document.createElement('span');
+              lbl.className = 'font-semibold text-xs block truncate text-base-content';
+              lbl.textContent = item.label || '';
+              var cat = document.createElement('span');
+              cat.className = 'text-xs text-base-content/50';
+              cat.textContent = item.category || '';
+              mid.appendChild(lbl);
+              mid.appendChild(cat);
+
+              var right = document.createElement('span');
+              right.className = 'text-xs text-base-content/45 text-right shrink-0 tabular-nums';
+              right.appendChild(document.createTextNode(item.location || ''));
+              right.appendChild(document.createElement('br'));
+              right.appendChild(document.createTextNode(item.weight || ''));
+
+              a.appendChild(thumb);
+              a.appendChild(mid);
+              a.appendChild(right);
+              li.appendChild(a);
+              ul.appendChild(li);
             });
-            html += '</ul>';
-            searchResults.innerHTML = html;
+            searchResults.replaceChildren(ul);
           }
           searchResults.classList.remove('hidden');
         });

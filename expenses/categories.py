@@ -7,12 +7,12 @@ from collections import defaultdict
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
 from . import ai
 from .analytics import INVESTMENT_CATEGORY
-from .knowledge import record_ai_brand, record_user_brand
 from .models import Expense, ExpenseCategory, MerchantRule
 from .parsing import brand_category
 
@@ -45,28 +45,36 @@ class _DefaultCategoriesProxy(list):
 DEFAULT_CATEGORIES = _DefaultCategoriesProxy()
 
 
+def _seeded_cache_key(group: AccountGroup) -> str:
+    created = getattr(group, 'created_at', None)
+    stamp = created.isoformat() if created is not None else ''
+    return f'exp_cats_seeded:{group.pk}:{stamp}'
+
+
 def ensure_default_categories(group: AccountGroup) -> None:
     """Ensure standard system categories exist for this household group from CategoryTemplate in database."""
-    from .knowledge import ensure_seed_knowledge
-    from .models import CategoryTemplate
+    cache_key = _seeded_cache_key(group)
+    if cache.get(cache_key):
+        return
 
-    ensure_seed_knowledge()
-    templates = list(CategoryTemplate.objects.all().order_by('sort_order', 'id'))
+    templates = get_default_categories()
     existing = set(ExpenseCategory.objects.filter(group=group).values_list('name', flat=True))
     missing = [
         ExpenseCategory(
             group=group,
-            name=t.name,
-            kind=t.kind,
-            icon=t.icon,
-            hue=t.hue,
-            sort_order=t.sort_order,
+            name=name,
+            kind=kind,
+            icon=icon,
+            hue=hue,
+            sort_order=idx * 10 + 10,
         )
-        for t in templates
-        if t.name not in existing
+        for idx, (name, kind, icon, hue) in enumerate(templates)
+        if name not in existing
     ]
     if missing:
         ExpenseCategory.objects.bulk_create(missing, ignore_conflicts=True)
+    if templates:
+        cache.set(cache_key, True, timeout=300)
 
 
 def categories_by_name(group: AccountGroup) -> dict[str, ExpenseCategory]:
@@ -242,6 +250,8 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         items.append(payload)
 
     answers = ai.categorise(items, list(cats), examples)
+    eligible_by_id = {e.pk: e for e in eligible}
+    now = timezone.now()
     updated = 0
     for item in items:
         answer = answers.get(item['id'])
@@ -250,28 +260,29 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         name, confidence = answer
         if name not in cats:
             continue
-        lead = next(e for e in eligible if e.pk == item['id'])
+        lead = eligible_by_id[item['id']]
         has_real_key = bool(lead.merchant_key and lead.merchant_key not in _GENERIC_KEYS)
         bucket_key = (lead.merchant_key, lead.direction) if has_real_key else (f'#{lead.pk}', lead.direction)
         group_rows = by_key[bucket_key]
         target_cat = cats[name]
-        for e in group_rows:
-            changed = Expense.objects.filter(
-                pk=e.pk,
-                is_deleted=False,
-                category__isnull=True,
-                category_source='NONE',
-            ).update(
-                category=target_cat,
-                category_source='AI',
-                category_confidence=confidence,
-                updated_at=timezone.now(),
-            )
-            if changed:
+        row_pks = [e.pk for e in group_rows]
+        changed = Expense.objects.filter(
+            pk__in=row_pks,
+            is_deleted=False,
+            category__isnull=True,
+            category_source='NONE',
+        ).update(
+            category=target_cat,
+            category_source='AI',
+            category_confidence=confidence,
+            updated_at=now,
+        )
+        if changed:
+            for e in group_rows:
                 e.category = target_cat
                 e.category_source = 'AI'
                 e.category_confidence = confidence
-                updated += 1
+            updated += changed
 
         if has_real_key and confidence >= 0.6:
             has_conflicting_user_choice = (
@@ -289,12 +300,6 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
                     group=group,
                     merchant_key=lead.merchant_key,
                     defaults={'category': target_cat, 'source': 'AI', 'merchant_label': lead.merchant},
-                )
-                record_ai_brand(
-                    merchant_key=lead.merchant_key,
-                    display_name=lead.merchant or lead.merchant_raw,
-                    category_name=name,
-                    confidence=confidence,
                 )
     return updated
 
@@ -341,11 +346,6 @@ def learn_category(expense: Expense, category: ExpenseCategory, user: User, appl
     if hides_investments and existing_rule and existing_rule.category.name == INVESTMENT_CATEGORY:
         return 0
 
-    record_user_brand(
-        merchant_key=expense.merchant_key,
-        display_name=expense.merchant or expense.merchant_key,
-        category_name=category.name,
-    )
     MerchantRule.objects.update_or_create(
         group=expense.group,
         merchant_key=expense.merchant_key,

@@ -63,17 +63,15 @@ class JewelleryItemForm(forms.ModelForm):
 
         # Decode with Pillow to confirm it is genuinely an image of an allowed
         # format (defends against polyglots and mislabelled extensions).
-        # NOTE: Image.verify() must be called on a freshly opened image — it
-        # consumes/corrupts the image object and must NOT be used after the
-        # call (including accessing .format). Capture format first, then verify.
+        # Check pixel dimensions and format BEFORE verify() to stop decompression
+        # bombs early; capture metadata before verify() consumes the image object.
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
 
             photo.seek(0)
             image = Image.open(photo)
-            fmt = image.format          # capture BEFORE verify() destroys the object
+            fmt = image.format
             w, h = image.size
-            image.verify()              # raises if the file is not a valid image
         except Exception:
             raise forms.ValidationError('The uploaded file is not a valid image.')
 
@@ -83,34 +81,58 @@ class JewelleryItemForm(forms.ModelForm):
         if fmt not in ALLOWED_PHOTO_FORMATS:
             raise forms.ValidationError('Unsupported image format.')
 
-        # If it is HEIF/HEIC, convert it to standard JPEG so browsers can render it.
-        if fmt == 'HEIF' or ext in ('.heic', '.heif'):
-            from io import BytesIO
-            from django.core.files.uploadedfile import InMemoryUploadedFile
-            try:
-                photo.seek(0)
-                image = Image.open(photo)
-                if image.mode != 'RGB':
-                    image = image.convert('RGB')
-                
-                output = BytesIO()
-                image.save(output, format='JPEG', quality=85)
-                output.seek(0)
-                
-                new_filename = os.path.splitext(photo.name)[0] + '.jpg'
-                new_photo = InMemoryUploadedFile(
-                    file=output,
-                    field_name='photo',
-                    name=new_filename,
-                    content_type='image/jpeg',
-                    size=output.getbuffer().nbytes,
-                    charset=None
-                )
-                return new_photo
-            except Exception as e:
-                logger.exception("Failed to convert HEIC to JPEG")
-                raise forms.ValidationError("Could not process the iPhone photo format.") from e
+        try:
+            image.verify()
+        except Exception:
+            raise forms.ValidationError('The uploaded file is not a valid image.')
 
-        # verify() leaves the file pointer consumed — rewind so save() works.
-        photo.seek(0)
-        return photo
+        # GIF carries no EXIF and may be animated; preserve original bytes after verify.
+        if fmt == 'GIF':
+            photo.seek(0)
+            return photo
+
+        # Re-encode JPEG/PNG/WEBP/HEIF via Pillow after applying EXIF orientation so
+        # GPS/camera EXIF metadata is stripped (and HEIC/HEIF is converted to JPEG).
+        from io import BytesIO
+        from django.core.files.uploadedfile import InMemoryUploadedFile
+
+        if fmt == 'HEIF' or ext in ('.heic', '.heif'):
+            out_fmt, out_ext, out_ctype = 'JPEG', '.jpg', 'image/jpeg'
+        elif fmt == 'PNG':
+            out_fmt, out_ext, out_ctype = 'PNG', '.png', 'image/png'
+        elif fmt == 'WEBP':
+            out_fmt, out_ext, out_ctype = 'WEBP', '.webp', 'image/webp'
+        else:
+            out_fmt, out_ext, out_ctype = 'JPEG', '.jpg', 'image/jpeg'
+
+        try:
+            photo.seek(0)
+            with Image.open(photo) as img:
+                img = ImageOps.exif_transpose(img)
+                if out_fmt == 'JPEG':
+                    if img.mode != 'RGB':
+                        img = img.convert('RGB')
+                    save_kwargs = {'format': 'JPEG', 'quality': 85}
+                elif out_fmt == 'WEBP':
+                    if img.mode not in ('RGB', 'RGBA'):
+                        img = img.convert('RGBA' if 'A' in img.mode else 'RGB')
+                    save_kwargs = {'format': 'WEBP', 'quality': 85}
+                else:
+                    save_kwargs = {'format': 'PNG'}
+
+                output = BytesIO()
+                img.save(output, **save_kwargs)
+                output.seek(0)
+
+            new_filename = os.path.splitext(photo.name or 'photo')[0] + out_ext
+            return InMemoryUploadedFile(
+                file=output,
+                field_name='photo',
+                name=new_filename,
+                content_type=out_ctype,
+                size=output.getbuffer().nbytes,
+                charset=None,
+            )
+        except Exception as e:
+            logger.exception("Failed to sanitize uploaded photo")
+            raise forms.ValidationError("Could not process the uploaded image.") from e

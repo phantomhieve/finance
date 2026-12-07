@@ -596,6 +596,9 @@ class PortfolioInsight(models.Model):
 
     class Meta:
         ordering = ['-generated_at']
+        indexes = [
+            Index(fields=['group', '-generated_at'], name='pf_insight_grp_gen_idx'),
+        ]
 
     def __str__(self):
         return f"Insight {self.generated_at:%Y-%m-%d %H:%M}"
@@ -808,6 +811,7 @@ class RealEstateHolding(PnlMixin, models.Model):
         indexes = [
             Index(fields=['group', 'property_type']),
             Index(fields=['group', 'city']),
+            Index(fields=['group', 'is_baby'], name='pf_re_grp_baby_idx'),
         ]
 
     def __str__(self):

@@ -210,6 +210,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="HIGH",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
 
     # -------------------------------------------------------------------------

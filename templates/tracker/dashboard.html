@@ -720,7 +720,13 @@ function editTransaction(id, date, type, amount, remarks) {
 
 function openMonthComment(monthDate, monthName, existingComment) {
   document.getElementById('monthCommentDate').value = monthDate;
-  document.getElementById('monthCommentTitle').innerHTML = '<span class="icon-filled material-symbols-outlined text-sky-400">chat_bubble</span>' + monthName + ' Comment';
+  var titleEl = document.getElementById('monthCommentTitle');
+  if (titleEl) {
+    var icon = document.createElement('span');
+    icon.className = 'icon-filled material-symbols-outlined text-sky-400';
+    icon.textContent = 'chat_bubble';
+    titleEl.replaceChildren(icon, document.createTextNode((monthName || '') + ' Comment'));
+  }
   document.getElementById('id_month_comment').value = existingComment;
   var delBtn = document.getElementById('deleteMonthCommentBtn');
   if (delBtn) {

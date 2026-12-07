@@ -66,19 +66,23 @@ var Vault = (function(){
     var h = a.getAttribute('href') || '';
     if (!h || skip.test(h) || a.getAttribute('target') === '_blank' || a.hasAttribute('download')) return;
     if (a.closest('.dropdown-content')) return;
-    var dest;
-    try { dest = new URL(h, cur); if (dest.href === cur) {
-      var openDrawer = a.closest('dialog[open]');
-      if (openDrawer) openDrawer.close();
-      return;
-    } } catch(x) {}
+    var dest = null;
+    try {
+      dest = new URL(h.trim(), cur);
+      if (dest.href === cur) {
+        var openDrawer = a.closest('dialog[open]');
+        if (openDrawer) openDrawer.close();
+        return;
+      }
+    } catch(x) { return; }
+    if (!dest || (dest.protocol !== 'http:' && dest.protocol !== 'https:')) return;
     e.preventDefault();
     var parentDialog = a.closest('dialog[open]');
     if (parentDialog) parentDialog.close();
     // Action links (refresh, sync…) redirect back here; plain navigation lands elsewhere and is ignored.
-    if (!dest || !dest.hash) rememberScroll();
+    if (!dest.hash) rememberScroll();
     show();
-    var href = a.href;
+    var href = dest.href;
     afterPaint(function(){ window.location.href = href; });
   });
 
@@ -121,11 +125,14 @@ var Vault = (function(){
     sw.addEventListener('click', function(e) {
       var tab = e.target.closest('.fy-tab');
       if (!tab || tab.classList.contains('fy-tab-active')) return;
+      var tabDest = null;
+      try { tabDest = new URL((tab.getAttribute('href') || '').trim(), cur); } catch(x) { return; }
+      if (!tabDest || (tabDest.protocol !== 'http:' && tabDest.protocol !== 'https:')) return;
       e.preventDefault();
       tabs.forEach(function(b){ b.classList.remove('fy-tab-active'); });
       tab.classList.add('fy-tab-active');
       show();
-      var href = tab.href;
+      var href = tabDest.href;
       afterPaint(function(){ window.location.href = href; });
     });
   }

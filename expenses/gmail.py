@@ -100,6 +100,7 @@ class GmailClient:
         self._access_token = None
         self._expires_at = 0
         self._token_lock = threading.Lock()
+        self._session = requests.Session()
 
     def _token(self):
         if self._access_token and time.time() < self._expires_at - 60:
@@ -108,7 +109,7 @@ class GmailClient:
             if self._access_token and time.time() < self._expires_at - 60:
                 return self._access_token
             client_id, secret = _client_credentials()
-            resp = requests.post(TOKEN_URL, data={
+            resp = self._session.post(TOKEN_URL, data={
                 'client_id': client_id, 'client_secret': secret,
                 'refresh_token': self.refresh_token, 'grant_type': 'refresh_token',
             }, timeout=TIMEOUT)
@@ -123,8 +124,8 @@ class GmailClient:
 
     def _get(self, path, params=None):
         for attempt in range(3):
-            resp = requests.get(f'{API_BASE}{path}', params=params,
-                                headers={'Authorization': f'Bearer {self._token()}'}, timeout=TIMEOUT)
+            resp = self._session.get(f'{API_BASE}{path}', params=params,
+                                     headers={'Authorization': f'Bearer {self._token()}'}, timeout=TIMEOUT)
             if resp.status_code == 401:
                 self._access_token = None
                 continue

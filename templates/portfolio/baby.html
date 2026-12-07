@@ -757,7 +757,9 @@ document.addEventListener('DOMContentLoaded', function(){
         btn.dataset.purity
       );
     }
-    cf.action = "{% url 'edit_commodity' pk=0 %}".replace('/0/', '/' + btn.dataset.id + '/');
+    var safeId = parseInt(btn.dataset.id, 10);
+    if (isNaN(safeId) || safeId <= 0) return;
+    cf.action = "{% url 'edit_commodity' pk=0 %}".replace('/0/', '/' + safeId + '/');
     cf.querySelector('[name=description]').value = btn.dataset.desc;
     cf.querySelector('[name=weight_grams]').value = btn.dataset.weight;
     cf.querySelector('[name=purchase_price_per_gram]').value = btn.dataset.purchase;
@@ -767,7 +769,7 @@ document.addEventListener('DOMContentLoaded', function(){
       delBtn.style.display = 'inline-flex';
     }
     var delForm = document.getElementById('deleteBabyCommodityForm');
-    if (delForm) delForm.action = "{% url 'delete_commodity' pk=0 %}".replace('/0/', '/' + btn.dataset.id + '/');
+    if (delForm) delForm.action = "{% url 'delete_commodity' pk=0 %}".replace('/0/', '/' + safeId + '/');
     var titleEl = document.getElementById('babyCommodityModalTitle');
     if (titleEl) {
       titleEl.innerHTML = '<span class="material-symbols-outlined text-primary">edit</span> Edit Commodity';

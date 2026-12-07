@@ -19,8 +19,10 @@ _CATEGORY_TEMPLATES: list[tuple[str, str, str, int]] = []
 _CACHE_INITIALIZED: bool = False
 
 
-def ensure_seed_knowledge() -> None:
+def ensure_seed_knowledge(force: bool = False) -> None:
     """Ensure database has seed records if tables are empty (e.g. during isolated tests)."""
+    if _CACHE_INITIALIZED and not force:
+        return
     from .models import BrandKnowledge, CategoryTemplate, KeywordKnowledge
 
     try:
@@ -76,7 +78,7 @@ def load_knowledge_cache(force: bool = False) -> None:
 
     from .models import BrandKnowledge, CategoryTemplate, KeywordKnowledge
 
-    ensure_seed_knowledge()
+    ensure_seed_knowledge(force=force)
 
     try:
         # 1. Load CategoryTemplate

@@ -216,10 +216,11 @@ document.addEventListener('click', function(e) {
   if (!btn) return;
   var form = document.getElementById('epfForm');
   if (!form) return;
-  var id = btn.dataset.id;
-  form.action = "{% url 'edit_epf_entry' pk=0 %}".replace('/0/', '/' + id + '/');
+  var safeId = parseInt(btn.dataset.id, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
+  form.action = "{% url 'edit_epf_entry' pk=0 %}".replace('/0/', '/' + safeId + '/');
   var delForm = document.getElementById('deleteEpfForm');
-  if (delForm) delForm.action = "{% url 'delete_epf_entry' pk=0 %}".replace('/0/', '/' + id + '/');
+  if (delForm) delForm.action = "{% url 'delete_epf_entry' pk=0 %}".replace('/0/', '/' + safeId + '/');
   var delBtn = document.getElementById('epfDeleteBtn');
   if (delBtn) {
     delBtn.classList.remove('hidden');

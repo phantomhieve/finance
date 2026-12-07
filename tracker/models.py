@@ -1,6 +1,6 @@
 from django.db import models
 from django.db.models import Index
-from django.db.models.signals import post_save
+from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django.contrib.auth.models import AbstractUser
 from django.contrib.auth.hashers import check_password, make_password
@@ -404,6 +404,15 @@ class HouseholdConfig(models.Model):
             from expenses.crypto import encrypt
             self.google_credentials_json = encrypt(raw)
         super().save(*args, **kwargs)
+        from pftracker.utils import invalidate_household_config_cache
+        invalidate_household_config_cache(self.group_id)
+
+    def delete(self, *args, **kwargs):
+        gid = self.group_id
+        result = super().delete(*args, **kwargs)
+        from pftracker.utils import invalidate_household_config_cache
+        invalidate_household_config_cache(gid)
+        return result
 
 
 @receiver(post_save, sender=AccountGroup)
@@ -411,4 +420,11 @@ def ensure_household_config(sender, instance, created, **kwargs):
     """Auto-create HouseholdConfig for every new AccountGroup."""
     if created:
         HouseholdConfig.objects.get_or_create(group=instance)
+
+
+@receiver(post_delete, sender=HouseholdConfig)
+def clear_household_config_cache_on_delete(sender, instance, **kwargs):
+    """Invalidate cached HouseholdConfig when deleted (including bulk/cascade deletes)."""
+    from pftracker.utils import invalidate_household_config_cache
+    invalidate_household_config_cache(instance.group_id)
 

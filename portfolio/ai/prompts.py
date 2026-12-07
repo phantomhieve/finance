@@ -303,6 +303,15 @@ def _investor_profile_path() -> Path:
     return Path(__file__).resolve().parent.parent / 'investor_profile.md'
 
 
+def _is_primary_group(group) -> bool:
+    """Return True when group is None or is the primary/first AccountGroup in the deployment."""
+    if group is None:
+        return True
+    from tracker.models import AccountGroup
+    first_pk = AccountGroup.objects.order_by('pk').values_list('pk', flat=True).first()
+    return first_pk is None or group.pk == first_pk
+
+
 def _load_investor_profile(group=None) -> str:
     # Per-household: check group.config.investor_profile first
     if group:
@@ -311,7 +320,13 @@ def _load_investor_profile(group=None) -> str:
             if config.investor_profile and config.investor_profile.strip():
                 return config.investor_profile.strip()
         except Exception:
-            pass  # fall through to file-based
+            pass
+        # Never leak the operator's local investor_profile.md into secondary households
+        if not _is_primary_group(group):
+            return (
+                'Household investor profile not configured. Provide balanced, risk-aware '
+                'Indian personal finance guidance grounded strictly in the portfolio data provided.'
+            )
 
     path = _investor_profile_path()
     if path.is_file():

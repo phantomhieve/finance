@@ -29,7 +29,7 @@
   window.openNpsAddModal = function() {
     var form = document.getElementById('npsForm');
     if (!form) return;
-    form.action = form.dataset.addUrl || '/portfolio/nps/add/';
+    form.action = '/portfolio/nps/add/';
     form.reset();
     var delBtn = document.getElementById('npsDeleteBtn');
     if (delBtn) {
@@ -60,14 +60,10 @@
     var npsId = parseInt(btn.dataset.id, 10);
     if (isNaN(npsId) || npsId <= 0) return;
 
-    form.action = form.dataset.editUrl
-      ? form.dataset.editUrl.replace('/0/', '/' + npsId + '/')
-      : '/portfolio/nps/' + npsId + '/edit/';
+    form.action = '/portfolio/nps/' + npsId + '/edit/';
     var delForm = document.getElementById('deleteNpsForm');
     if (delForm) {
-      delForm.action = form.dataset.deleteUrl
-        ? form.dataset.deleteUrl.replace('/0/', '/' + npsId + '/')
-        : '/portfolio/nps/' + npsId + '/delete/';
+      delForm.action = '/portfolio/nps/' + npsId + '/delete/';
     }
     var delBtn = document.getElementById('npsDeleteBtn');
     if (delBtn) {

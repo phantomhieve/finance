@@ -6,7 +6,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model, login
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
-from django.db.models import Case, Sum, Value, DecimalField, When
+from django.db.models import Case, DecimalField, Max, Min, Sum, Value, When
 from django.db.models.functions import ExtractYear, ExtractMonth
 from django.contrib import messages
 from django.http import Http404, HttpResponseForbidden, JsonResponse
@@ -86,27 +86,21 @@ def _fy_context(request):
     fy_start_date, fy_end_date = fy_date_range(fy_start)
 
     # Build FY options only for years where this group actually has data,
-    # plus one extra future FY for planning.
+    # plus one extra future FY for planning. Min/Max avoids full-table distinct scans.
     gf = group_user_filter(request.user)
-    fy_years = set()
+    fy_years = {current_fy}
 
     for model, field in (
         (Transaction, "date"),
         (HRAExpense, "date"),
         (FinancialGoal, "month"),
     ):
-        dates = (
-            model.objects.filter(gf)
-            .exclude(**{field: None})
-            .annotate(_y=ExtractYear(field), _m=ExtractMonth(field))
-            .values_list('_y', '_m')
-            .distinct()
+        bounds = model.objects.filter(gf).exclude(**{field: None}).aggregate(
+            mn=Min(field), mx=Max(field),
         )
-        for y, m in dates:
-            fy_years.add(y if m >= 4 else y - 1)
-
-    # Ensure the current financial year is always included as a base option.
-    fy_years.add(current_fy)
+        for dt in (bounds['mn'], bounds['mx']):
+            if dt is not None:
+                fy_years.add(dt.year if dt.month >= 4 else dt.year - 1)
 
     min_fy = min(fy_years)
     max_fy = max(fy_years)
@@ -586,15 +580,10 @@ def hra_tracker(request):
         date__lte=fc['fy_end_date'],
     ).select_related('user').order_by('-date')
 
-    total_expense = float(
-        expenses.filter(hra_type='EXPENSE').aggregate(t=Sum('amount'))['t'] or 0
-    )
-    total_additions = float(
-        expenses.filter(hra_type__in=['RENT_PAID', 'REVERT']).aggregate(t=Sum('amount'))['t'] or 0
-    )
-    remaining_balance = total_additions - total_expense
-
     monthly_data = _build_hra_monthly(expenses, fc['fy_start'], fc['today'])
+    total_expense = sum(m['expense'] for m in monthly_data)
+    total_additions = sum(m['addition'] for m in monthly_data)
+    remaining_balance = total_additions - total_expense
 
     mode_metrics = list(
         expenses.values('mode_of_payment')

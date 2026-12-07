@@ -222,7 +222,7 @@
   </form>
 </div>
 
-{% elif statement.status == 'FAILED' and statement.pdf_blob %}
+{% elif statement.status == 'FAILED' and has_pdf_blob %}
 <div class="v-panel border-error/30 bg-error/5 mb-5 animate-up p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
   <div class="flex items-center gap-2.5">
     <span class="w-8 h-8 rounded-lg bg-error/15 text-error flex items-center justify-center shrink-0">

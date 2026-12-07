@@ -18,8 +18,11 @@ if TYPE_CHECKING:
     from tracker.models import AccountGroup
 
 
+_NORM_RE = re.compile(r'[^a-z0-9@]')
+
+
 def _norm_token(value: str | None) -> str:
-    return re.sub(r'[^a-z0-9@]', '', (value or '').lower())
+    return _NORM_RE.sub('', (value or '').lower())
 
 
 def _keyword_matches(keyword: str, expense: Expense) -> bool:
@@ -150,16 +153,25 @@ def link_expense_to_subscription(
 def match_expense_to_subscription(
     expense: Expense,
     subs: list[ManualSubscription] | None = None,
+    *,
+    hide_investments: bool = False,
+    linked_months: set[tuple[int, int, int]] | None = None,
 ) -> ManualSubscription | None:
     """Match a newly ingested DEBIT expense to an active ManualSubscription via match_keyword."""
     if expense.is_deleted or expense.direction != 'DEBIT' or expense.manual_subscription_id:
         return None
+    is_inv_expense = bool(expense.category_id and expense.category and expense.category.name == INVESTMENT_CATEGORY)
+    if hide_investments and is_inv_expense:
+        return None
     if subs is None:
-        subs = list(
+        subs_qs = (
             ManualSubscription.objects.filter(group_id=expense.group_id, is_active=True)
             .exclude(match_keyword='')
             .select_related('category')
         )
+        if hide_investments:
+            subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        subs = list(subs_qs)
     if not subs:
         return None
 
@@ -167,24 +179,35 @@ def match_expense_to_subscription(
     for sub in subs:
         if not sub.match_keyword or not sub.due_in_month(y, m):
             continue
+        sub_is_inv = bool(sub.category_id and sub.category and sub.category.name == INVESTMENT_CATEGORY)
+        if is_inv_expense and not sub_is_inv:
+            continue
+        if hide_investments and sub_is_inv:
+            continue
         if not _keyword_matches(sub.match_keyword, expense):
             continue
         if not _amount_within_tolerance(expense.amount, sub.amount, has_vpa='@' in sub.match_keyword):
             continue
         # Ensure this month isn't already linked to another expense for this subscription
-        already_linked = Expense.objects.filter(
-            group_id=expense.group_id,
-            manual_subscription=sub,
-            txn_date__year=y,
-            txn_date__month=m,
-            is_deleted=False,
-        )
-        if expense.pk:
-            already_linked = already_linked.exclude(pk=expense.pk)
-        if already_linked.exists():
-            continue
+        if linked_months is not None:
+            if (sub.pk, y, m) in linked_months:
+                continue
+        else:
+            already_linked = Expense.objects.filter(
+                group_id=expense.group_id,
+                manual_subscription=sub,
+                txn_date__year=y,
+                txn_date__month=m,
+                is_deleted=False,
+            )
+            if expense.pk:
+                already_linked = already_linked.exclude(pk=expense.pk)
+            if already_linked.exists():
+                continue
 
         expense.manual_subscription = sub
+        if linked_months is not None:
+            linked_months.add((sub.pk, y, m))
         if sub.category_id and expense.category_source not in ('USER', 'MATCH'):
             expense.category = sub.category
             expense.category_source = 'RULE'
@@ -196,32 +219,64 @@ def match_expense_to_subscription(
 def reconcile_manual_subscriptions(
     group: AccountGroup,
     since: datetime.date | None = None,
+    *,
+    hide_investments: bool = False,
 ) -> int:
     """Back-link unlinked DEBIT expenses in `group` matching active ManualSubscription keywords."""
-    subs = list(
+    subs_qs = (
         ManualSubscription.objects.filter(group=group, is_active=True)
         .exclude(match_keyword='')
         .select_related('category')
     )
+    if hide_investments:
+        subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    subs = list(subs_qs)
     if not subs:
         return 0
     cutoff = since or (timezone.localdate() - datetime.timedelta(days=45))
-    candidates = list(
+    cand_qs = (
         Expense.objects.filter(
             group=group,
             is_deleted=False,
             direction='DEBIT',
             manual_subscription__isnull=True,
             txn_date__gte=cutoff,
-        ).order_by('txn_date', 'id')
+        )
+        .select_related('category')
+        .order_by('txn_date', 'id')
     )
-    linked = 0
+    if hide_investments:
+        cand_qs = cand_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    candidates = list(cand_qs)
+    if not candidates:
+        return 0
+
+    sub_ids = [s.pk for s in subs]
+    linked_months: set[tuple[int, int, int]] = {
+        (m_id, dt.year, dt.month)
+        for m_id, dt in Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            manual_subscription_id__in=sub_ids,
+            txn_date__gte=cutoff.replace(day=1),
+        ).values_list('manual_subscription_id', 'txn_date')
+    }
+
+    now = timezone.now()
+    to_update: list[Expense] = []
     for exp in candidates:
-        sub = match_expense_to_subscription(exp, subs=subs)
+        sub = match_expense_to_subscription(
+            exp, subs=subs, hide_investments=hide_investments, linked_months=linked_months,
+        )
         if sub:
-            exp.save(update_fields=['manual_subscription', 'category', 'category_source', 'category_confidence', 'updated_at'])
-            linked += 1
-    return linked
+            exp.updated_at = now
+            to_update.append(exp)
+    if to_update:
+        Expense.objects.bulk_update(
+            to_update,
+            ['manual_subscription', 'category', 'category_source', 'category_confidence', 'updated_at'],
+        )
+    return len(to_update)
 
 
 def auto_log_due_subscriptions(
@@ -308,23 +363,22 @@ def pending_subscriptions_for_month(
     if not subs:
         return []
 
-    linked_ids = set(
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            txn_date__year=year,
-            txn_date__month=month,
+    sub_pks = [s.pk for s in subs]
+    sub_dkeys = [f'msub:{s.pk}:{year:04d}-{month:02d}' for s in subs]
+    linked_ids: set[int] = set()
+    linked_dkeys: set[str] = set()
+    for m_id, dkey in (
+        Expense.objects.filter(group=group, is_deleted=False)
+        .filter(
+            (Q(manual_subscription_id__in=sub_pks) & Q(txn_date__year=year, txn_date__month=month))
+            | Q(dedupe_key__in=sub_dkeys)
         )
-        .filter(Q(manual_subscription_id__in=[s.pk for s in subs]) | Q(dedupe_key__in=[f'msub:{s.pk}:{year:04d}-{month:02d}' for s in subs]))
-        .values_list('manual_subscription_id', flat=True)
-    )
-    linked_dkeys = set(
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            dedupe_key__in=[f'msub:{s.pk}:{year:04d}-{month:02d}' for s in subs],
-        ).values_list('dedupe_key', flat=True)
-    )
+        .values_list('manual_subscription_id', 'dedupe_key')
+    ):
+        if m_id:
+            linked_ids.add(m_id)
+        if dkey:
+            linked_dkeys.add(dkey)
 
     pending_subs = [
         s for s in subs

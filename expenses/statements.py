@@ -16,13 +16,15 @@ import datetime
 import difflib
 import hashlib
 import io
+import itertools
 import logging
 import re
 from collections import Counter
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
+from django.utils import timezone
 
 from . import ai, crypto
 from .models import CardStatement, Expense, ExpenseCategory, PaymentSource, StatementLine
@@ -68,15 +70,25 @@ class PdfPasswordRequired(Exception):
 
 def pdf_text(data, password=''):
     """Extract text from a (possibly encrypted) PDF. Raises PdfPasswordRequired."""
-    from pypdf import PdfReader
+    from pypdf import PdfReader, filters as pypdf_filters
+
+    if hasattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH'):
+        pypdf_filters.ZLIB_MAX_OUTPUT_LENGTH = min(pypdf_filters.ZLIB_MAX_OUTPUT_LENGTH, 20 * 1024 * 1024)
 
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         if not reader.decrypt(password or ''):
             raise PdfPasswordRequired()
-    # Card statements are a few pages; the cap stops a hostile PDF from pinning a worker.
-    pages = list(reader.pages)[:MAX_PDF_PAGES]
-    return '\n'.join(page.extract_text() or '' for page in pages)[:MAX_PDF_TEXT]
+    # Card statements are a few pages; cap both page count and extracted text size to bound work.
+    chunks = []
+    total_chars = 0
+    for page in itertools.islice(reader.pages, MAX_PDF_PAGES):
+        chunk = page.extract_text() or ''
+        chunks.append(chunk)
+        total_chars += len(chunk) + 1
+        if total_chars >= MAX_PDF_TEXT:
+            break
+    return '\n'.join(chunks)[:MAX_PDF_TEXT]
 
 
 def find_card(group, institution, last4):
@@ -167,12 +179,12 @@ def _lines_from_text(text):
 def find_duplicate(statement, lines=None):
     """An already-parsed statement that is the same document / billing cycle as this one."""
     if statement.pdf_sha256:
-        hit = CardStatement.objects.filter(
+        hit = CardStatement.objects.defer('pdf_blob').filter(
             group_id=statement.group_id, pdf_sha256=statement.pdf_sha256, status='PARSED'
         ).exclude(pk=statement.pk).first()
         if hit:
             return hit
-    others = CardStatement.objects.filter(group_id=statement.group_id, status='PARSED').exclude(pk=statement.pk)
+    others = CardStatement.objects.defer('pdf_blob').filter(group_id=statement.group_id, status='PARSED').exclude(pk=statement.pk)
     family = others.filter(payment_source_id__in=card_family_ids(statement.payment_source))
     end = statement.period_end or statement.statement_date
     if end:
@@ -213,7 +225,7 @@ def _absorb_shells(statement):
             end = statement.period_end
     if not end:
         return
-    shells = (CardStatement.objects
+    shells = (CardStatement.objects.defer('pdf_blob')
               .filter(group_id=statement.group_id, status__in=('BODY_ONLY', 'FAILED'),
                       payment_source_id__in=card_family_ids(statement.payment_source))
               .filter(
@@ -243,12 +255,12 @@ def read_pdf(statement, data, password=''):
         passwords.append(password)
     if statement.payment_source.statement_password:
         passwords.append(statement.payment_source.statement_password)
-    for fid in card_family_ids(statement.payment_source):
-        if fid == statement.payment_source_id:
-            continue
-        fc = PaymentSource.objects.filter(pk=fid).first()
-        if fc and fc.statement_password and fc.statement_password not in passwords:
-            passwords.append(fc.statement_password)
+    other_fids = [fid for fid in card_family_ids(statement.payment_source) if fid != statement.payment_source_id]
+    if other_fids:
+        for fc in PaymentSource.objects.filter(pk__in=other_fids).exclude(statement_password_enc=''):
+            pw = fc.statement_password
+            if pw and pw not in passwords:
+                passwords.append(pw)
 
     text = None
     if passwords:
@@ -361,10 +373,11 @@ def retry_failed_statements(group, limit=5):
 # Reconciliation
 # ---------------------------------------------------------------------------
 
-def _period(statement):
-    lines = list(statement.lines.all())
+def _period(statement, lines=None):
     if statement.period_start and statement.period_end:
         return statement.period_start, statement.period_end
+    if lines is None:
+        lines = list(statement.lines.all())
     if lines:
         return min(ln.txn_date for ln in lines), max(ln.txn_date for ln in lines)
     end = statement.statement_date or statement.created_at.date()
@@ -536,11 +549,16 @@ def _park(line, suggestion, verdict):
 
 
 def _refresh_counts(statement):
-    lines = statement.lines
-    statement.line_count = lines.count()
-    statement.added_count = lines.filter(was_added=True).count()
-    statement.matched_count = lines.filter(matched_expense__isnull=False, was_added=False).count()
-    statement.review_count = lines.filter(needs_review=True).count()
+    counts = statement.lines.aggregate(
+        total=Count('id'),
+        added=Count('id', filter=Q(was_added=True)),
+        matched=Count('id', filter=Q(matched_expense__isnull=False, was_added=False)),
+        review=Count('id', filter=Q(needs_review=True)),
+    )
+    statement.line_count = counts['total']
+    statement.added_count = counts['added']
+    statement.matched_count = counts['matched']
+    statement.review_count = counts['review']
     statement.save(update_fields=['line_count', 'added_count', 'matched_count', 'review_count'])
 
 
@@ -555,8 +573,8 @@ def reconcile(statement):
 
     card = statement.payment_source
     family = card_family_ids(card)
-    start, end = _period(statement)
     lines = list(statement.lines.all())
+    start, end = _period(statement, lines=lines)
     claimed = set(StatementLine.objects.filter(statement__group=statement.group, matched_expense__isnull=False)
                   .exclude(statement=statement).exclude(statement__status='DUPLICATE').values_list('matched_expense_id', flat=True))
     used = claimed | {ln.matched_expense_id for ln in lines if ln.matched_expense_id}
@@ -699,40 +717,77 @@ def _find_refund_debit(line, debits, family):
     return None
 
 
-def reconcile_refunds(group):
+def reconcile_refunds(group, since_days=None):
     """Pair unmatched CREDIT expenses (refunds/returns) with their original DEBIT purchases."""
-    credits = Expense.objects.filter(
-        group=group,
-        is_deleted=False,
-        direction='CREDIT',
-        refund_of__isnull=True,
-    ).exclude(category__name='Investments')
+    credits_qs = (
+        Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            direction='CREDIT',
+            refund_of__isnull=True,
+        )
+        .exclude(
+            Q(category__name='Investments')
+            | Q(category__kind='TRANSFER')
+            | Q(category__name='Credit Card Payment')
+        )
+        .select_related('payment_source')
+    )
+    if since_days is not None:
+        credits_qs = credits_qs.filter(txn_date__gte=timezone.localdate() - datetime.timedelta(days=since_days))
 
-    linked = 0
-    for c in credits:
-        if _is_payment(c.merchant_raw or c.merchant or c.email_subject):
-            continue
-        candidates = Expense.objects.filter(
+    eligible_credits = [
+        c for c in credits_qs
+        if not _is_payment(c.merchant_raw or c.merchant or c.email_subject)
+    ]
+    if not eligible_credits:
+        return 0
+
+    min_date = min(c.txn_date for c in eligible_credits) - datetime.timedelta(days=90)
+    max_date = max(c.txn_date for c in eligible_credits) + datetime.timedelta(days=30)
+    debits = list(
+        Expense.objects.filter(
             group=group,
             is_deleted=False,
             direction='DEBIT',
-            txn_date__gte=c.txn_date - datetime.timedelta(days=90),
-            txn_date__lte=c.txn_date + datetime.timedelta(days=30),
+            txn_date__gte=min_date,
+            txn_date__lte=max_date,
         )
-        if c.payment_source_id:
-            family = card_family_ids(c.payment_source)
-            candidates = candidates.filter(Q(payment_source_id__in=family) | Q(payment_source__isnull=True))
+    )
+    if not debits:
+        return 0
 
+    debit_entries = [
+        (d, d.merchant_key or normalize_merchant(d.merchant or d.merchant_raw)[1], (d.merchant or '').lower())
+        for d in debits
+    ]
+    family_cache = {}
+    updated_credits = []
+    updated_debits = {}
+    linked = 0
+
+    for c in eligible_credits:
+        family = None
+        if c.payment_source_id:
+            family = family_cache.get(c.payment_source_id)
+            if family is None:
+                family = card_family_ids(c.payment_source)
+                family_cache[c.payment_source_id] = family
+
+        lo = c.txn_date - datetime.timedelta(days=90)
+        hi = c.txn_date + datetime.timedelta(days=30)
         c_key = c.merchant_key or normalize_merchant(c.merchant or c.merchant_raw)[1]
         c_m = (c.merchant or '').lower()
         best_debit = None
-        for d in candidates:
+        for d, d_key, d_m in debit_entries:
+            if d.txn_date < lo or d.txn_date > hi:
+                continue
+            if family is not None and d.payment_source_id is not None and d.payment_source_id not in family:
+                continue
             rem = d.amount - (d.refunded_amount or Decimal('0.00'))
             if rem < c.amount:
                 continue
-            d_key = d.merchant_key or normalize_merchant(d.merchant or d.merchant_raw)[1]
             sim = 1.0 if (c_key and d_key and (c_key == d_key or c_key in d_key or d_key in c_key)) else 0.0
-            d_m = (d.merchant or '').lower()
             if sim < 0.6 and c_m and d_m and (c_m in d_m or d_m in c_m):
                 sim = 0.8
             if sim >= 0.6:
@@ -744,14 +799,19 @@ def reconcile_refunds(group):
 
         if best_debit:
             c.refund_of = best_debit
-            c.save(update_fields=['refund_of'])
             best_debit.refunded_amount = min(
                 best_debit.amount,
                 (best_debit.refunded_amount or Decimal('0.00')) + c.amount,
             )
             best_debit.refund_date = c.txn_date
-            best_debit.save(update_fields=['refunded_amount', 'refund_date'])
+            updated_credits.append(c)
+            updated_debits[best_debit.pk] = best_debit
             linked += 1
+
+    if updated_credits:
+        Expense.objects.bulk_update(updated_credits, ['refund_of'])
+    if updated_debits:
+        Expense.objects.bulk_update(list(updated_debits.values()), ['refunded_amount', 'refund_date'])
 
     return linked
 
@@ -806,7 +866,7 @@ def ingest_statement_email(group, account, message_id, sender, subject, body, pd
     # for a cycle we already have, enrich the existing statement instead of creating a duplicate row.
     if not pdfs and not CardStatement.objects.filter(group=group, gmail_message_id=message_id).exists():
         family = card_family_ids(card)
-        existing_qs = CardStatement.objects.filter(
+        existing_qs = CardStatement.objects.defer('pdf_blob').filter(
             group=group,
             payment_source_id__in=family,
             status__in=('PARSED', 'BODY_ONLY'),
@@ -856,7 +916,7 @@ def record_card_payment(group, amount, last4, institution, paid_on):
     card = find_card(group, institution, last4)
     if not card or not amount:
         return None
-    statement = (CardStatement.objects.filter(group=group, payment_source_id__in=card_family_ids(card), is_paid=False)
+    statement = (CardStatement.objects.defer('pdf_blob').filter(group=group, payment_source_id__in=card_family_ids(card), is_paid=False)
                  .exclude(status='DUPLICATE')
                  .order_by('-statement_date', '-created_at').first())
     if not statement:
@@ -877,7 +937,7 @@ def due_reminders(group, today=None):
     """Unpaid statements due within the reminder window that haven't been reminded today."""
     today = today or datetime.date.today()
     out = []
-    for st in (CardStatement.objects.filter(group=group, is_paid=False, due_date__isnull=False,
+    for st in (CardStatement.objects.defer('pdf_blob').filter(group=group, is_paid=False, due_date__isnull=False,
                                             due_date__gte=today - datetime.timedelta(days=3))
                .exclude(status='DUPLICATE')
                .select_related('payment_source')):
@@ -897,7 +957,7 @@ def auto_track_statement_payments(group, since_days=60):
     """
     cutoff = datetime.date.today() - datetime.timedelta(days=since_days)
     statements = list(
-        CardStatement.objects.filter(
+        CardStatement.objects.defer('pdf_blob').filter(
             group=group,
             total_due__isnull=False,
             total_due__gt=0,
@@ -1007,9 +1067,8 @@ def auto_track_statement_payments(group, since_days=60):
 
 def upcoming_dues(group, today=None, horizon_days=21):
     today = today or datetime.date.today()
-    auto_track_statement_payments(group)
     dues = list(
-        CardStatement.objects.filter(
+        CardStatement.objects.defer('pdf_blob').filter(
             group=group, is_paid=False, due_date__isnull=False,
             due_date__gte=today - datetime.timedelta(days=30),
             due_date__lte=today + datetime.timedelta(days=horizon_days),

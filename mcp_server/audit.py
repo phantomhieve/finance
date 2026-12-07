@@ -112,7 +112,12 @@ REVERTABLE_MODELS = frozenset({
 })
 
 
-def _entry_belongs_to_group(entry: MCPAuditLog, group) -> bool:
+def _entry_belongs_to_group(
+    entry: MCPAuditLog,
+    group,
+    group_user_ids: set[int] | None = None,
+    primary_user_ids: set[int] | None = None,
+) -> bool:
     if group is None:
         return False
     if entry.model_name not in REVERTABLE_MODELS:
@@ -123,10 +128,16 @@ def _entry_belongs_to_group(entry: MCPAuditLog, group) -> bool:
     if 'group_id' in snap:
         return snap['group_id'] == group.pk
     if 'user_id' in snap:
-        from tracker.models import User
+        uid = snap['user_id']
         if entry.model_name == 'tracker.Note':
-            return User.objects.filter(pk=snap['user_id'], group=group, user_type='PRIMARY').exists()
-        return User.objects.filter(pk=snap['user_id'], group=group).exists()
+            if primary_user_ids is not None:
+                return uid in primary_user_ids
+            from tracker.models import User
+            return User.objects.filter(pk=uid, group=group, user_type='PRIMARY').exists()
+        if group_user_ids is not None:
+            return uid in group_user_ids
+        from tracker.models import User
+        return User.objects.filter(pk=uid, group=group).exists()
     return False
 
 

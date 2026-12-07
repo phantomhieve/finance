@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import html
+from html.parser import HTMLParser
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -16,21 +17,59 @@ from typing import Any
 # Text helpers & HTML Cleaning
 # ---------------------------------------------------------------------------
 
-_TAG_DROP = re.compile(r'<(script|style|head)\b.*?</\1\s*>|<!--.*?-->', re.I | re.S)
-_TAG_BREAKS = re.compile(r'<\s*(br|/p|/div|/tr|/li|/h\d)\b[^>]*>', re.I)
-_TAG_CELLS = re.compile(r'<\s*/t[dh]\s*>', re.I)
-_TAG_ANY = re.compile(r'<[^>]+>')
+_DROP_HTML_TAGS = frozenset({'script', 'style', 'head'})
+_BREAK_HTML_TAGS = frozenset({'br', 'p', 'div', 'tr', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'})
+_CELL_HTML_TAGS = frozenset({'td', 'th'})
+
+
+class _EmailHTMLToTextParser(HTMLParser):
+    """Linear-time O(N) HTML-to-text extractor immune to regex backtracking ReDoS."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _DROP_HTML_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            if t == 'br':
+                self._chunks.append('\n')
+            else:
+                self._chunks.append(' ')
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _DROP_HTML_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            self._chunks.append(' ')
+        elif self._skip_depth == 0:
+            if t in _BREAK_HTML_TAGS:
+                self._chunks.append('\n')
+            elif t in _CELL_HTML_TAGS:
+                self._chunks.append(' ')
+            else:
+                self._chunks.append(' ')
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return ''.join(self._chunks)
 
 
 def html_to_text(markup: str | None) -> str:
     """Convert raw HTML email content into clean plaintext preserving linebreaks and table cells."""
     if not markup:
         return ''
-    text = _TAG_DROP.sub(' ', markup)
-    text = _TAG_BREAKS.sub('\n', text)
-    text = _TAG_CELLS.sub(' ', text)
-    text = _TAG_ANY.sub(' ', text)
-    text = html.unescape(text).replace('\xa0', ' ').replace('\u200b', '')
+    parser = _EmailHTMLToTextParser()
+    parser.feed(markup)
+    parser.close()
+    text = html.unescape(parser.get_text()).replace('\xa0', ' ').replace('\u200b', '')
     return clean_text(text)
 
 
@@ -443,17 +482,20 @@ def parse_time(text: str | None) -> datetime.time | None:
 
 
 _LAST4_PATTERNS = [
-    re.compile(r'ending\s*(?:with|in)?\s*(?:[xX*•.]+\s?)?(\d{4})(?!\d)', re.I),
-    re.compile(r'(?:[xX*•]{2,}|\.{3,})[\s\-]*(\d{4})(?!\d)'),
-    re.compile(r'\b(?:a/c|ac|acct|account|card)\s*(?:no\.?|number)?\s*[:\-]?\s*[\dxX*•\s\-]*[xX*•]+[\s\-]*(\d{4})(?!\d)', re.I),
-    re.compile(r'\b(?:a/c|ac|acct|account|card)\s*(?:no\.?|number)?\s*[:\-]?\s*[xX*•]*\s?(\d{4})(?!\d)', re.I),
+    re.compile(r'ending\s++(?:with|in)?\s*+(?:[xX*•.]++\s?)?(\d{4})(?!\d)', re.I),
+    re.compile(r'(?:(?<![xX*•])[xX*•]{2,}+|(?<!\.)\.{3,}+)[\s\-]*+(\d{4})(?!\d)'),
+    re.compile(r'\b(?:a/c|ac|acct|account|card)\s*+(?:no\.?|number)?\s*+[:\-]?\s*+(?:\d[\d\s\-]{0,16}+)?[xX*•]{1,20}+[\s\-]{0,4}+(\d{4})(?!\d)', re.I),
+    re.compile(r'\b(?:a/c|ac|acct|account|card)\s*+(?:no\.?|number)?\s*+[:\-]?\s*+[xX*•]{0,16}+\s?(\d{4})(?!\d)', re.I),
 ]
+
+_MAX_LAST4_SCAN = 8000
 
 
 def parse_last4(text: str | None) -> str:
     """Extract the last 4 digits of the card or bank account from alert text."""
+    snippet = (text or '')[:_MAX_LAST4_SCAN]
     for rx in _LAST4_PATTERNS:
-        m = rx.search(text or '')
+        m = rx.search(snippet)
         if m:
             return m.group(1)
     return ''

@@ -259,7 +259,7 @@ def serve_photo(request, pk):
     if client_etag == etag:
         res = HttpResponseNotModified()
         res['ETag'] = etag
-        res['Cache-Control'] = 'private, max-age=604800, immutable'
+        res['Cache-Control'] = 'private, no-cache'
         return res
 
     response = FileResponse(open(serve_path, 'rb'), content_type=content_type)
@@ -268,5 +268,5 @@ def serve_photo(request, pk):
     )
     response['X-Content-Type-Options'] = 'nosniff'
     response['ETag'] = etag
-    response['Cache-Control'] = 'private, max-age=604800, immutable'
+    response['Cache-Control'] = 'private, no-cache'
     return response

@@ -177,17 +177,27 @@ def ai_detect_anomalies_for_expenses(
     # When AI is offline, use deterministic heuristic rules
     if not ai.ai_available():
         results = {}
+        to_update: list[Expense] = []
+        now = timezone.now()
         for e in expense_list:
             reasons = evaluate(e)
             if reasons:
                 results[e.pk] = reasons
-                _update_flags(e, reasons)
+                if not (e.flag_reviewed and set(reasons) <= set(e.flag_reasons or [])):
+                    _update_flags(e, reasons, save=False)
+                    if e.pk:
+                        e.updated_at = now
+                        to_update.append(e)
+        if to_update:
+            Expense.objects.bulk_update(to_update, ['flag_reasons', 'is_flagged', 'flag_reviewed', 'updated_at'])
         return results
 
-    # Format items for AI analysis
+    # Format items for AI analysis and cache deterministic hints so we never evaluate twice
     items: list[dict[str, Any]] = []
+    rule_hints_by_id: dict[int | None, list[str]] = {}
     for e in expense_list:
         rule_hints = evaluate(e)
+        rule_hints_by_id[e.pk] = rule_hints
         items.append({
             'id': e.pk,
             'amount': float(e.amount),
@@ -214,23 +224,33 @@ def ai_detect_anomalies_for_expenses(
         ai_results = {}
 
     final_flags: dict[int, list[str]] = {}
+    to_update = []
+    now = timezone.now()
     for e in expense_list:
         reasons = list(ai_results.get(e.pk, []))
         if not reasons:
             # Fall back to high-confidence deterministic signals (duplicate charge or foreign currency)
-            for r in evaluate(e):
+            for r in rule_hints_by_id.get(e.pk, ()):
                 if 'double charge' in r or 'Foreign-currency' in r:
                     reasons.append(r)
 
         if reasons:
             final_flags[e.pk] = reasons
-            _update_flags(e, reasons)
+            if not (e.flag_reviewed and set(reasons) <= set(e.flag_reasons or [])):
+                _update_flags(e, reasons, save=False)
+                if e.pk:
+                    e.updated_at = now
+                    to_update.append(e)
         elif e.is_flagged and not e.flag_reviewed:
             # Cleared by AI audit as healthy
             e.is_flagged = False
             e.flag_reasons = []
             if e.pk:
-                e.save(update_fields=['is_flagged', 'flag_reasons', 'updated_at'])
+                e.updated_at = now
+                to_update.append(e)
+
+    if to_update:
+        Expense.objects.bulk_update(to_update, ['flag_reasons', 'is_flagged', 'flag_reviewed', 'updated_at'])
 
     return final_flags
 
