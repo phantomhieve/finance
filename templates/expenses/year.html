@@ -17,15 +17,19 @@
       {% endfor %}
     </div>
     <a href="{% url 'expenses_home' %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9" title="Back to monthly view">
-      <span class="material-symbols-outlined text-[18px]">arrow_back</span>
+      <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>Monthly</span>
     </a>
+    <a href="{% url 'expenses_subscriptions' %}?fy={{ fy_start }}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Subscriptions" title="Subscriptions &amp; Recurring Bills">
+      <span class="material-symbols-outlined text-lg">subscriptions</span>
+      <span class="hidden sm:inline">Subscriptions</span>
+    </a>
     <a href="{% url 'expenses_statements' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Card statements" title="Card statements">
-      <span class="material-symbols-outlined text-[18px]">request_quote</span>
+      <span class="material-symbols-outlined text-lg">request_quote</span>
       <span class="hidden sm:inline">Statements</span>
     </a>
     <a href="{% url 'expenses_settings' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Expense settings" title="Gmail, cards &amp; categories">
-      <span class="material-symbols-outlined text-[18px]">tune</span>
+      <span class="material-symbols-outlined text-lg">tune</span>
       <span class="hidden sm:inline">Settings</span>
     </a>
   </div>
@@ -40,12 +44,12 @@
     <div class="v-lead-label">
       <span>{% if summary.in_progress %}Spent So Far · {{ summary.label }}{% else %}Total Annual Spend · {{ summary.label }}{% endif %}</span>
       {% if summary.in_progress %}
-      <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20 tabular-nums">
+      <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20 tabular-nums">
         <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
         <span>Month {{ summary.started_months_count }} of 12</span>
       </span>
       {% else %}
-      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-base-content/10 opacity-75">
+      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-base-content/10 opacity-75">
         <span class="material-symbols-outlined text-xs">check_circle</span>
         <span>Full FY</span>
       </span>
@@ -149,15 +153,17 @@
 
 {# --- ANNUAL HIGHLIGHT INSIGHTS (Ruled 4-Cell Strip) --- #}
 <div class="v-stat-strip mb-5 animate-up">
-  <div class="v-stat-cell flex items-center gap-3" title="Daily flexible spend average across the FY, excluding rent, EMIs, and insurance">
-    <div class="w-9 h-9 rounded-xl bg-amber-400/10 text-amber-400 flex items-center justify-center shrink-0">
-      <span class="material-symbols-outlined text-lg">speed</span>
+  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31"
+     class="v-stat-cell flex items-center gap-3 no-underline text-inherit hover:bg-[var(--v-hover)] transition-colors cursor-pointer"
+     title="View all {{ summary.count }} transactions in {{ summary.label }}">
+    <div class="w-9 h-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+      <span class="material-symbols-outlined text-lg">receipt_long</span>
     </div>
     <div class="min-w-0 flex-1">
-      <div class="v-stat-label truncate">Daily Pace</div>
-      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.per_day|inr }}<span class="text-[10px] font-normal opacity-60">/day</span></div>
+      <div class="v-stat-label truncate">Total Transactions</div>
+      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.count }} <span class="text-xs font-normal opacity-60">· {{ summary.active_months_count }} mo</span></div>
     </div>
-  </div>
+  </a>
 
   {% if summary.biggest %}
   <a href="{% url 'expenses_home' %}?m={{ summary.biggest_month_param }}&q={{ summary.biggest.merchant|urlencode }}"
@@ -168,13 +174,13 @@
     </div>
     <div class="min-w-0 flex-1">
       <div class="v-stat-label truncate">Biggest Expense</div>
-      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.biggest.amount|inr_short }} <span class="text-[10px] font-normal opacity-60 truncate">· {{ summary.biggest.merchant|default:"Expense"|truncatechars:14 }}</span></div>
+      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.biggest.amount|inr_short }} <span class="text-xs font-normal opacity-60 truncate">· {{ summary.biggest.merchant|default:"Expense"|truncatechars:14 }}</span></div>
     </div>
   </a>
   {% endif %}
 
   {% if summary.frequent %}{% with m=summary.frequent %}
-  <a href="{% url 'expenses_home' %}?m={{ m.month_param }}&q={{ m.merchant|urlencode }}"
+  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ m.merchant|urlencode }}"
      class="v-stat-cell flex items-center gap-3 no-underline text-inherit hover:bg-[var(--v-hover)] transition-colors cursor-pointer"
      title="{{ m.merchant }} · {{ m.count }} visits totaling {{ m.total|inr }}">
     <div class="w-9 h-9 rounded-xl bg-sky-400/10 text-sky-400 flex items-center justify-center shrink-0">
@@ -182,13 +188,13 @@
     </div>
     <div class="min-w-0 flex-1">
       <div class="v-stat-label truncate">Most Visited</div>
-      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ m.count }}× <span class="text-[10px] font-normal opacity-60 truncate">· {{ m.merchant|truncatechars:14 }}</span></div>
+      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ m.count }}× <span class="text-xs font-normal opacity-60 truncate">· {{ m.merchant|truncatechars:14 }}</span></div>
     </div>
   </a>
   {% endwith %}{% endif %}
 
   {% if summary.riser %}
-  <a href="{% url 'expenses_home' %}?m={{ summary.latest_month_param }}&cat={{ summary.riser.id|default:'none' }}"
+  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&cat={{ summary.riser.id|default:'none' }}"
      class="v-stat-cell flex items-center gap-3 no-underline text-inherit hover:bg-[var(--v-hover)] transition-colors cursor-pointer"
      title="{{ summary.riser.name }} rose by {{ summary.riser.delta|inr }} vs {{ summary.prev_label }}">
     <div class="w-9 h-9 rounded-xl bg-amber-400/10 text-amber-400 flex items-center justify-center shrink-0">
@@ -196,18 +202,18 @@
     </div>
     <div class="min-w-0 flex-1">
       <div class="v-stat-label truncate">Biggest YoY Rise</div>
-      <div class="text-sm sm:text-base font-bold tabular-nums text-amber-400 mt-0.5 truncate">+{{ summary.riser.delta|inr_short }} <span class="text-[10px] font-normal opacity-60 truncate">· {{ summary.riser.name|truncatechars:14 }}</span></div>
+      <div class="text-sm sm:text-base font-bold tabular-nums text-amber-400 mt-0.5 truncate">+{{ summary.riser.delta|inr_short }} <span class="text-xs font-normal opacity-60 truncate">· {{ summary.riser.name|truncatechars:14 }}</span></div>
     </div>
   </a>
   {% elif summary.categories %}
-  <a href="{% url 'expenses_home' %}?m={{ summary.latest_month_param }}&cat={{ summary.categories.0.id|default:'none' }}"
+  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&cat={{ summary.categories.0.id|default:'none' }}"
      class="v-stat-cell flex items-center gap-3 no-underline text-inherit hover:bg-[var(--v-hover)] transition-colors cursor-pointer">
     <div class="w-9 h-9 rounded-xl bg-amber-400/10 text-amber-400 flex items-center justify-center shrink-0">
       <span class="material-symbols-outlined text-lg">donut_small</span>
     </div>
     <div class="min-w-0 flex-1">
       <div class="v-stat-label truncate">Top Category</div>
-      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.categories.0.pct }}% <span class="text-[10px] font-normal opacity-60 truncate">· {{ summary.categories.0.name|truncatechars:14 }}</span></div>
+      <div class="text-sm sm:text-base font-bold tabular-nums text-base-content mt-0.5 truncate">{{ summary.categories.0.pct }}% <span class="text-xs font-normal opacity-60 truncate">· {{ summary.categories.0.name|truncatechars:14 }}</span></div>
     </div>
   </a>
   {% endif %}
@@ -237,7 +243,7 @@
         <span class="material-symbols-outlined text-base text-amber-400">stacked_bar_chart</span>
         <h2 class="v-panel-title">Monthly Spend Trajectory</h2>
       </div>
-      <p class="text-[11px] opacity-55 mt-0.5 tabular-nums">
+      <p class="text-xs opacity-55 mt-0.5 tabular-nums">
         Benchmark dashed line: monthly average ({{ summary.avg_month|inr_short }}){% if summary.in_progress %} of completed months{% endif %} · Select any bar to inspect month
       </p>
     </div>
@@ -267,15 +273,15 @@
         <div class="flex items-center gap-2">
           <span class="material-symbols-outlined text-base opacity-60">pie_chart</span>
           <h2 class="v-panel-title">By Category</h2>
-          <span class="text-[11px] px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 font-semibold tabular-nums">{{ summary.categories|length }}</span>
+          <span class="text-xs px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 font-semibold tabular-nums">{{ summary.categories|length }}</span>
         </div>
-        <span class="text-[11px] opacity-50 font-medium">Apr → Mar seasonality</span>
+        <span class="text-xs opacity-50 font-medium">Apr → Mar seasonality</span>
       </div>
 
       <div class="v-panel-body !p-0">
         <div class="divide-y divide-[var(--v-hairline-subtle)]">
           {% for c in summary.categories %}
-          <a href="{% url 'expenses_home' %}?m={{ summary.latest_month_param }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
+          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
              class="exp-cat-row px-4 py-3 min-h-14 hover:bg-[var(--v-hover)] transition-colors flex items-center gap-3 {% if forloop.counter > 6 %}exp-ycat-more hidden{% endif %}">
             <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.35rem;height:2.35rem;border-radius:.75rem">
               <span class="icon-filled material-symbols-outlined text-lg">{{ c.icon }}</span>
@@ -340,7 +346,7 @@
           <span class="material-symbols-outlined text-base opacity-60">calendar_month</span>
           <h2 class="v-panel-title">Months</h2>
         </div>
-        <span class="text-[11px] opacity-50">Select to open ledger</span>
+        <span class="text-xs opacity-50">Select to open ledger</span>
       </div>
 
       <div class="v-panel-body !p-0">
@@ -426,7 +432,7 @@
       <div class="v-panel-body !p-0">
         <div class="divide-y divide-[var(--v-hairline-subtle)]">
           {% for m in summary.merchants %}
-          <a href="{% url 'expenses_home' %}?m={{ m.month_param }}&q={{ m.merchant|urlencode }}"
+          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ m.merchant|urlencode }}"
              class="px-4 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors flex items-center gap-3 cursor-pointer {% if forloop.counter > 6 %}exp-ymerch-more hidden{% endif %}">
             <span class="w-6 h-6 rounded-md bg-[var(--v-elevated)] text-xs font-bold tabular-nums flex items-center justify-center text-base-content/65 shrink-0">
               {{ forloop.counter }}
@@ -546,35 +552,149 @@
         <div class="flex items-center flex-wrap gap-2">
           <h2 class="v-panel-title">Recurring Subscriptions</h2>
           {% if summary.subscriptions.services_count %}
-          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-violet-500/10 text-violet-400 border border-violet-500/20 tabular-nums">{{ summary.subscriptions.services_count }} service{{ summary.subscriptions.services_count|pluralize }}</span>
+          <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-violet-500/10 text-violet-400 border border-violet-500/20 tabular-nums">{{ summary.subscriptions.services_count }} service{{ summary.subscriptions.services_count|pluralize }}</span>
           {% endif %}
           {% if summary.subscriptions.share_pct %}
-          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 tabular-nums">{{ summary.subscriptions.share_pct }}% of FY spend</span>
+          <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 tabular-nums">{{ summary.subscriptions.share_pct }}% of FY spend</span>
           {% endif %}
         </div>
-        <p class="text-[11px] opacity-55 mt-0.5">Month-wise cadence across Indian FY (April → March)</p>
+        <p class="text-xs opacity-55 mt-0.5">Month-wise cadence across Indian FY (April → March)</p>
       </div>
     </div>
 
-    <div class="flex items-center divide-x divide-[var(--v-hairline)] self-start sm:self-auto">
-      <div class="pr-3.5">
-        <div class="v-stat-label">Annual Spend</div>
-        <div class="text-base lg:text-lg font-extrabold tabular-nums text-violet-400">{% if summary.subscriptions.total %}{{ summary.subscriptions.total|inr }}{% else %}₹0{% endif %}</div>
+    <div class="flex items-center gap-3 flex-wrap self-start sm:self-auto">
+      <div class="flex items-center divide-x divide-[var(--v-hairline)]">
+        <div class="pr-3.5">
+          <div class="v-stat-label">Annual Spend</div>
+          <div class="text-base lg:text-lg font-extrabold tabular-nums text-violet-400">{% if summary.subscriptions.total %}{{ summary.subscriptions.total|inr }}{% else %}₹0{% endif %}</div>
+        </div>
+        <div class="px-3.5">
+          <div class="v-stat-label">Monthly Avg</div>
+          <div class="text-sm lg:text-base font-bold tabular-nums text-base-content">{% if summary.subscriptions.avg_month %}{{ summary.subscriptions.avg_month|inr }}/mo{% else %}₹0/mo{% endif %}</div>
+        </div>
+        {% if summary.subscriptions.count %}
+        <div class="pl-3.5 hidden sm:block">
+          <div class="v-stat-label">Charges</div>
+          <div class="text-sm lg:text-base font-bold tabular-nums text-base-content">{{ summary.subscriptions.count }}</div>
+        </div>
+        {% endif %}
       </div>
-      <div class="px-3.5">
-        <div class="v-stat-label">Monthly Avg</div>
-        <div class="text-sm lg:text-base font-bold tabular-nums text-base-content">{% if summary.subscriptions.avg_month %}{{ summary.subscriptions.avg_month|inr }}/mo{% else %}₹0/mo{% endif %}</div>
-      </div>
-      {% if summary.subscriptions.count %}
-      <div class="pl-3.5 hidden sm:block">
-        <div class="v-stat-label">Charges</div>
-        <div class="text-sm lg:text-base font-bold tabular-nums text-base-content">{{ summary.subscriptions.count }}</div>
-      </div>
-      {% endif %}
+      <button type="button" onclick="openManualSubModal()"
+              class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 px-3.5 text-xs font-bold gap-1 cursor-pointer shrink-0">
+        <span class="material-symbols-outlined text-base">add</span>
+        <span>Add Subscription</span>
+      </button>
     </div>
   </div>
 
   <div class="v-panel-body">
+    {# Manual & Offline Subscriptions Roster (Maid, Car Cleaning, Maintenance, etc.) #}
+    {% if manual_subs %}
+    <div class="mb-5 pb-4 border-b border-[var(--v-hairline)]">
+      <div class="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
+        <div>
+          <h3 class="text-sm font-bold text-base-content">Manual &amp; Household Subscriptions</h3>
+          <p class="text-xs opacity-60">Fixed offline recurring bills — log any month straight into your ledger</p>
+        </div>
+        <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-[var(--v-hairline)] opacity-75 tabular-nums">{{ manual_subs|length }} tracked</span>
+      </div>
+
+      <div class="divide-y divide-[var(--v-hairline-subtle)] border border-[var(--v-hairline)] rounded-xl overflow-hidden bg-[var(--v-sheet)]">
+        {% for ms in manual_subs %}
+        <div class="px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 {% if not ms.is_active %}opacity-55{% endif %}">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="jw-type-avatar shrink-0" style="--h:{% if ms.category %}{{ ms.category.hue }}{% else %}275{% endif %};width:2.25rem;height:2.25rem;border-radius:.75rem">
+              <span class="icon-filled material-symbols-outlined text-base">{{ ms.icon }}</span>
+            </span>
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-bold text-xs sm:text-sm text-base-content truncate">{{ ms.name }}</span>
+                {% if ms.category %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-200/80 border border-[var(--v-hairline)] text-base-content/80">{{ ms.category.name }}</span>
+                {% endif %}
+                {% if ms.payment_mode == 'ONLINE' %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25">Online</span>
+                {% else %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-content/8 text-base-content/75">Cash{% if ms.auto_log %} · Auto-log{% endif %}</span>
+                {% endif %}
+                {% if not ms.is_active %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25">Paused</span>
+                {% endif %}
+              </div>
+              <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
+                {{ ms.get_frequency_display }} · Day {{ ms.billing_day }}{% if ms.match_keyword %} · Match: <span class="font-mono text-sky-300/90">{{ ms.match_keyword }}</span>{% endif %}{% if ms.payment_source %} · {{ ms.payment_source.short_name }}{% endif %}{% if ms.notes %} · {{ ms.notes|truncatechars:40 }}{% endif %}
+              </div>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0 flex-wrap">
+            <span class="text-sm font-extrabold tabular-nums text-violet-400 mr-1">{{ ms.amount|inr }}</span>
+            {% if ms.is_active %}
+              {% if ms.current_month_status == 'ONLINE' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                <span class="material-symbols-outlined text-xs">link</span>{{ today|date:"M" }} paid online
+              </span>
+              {% elif ms.current_month_status == 'CASH' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                <span class="material-symbols-outlined text-xs">check_circle</span>{{ today|date:"M" }} logged
+              </span>
+              {% else %}
+                {% if ms.link_candidates %}
+                {% with cand=ms.link_candidates.0 %}
+                <form method="post" action="{% url 'expenses_subscription_link' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="expense_id" value="{{ cand.pk }}">
+                  <input type="hidden" name="learn_keyword" value="1">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+                  <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }} and remember for future months">
+                    <span class="material-symbols-outlined text-sm">link</span>
+                    <span>Link {{ cand.merchant|truncatechars:14 }}</span>
+                  </button>
+                </form>
+                {% endwith %}
+                {% endif %}
+                <form method="post" action="{% url 'expenses_subscription_log' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+                  <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer" title="Log as cash / manual expense into {{ today|date:'F' }}">
+                    <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
+                    <span>Log Cash</span>
+                  </button>
+                </form>
+              {% endif %}
+            {% endif %}
+            <button type="button" onclick="openManualSubModal({{ ms.pk }})"
+                    class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-primary cursor-pointer"
+                    aria-label="Edit {{ ms.name }}" title="Edit subscription">
+              <span class="material-symbols-outlined text-base">edit</span>
+            </button>
+            <form method="post" action="{% url 'expenses_subscription_toggle' ms.pk %}">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+              <button type="submit"
+                      class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-amber-300 cursor-pointer"
+                      aria-label="{% if ms.is_active %}Pause{% else %}Resume{% endif %} {{ ms.name }}"
+                      title="{% if ms.is_active %}Pause{% else %}Resume{% endif %} subscription">
+                <span class="material-symbols-outlined text-base">{% if ms.is_active %}pause_circle{% else %}play_circle{% endif %}</span>
+              </button>
+            </form>
+            <form method="post" action="{% url 'expenses_subscription_delete' ms.pk %}" id="msubDel{{ ms.pk }}" class="hidden">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+            </form>
+            <button type="button"
+                    onclick="confirmDelete('msubDel{{ ms.pk }}', 'Delete manual subscription {{ ms.name|escapejs }}? Previously logged expenses stay in your ledger.')"
+                    class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-rose-400 cursor-pointer"
+                    aria-label="Delete {{ ms.name }}" title="Delete subscription">
+              <span class="material-symbols-outlined text-base">delete_outline</span>
+            </button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
     {% if summary.subscriptions.has_subscriptions %}
 
     {# Sub-navigation toggle for Subscriptions #}
@@ -590,7 +710,7 @@
           Monthly Calendar
         </button>
       </div>
-      <span class="text-[11px] opacity-50 font-medium tabular-nums">12 months (Apr {{ fy_start }} – Mar {{ fy_start|add:1 }})</span>
+      <span class="text-xs opacity-50 font-medium tabular-nums">12 months (Apr {{ fy_start }} – Mar {{ fy_start|add:1 }})</span>
     </div>
 
     {# 1. Service Cadence & FY Spend Matrix #}
@@ -599,9 +719,9 @@
       <div class="flex items-center justify-between mb-3 gap-2">
         <div>
           <h3 class="text-sm font-bold text-base-content">Service Cadence &amp; FY Spend Matrix</h3>
-          <p class="text-[11px] opacity-55">Billing continuity and monthly rates across the fiscal calendar</p>
+          <p class="text-xs opacity-55">Billing continuity and monthly rates across the fiscal calendar</p>
         </div>
-        <span class="text-[10px] opacity-65 font-medium px-2 py-0.5 rounded-full bg-base-300/60 border border-base-content/10 hidden sm:inline-flex">12 months (Apr - Mar)</span>
+        <span class="text-xs opacity-65 font-medium px-2 py-0.5 rounded-full bg-base-300/60 border border-base-content/10 hidden sm:inline-flex">12 months (Apr - Mar)</span>
       </div>
 
       {# Mobile & Tablet Service Cadence Grid (< lg: hairline-ruled, zero nested cards) #}
@@ -609,15 +729,21 @@
         {% for s in summary.subscriptions.services %}
         <div class="p-3.5 bg-[var(--v-sheet)] flex flex-col gap-2.5">
           <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2.5 min-w-0">
+            <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ s.name|urlencode }}"
+               class="flex items-center gap-2.5 min-w-0 hover:text-primary transition-colors">
               <div class="w-8 h-8 rounded-lg bg-violet-500/15 flex items-center justify-center shrink-0">
                 <span class="material-symbols-outlined text-base text-violet-400">{{ s.icon }}</span>
               </div>
               <div class="min-w-0">
-                <div class="font-bold text-xs sm:text-sm truncate text-base-content">{{ s.name }}</div>
-                <div class="text-xs opacity-60 tabular-nums">{{ s.latest_amount|inr_short }}{% if s.months_active > 1 %}/mo{% endif %} · {{ s.months_active }}/12 mo</div>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-bold text-xs sm:text-sm truncate text-base-content">{{ s.name }}</span>
+                  {% if s.is_manual %}
+                  <span class="px-1.5 py-0 rounded text-xs font-semibold bg-primary/15 text-primary border border-primary/25">Manual</span>
+                  {% endif %}
+                </div>
+                <div class="text-xs opacity-60 tabular-nums">{{ s.latest_amount|inr_short }}{% if s.months_active > 1 %}/mo{% endif %}{% if s.category_name %} · {{ s.category_name }}{% endif %}</div>
               </div>
-            </div>
+            </a>
             <div class="text-right shrink-0">
               <div class="text-sm font-extrabold tabular-nums text-violet-400">{{ s.total|inr }}</div>
               <span class="text-xs font-medium px-1.5 py-0.5 rounded tabular-nums {% if s.months_active == 12 %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10 opacity-75{% endif %}">
@@ -659,12 +785,23 @@
             {% for s in summary.subscriptions.services %}
             <tr class="hover:bg-[var(--v-hover)] border-b border-[var(--v-hairline-subtle)]">
               <td class="py-2.5 pl-3 sticky left-0 bg-base-200/95 backdrop-blur-sm z-10">
-                <div class="flex items-center gap-2">
+                <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ s.name|urlencode }}"
+                   class="flex items-center gap-2 hover:text-primary transition-colors">
                   <div class="w-6 h-6 rounded-lg bg-violet-500/15 flex items-center justify-center shrink-0">
                     <span class="material-symbols-outlined text-xs text-violet-400">{{ s.icon }}</span>
                   </div>
-                  <span class="font-semibold text-xs truncate max-w-[160px]">{{ s.name }}</span>
-                </div>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-semibold text-xs truncate max-w-[145px]">{{ s.name }}</span>
+                      {% if s.is_manual %}
+                      <span class="px-1 py-0 rounded text-xs font-semibold bg-primary/15 text-primary">Manual</span>
+                      {% endif %}
+                    </div>
+                    {% if s.category_name and s.is_manual %}
+                    <span class="text-xs opacity-55 block truncate max-w-[160px]">{{ s.category_name }}</span>
+                    {% endif %}
+                  </div>
+                </a>
               </td>
               <td class="py-2.5 text-right v-num tabular-nums text-xs font-medium opacity-80">
                 {{ s.latest_amount|inr_short }}{% if s.months_active > 1 %}/mo{% endif %}
@@ -673,14 +810,14 @@
                 {{ s.total|inr }}
               </td>
               <td class="py-2.5 text-center">
-                <span class="text-[10px] font-medium px-1.5 py-0.5 rounded tabular-nums {% if s.months_active == 12 %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10 opacity-75{% endif %}">
+                <span class="text-xs font-medium px-1.5 py-0.5 rounded tabular-nums {% if s.months_active == 12 %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10 opacity-75{% endif %}">
                   {{ s.months_active }}/12 mo
                 </span>
               </td>
               {% for mv in s.months_data %}
               <td class="py-2.5 text-center px-0.5">
                 {% if mv.paid %}
-                <a href="{% url 'expenses_home' %}?m={{ mv.param }}" class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-violet-500/20 text-violet-300 hover:bg-violet-600 hover:text-white transition-colors text-[10px] font-bold" title="{{ mv.label }}: {{ mv.amount|inr }}">✓</a>
+                <a href="{% url 'expenses_home' %}?m={{ mv.param }}&q={{ s.name|urlencode }}" class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-violet-500/20 text-violet-300 hover:bg-violet-600 hover:text-white transition-colors text-xs font-bold" title="{{ mv.label }}: {{ mv.amount|inr }}">✓</a>
                 {% elif mv.started %}
                 <span class="inline-block w-1.5 h-1.5 rounded-full bg-base-content/15" title="{{ mv.label }}: No charge"></span>
                 {% else %}
@@ -700,7 +837,7 @@
     <div id="subMonthsContainer" class="mt-5 pt-4 border-t border-[var(--v-hairline)]">
       <div class="flex items-center justify-between mb-3">
         <h3 class="text-sm font-bold text-base-content">Month-by-month breakdown</h3>
-        <span class="text-[11px] opacity-50">Select month to view charges</span>
+        <span class="text-xs opacity-50">Select month to view charges</span>
       </div>
 
       <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-px bg-[var(--v-hairline)] border border-[var(--v-hairline)] rounded-xl overflow-hidden">
@@ -754,7 +891,10 @@
         <span class="material-symbols-outlined text-2xl text-violet-400 opacity-70">subscriptions</span>
       </div>
       <p class="text-xs font-semibold opacity-75">No recurring subscriptions recorded for {{ summary.label }} yet</p>
-      <p class="text-[11px] opacity-50 max-w-sm">Expenses under Subscriptions or recurring digital merchants like Netflix, Spotify, and YouTube will appear here month-by-month.</p>
+      <p class="text-xs opacity-50 max-w-sm">Expenses under Subscriptions, telecom bills like Airtel, or manual subscriptions like Maid, Car Cleaning, and Maintenance will appear here month-by-month.</p>
+      <button type="button" onclick="openManualSubModal()" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 px-4 text-xs font-bold gap-1 mt-2 cursor-pointer">
+        <span class="material-symbols-outlined text-base">add</span>Add Manual Subscription
+      </button>
     </div>
     {% endif %}
   </div>
@@ -773,6 +913,9 @@
 {% endif %}
 
 {{ chart|json_script:"expense-year-chart" }}
+{% with msub_next_url=request.get_full_path|add:"#yrSectionSubscriptions" %}
+{% include 'expenses/_manual_sub_modal.html' %}
+{% endwith %}
 
 <script>
 function toggleYearCategories() {
@@ -886,6 +1029,12 @@ function jumpToYearSection(tab) {
     }, 30);
   }
 }
+
+document.addEventListener('DOMContentLoaded', function () {
+  if (window.location.hash === '#yrSectionSubscriptions' && window.innerWidth < 1024) {
+    switchYearMobileTab('subs');
+  }
+});
 </script>
 {% endblock %}
 

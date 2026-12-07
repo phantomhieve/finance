@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from . import crypto
 
@@ -263,6 +264,9 @@ class Expense(models.Model):
     gmail_message_id = models.CharField(max_length=64, blank=True)
     email_subject = models.CharField(max_length=255, blank=True)
     statement = models.ForeignKey(CardStatement, on_delete=models.SET_NULL, null=True, blank=True, related_name='added_expenses')
+    manual_subscription = models.ForeignKey(
+        'ManualSubscription', on_delete=models.SET_NULL, null=True, blank=True, related_name='expenses',
+    )
     # Stable identity for imported rows so re-syncs never duplicate them (blank for manual entries).
     dedupe_key = models.CharField(max_length=100, blank=True)
 
@@ -500,3 +504,87 @@ class ExpenseAuditRun(models.Model):
 
     def __str__(self):
         return f"{self.group.name} AI audit at {self.created_at:%Y-%m-%d %H:%M} ({self.anomalies_flagged} flagged)"
+
+
+class ManualSubscription(models.Model):
+    """User-defined recurring offline or household subscriptions (e.g. Maid, Car Cleaning, Maintenance)."""
+
+    FREQUENCY_CHOICES = (
+        ('MONTHLY', 'Monthly'),
+        ('QUARTERLY', 'Quarterly'),
+        ('YEARLY', 'Yearly'),
+    )
+    PAYMENT_MODE_CHOICES = (
+        ('ONLINE', 'Online (UPI / Card / Bank)'),
+        ('CASH', 'Cash / Untracked'),
+    )
+
+    group = models.ForeignKey('tracker.AccountGroup', on_delete=models.CASCADE, related_name='manual_subscriptions')
+    name = models.CharField(max_length=100)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    category = models.ForeignKey(
+        ExpenseCategory, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_subscriptions',
+    )
+    frequency = models.CharField(max_length=12, choices=FREQUENCY_CHOICES, default='MONTHLY')
+    payment_mode = models.CharField(max_length=10, choices=PAYMENT_MODE_CHOICES, default='CASH')
+    match_keyword = models.CharField(
+        max_length=120, blank=True,
+        help_text='Optional VPA, merchant name, or keyword (e.g. sita@okaxis, MyGate) to auto-match online alerts',
+    )
+    auto_log = models.BooleanField(
+        default=False,
+        help_text='For Cash/Untracked subscriptions: automatically log an expense on billing day',
+    )
+    billing_day = models.PositiveSmallIntegerField(default=1)
+    start_date = models.DateField(default=timezone.localdate)
+    end_date = models.DateField(null=True, blank=True)
+    payment_source = models.ForeignKey(
+        PaymentSource, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_subscriptions',
+    )
+    notes = models.CharField(max_length=255, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-is_active', 'name', 'id']
+        indexes = [
+            models.Index(fields=['group', 'is_active'], name='msub_grp_active_idx'),
+        ]
+
+    @property
+    def icon(self) -> str:
+        if self.category and self.category.icon:
+            return self.category.icon
+        return 'event_repeat'
+
+    @property
+    def monthly_equivalent(self) -> Decimal:
+        if self.frequency == 'QUARTERLY':
+            return (self.amount / Decimal('3')).quantize(Decimal('0.01'))
+        if self.frequency == 'YEARLY':
+            return (self.amount / Decimal('12')).quantize(Decimal('0.01'))
+        return self.amount
+
+    def due_in_month(self, year: int, month: int) -> bool:
+        """Return True if this subscription recurs in (year, month)."""
+        if not self.is_active:
+            return False
+        start_ym = (self.start_date.year, self.start_date.month)
+        cur_ym = (year, month)
+        if cur_ym < start_ym:
+            return False
+        if self.end_date and cur_ym > (self.end_date.year, self.end_date.month):
+            return False
+        diff = (year - self.start_date.year) * 12 + (month - self.start_date.month)
+        if self.frequency == 'QUARTERLY':
+            return diff % 3 == 0
+        if self.frequency == 'YEARLY':
+            return diff % 12 == 0
+        return True
+
+    def __str__(self):
+        return f'{self.name} ({self.amount} {self.get_frequency_display()})'

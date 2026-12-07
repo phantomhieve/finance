@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 # Content-based so it keeps working as banks move sender domains (e.g. to *.bank.in).
 GMAIL_QUERY = (
     '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR statement '
-    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR payment OR UPI OR purchase OR withdrawal) '
+    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR "bill for your" OR ebill OR "e-bill" '
+    'OR "postpaid bill" OR "mobile bill" OR "broadband bill" OR payment OR UPI OR purchase OR withdrawal) '
     '"has been debited" "has been credited" "spent on your" "is debited" "is credited"} '
     '-category:social -category:promotions -in:chats'
 )
@@ -209,6 +210,8 @@ def _post_ingest(group, since_date, new_expense_ids=()):
     retry_locked_statements(group)
     retry_failed_statements(group)
     reconcile_refunds(group)
+    from .subscriptions import reconcile_manual_subscriptions
+    reconcile_manual_subscriptions(group, since=since_date)
     ai_categorise_pending(group)
     settled = settle_internal_movements(group, since_date)
     affected = list(

@@ -28,6 +28,7 @@ from .analytics import (
     range_summary,
     shift_month,
     spend_q,
+    subscription_q,
     subscription_summary,
 )
 from .categories import (
@@ -70,6 +71,7 @@ __all__ = [
     "range_summary",
     "monthly_trend",
     "fy_summary",
+    "subscription_q",
     "subscription_summary",
     "available_fys",
     # Categories & Learning

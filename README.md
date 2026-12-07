@@ -8,13 +8,15 @@ A household wealth management, multi-asset portfolio ledger, and automated expen
 
 - **Monthly Savings Tracker (`/`)** — Annual and monthly savings targets, mid-year salary step-ups (`GoalIncrement`), single-month adjustments (`MonthlyGoalAdjustment`), cumulative carry-forward pace tracking, and monthly commentary per Indian FY (April–March).
 - **Automated Household Expense Intelligence (`/expenses/`)** — Automated household spend tracking and reconciliation:
-  - **Multi-Inbox Gmail OAuth 2.0 Sync**: Connects household Gmail accounts (`gmail.readonly`) in parallel to ingest transaction alerts across 30+ Indian banks, credit cards, and UPI apps.
-  - **Encrypted Credit Card Statement Reconciliation (`/expenses/statements/`)**: Unlocks password-protected PDF statements (`pypdf`), extracts line items, and executes a **3-Stage Reconciliation Pipeline** (Deterministic Rule Match → AI Candidate Disambiguation → Auto-Add & Refund Pairing) without double-counting email alerts.
+  - **Multi-Inbox Gmail OAuth 2.0 Sync**: Connects household Gmail accounts (`gmail.readonly`) in parallel to ingest transaction alerts across 30+ Indian banks, credit cards, UPI apps, and recurring telecom/utility e-bills (e.g. Airtel, JioFiber, ACT Fibernet) with automatic bill-vs-receipt deduplication.
+  - **Fast Ledger Triage & Custom Date Ranges (`/expenses/`)**: 1-tap inline category reassignment, multi-select bulk actions (categorise, review, delete), custom `from`/`to` date ranges, amount/date sorting, and PC keyboard shortcuts (`/`, `n`, `Esc`).
+  - **Dedicated Subscriptions & Recurring Bills Hub (`/expenses/subscriptions/`)**: Unified tracker for auto-detected digital/telecom subscriptions and **Manual / Household Subscriptions** (`ManualSubscription` — e.g. Maid, Car Cleaning, Society Maintenance) supporting **Online auto-match** (VPA/keyword linking with zero double-counting) and **Cash / Untracked** mode (1-tap *Log Cash* and optional billing-day auto-logging).
+  - **Encrypted Credit Card Statement Reconciliation (`/expenses/statements/`)**: Unlocks password-protected credit card PDF statements (`pypdf`), extracts line items, and executes a **3-Stage Reconciliation Pipeline** (Deterministic Rule Match → AI Candidate Disambiguation → Auto-Add & Refund Pairing) without double-counting email alerts or ingesting non-card bank e-statements.
   - **Dual-Leg Transfer & Bill Settlement**: Pairs bank account debits (`Leg 1`) against credit card bill credits (`Leg 2`) or statement payments (`settle_internal_movements` & `_collapse_transfer_legs`), excluding internal movements from spend totals and rendering a single unified `Bank → Card` ledger row.
   - **Credit Card EMI & Loan Tracker**: Detects active EMIs from statement narrations, tracks installment progress (`emi_installment_num / emi_total_installments`), separates Principal vs. Interest components, and propagates tenure metadata across billing cycles.
   - **Net Spend & Refund Accounting**: Nets partial/full refunds (`refunded_amount`, `refund_of` links, and standalone credit reversals) to report true household burn.
-  - **Annual FY Spend Review & Subscription Matrix (`/expenses/year/`)**: Full April–March analytical matrix with Fixed vs. Discretionary split, YoY pace comparisons, category 12-month sparklines, a **12-Month Recurring Subscription Cadence Matrix**, and **AI Forensic Anomaly Auditing** (`ExpenseAuditRun`).
-  - **Self-Learning Categorization & Control Center (`/expenses/settings/`)**: 4-tier categorization waterfall (`Household MerchantRule` → `Global BrandKnowledge / KeywordKnowledge` → `Channel Heuristics` → `AI Batch Categorizer`) with one-click retrospective re-filing.
+  - **Annual FY Spend Review (`/expenses/year/`)**: Full April–March analytical matrix with Fixed vs. Discretionary split, YoY pace comparisons, category 12-month sparklines, a **12-Month Recurring Subscription Cadence Matrix**, and **AI Forensic Anomaly Auditing** (`ExpenseAuditRun`).
+  - **Self-Learning Categorization & Control Center (`/expenses/settings/`)**: 4-tier categorization waterfall (`Household MerchantRule` → `Global BrandKnowledge / KeywordKnowledge` → `Channel Heuristics` → `AI Batch Categorizer`) with inline rule editing, duplicate card/account merging, and one-click retrospective re-filing.
 - **HRA & Rent Tracker (`/hra/`)** — Tracks rent paid, landlord receipts, maintenance deductions, and balance reconciliations with dedicated landlord read-only views.
 - **Multi-Asset Portfolio Tracker (`/portfolio/`)** — Consolidated household net-worth and 11-asset-class ledger:
   - **Equities & Mutual Funds**: Multi-account Zerodha holdings (Direct Stocks, Index Funds, Active MFs) synced from Google Sheets with consolidated blotter views.
@@ -187,7 +189,7 @@ codegraph sync
 
 | Command | App | Description |
 | :--- | :--- | :--- |
-| `sync_expenses [--email X] [--days N]` | `expenses` | Syncs bank/card alerts & PDF statements from Gmail, runs categorization, and settles internal transfers |
+| `sync_expenses [--email X] [--budget N]` | `expenses` | Syncs bank/card alerts, utility e-bills & PDF statements from Gmail, reconciles subscriptions, auto-logs due cash subscriptions, runs categorization, and settles internal transfers |
 | `ai_categorize_day` | `expenses` | Categorizes yesterday's uncategorized expenses via the AI Gateway |
 | `backfill_statements [--since YYYY-MM]` | `expenses` | Backfills historical credit card PDF statements from Gmail with 3-stage reconciliation |
 | `expense_reminders` | `expenses` | Dispatches credit card bill due-date reminder emails (5-day, 1-day, and due-day alerts) |
@@ -256,19 +258,20 @@ finance/
 │   └── views.py             # Master & Child (is_baby) views, asset detail views, WebAuthn & _vault_gate
 ├── expenses/                # Automated Household Expense Intelligence
 │   ├── ai/                  # Categorization, receipt/statement extraction, matching & anomaly prompts/runners
-│   ├── analytics.py         # Net spend math, month_summary, fy_summary, subscription_summary
+│   ├── views/               # Modular views package (_common, ledger, subscriptions, settings, statements)
+│   ├── analytics.py         # Net spend math, month_summary, range_summary, fy_summary, subscription_summary
 │   ├── anomaly.py           # Forensic FY spend anomaly engine
 │   ├── categories.py        # 4-tier categorization waterfall & retrospective learning
 │   ├── crypto.py            # Fernet encryption at rest (EXPENSES_ENCRYPTION_KEY)
 │   ├── emi.py               # Credit card EMI narration detection & tenure propagation
 │   ├── gmail.py             # Gmail OAuth 2.0 client & thread-safe token refresh
 │   ├── ingestion.py         # Merchant normalization, PaymentSource resolution & dual-leg settlement
-│   ├── models.py            # Expense, ExpenseCategory, PaymentSource, GmailAccount, CardStatement, StatementLine
-│   ├── parsing.py           # Parsers for 30+ Indian banks, credit cards & UPI alerts
+│   ├── models.py            # Expense, ExpenseCategory, PaymentSource, GmailAccount, CardStatement, StatementLine, ManualSubscription
+│   ├── parsing.py           # Parsers for 30+ Indian banks, credit cards, UPI alerts & telecom/utility e-bills
 │   ├── services.py          # Domain service facade
 │   ├── statements.py        # Encrypted PDF reader & 3-stage statement reconciler
-│   ├── sync.py              # Parallel multi-inbox Gmail synchronization
-│   └── views.py             # Monthly workbench, FY matrix, Statement reconciler & Settings control center
+│   ├── subscriptions.py     # ManualSubscription online auto-matching, 1-click linking & cash auto-log engine
+│   └── sync.py              # Parallel multi-inbox Gmail synchronization
 ├── jewellery/               # Physical Precious Metals & Ornament Vault
 │   ├── models.py            # JewelleryItem, purity fineness factors & media cleanup
 │   ├── utils.py             # HEIC/HEIF conversion & cached WebP thumbnail generator

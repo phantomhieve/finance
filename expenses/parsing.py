@@ -97,6 +97,10 @@ _INSTITUTIONS: list[tuple[str, str]] = [
     ('idfc first', 'IDFC First Bank'),
     ('aubank', 'AU Bank'),
     ('federalbank', 'Federal Bank'),
+    ('federal.bank.in', 'Federal Bank'),
+    ('federal bank', 'Federal Bank'),
+    ('suryodaybank', 'Suryoday Bank'),
+    ('suryoday bank', 'Suryoday Bank'),
     ('rblbank', 'RBL Bank'),
     ('hsbc', 'HSBC'),
     ('sc.com', 'Standard Chartered'),
@@ -113,7 +117,8 @@ _INSTITUTIONS: list[tuple[str, str]] = [
     ('jupiter', 'Jupiter'),
     ('fi.money', 'Fi'),
     ('cred.club', 'CRED'),
-    ('cred', 'CRED'),
+    ('cred club', 'CRED'),
+    ('cred pay', 'CRED'),
     ('tataneu', 'Tata Neu'),
     ('postpe', 'PostPe'),
     ('navi', 'Navi'),
@@ -225,10 +230,85 @@ _CARD_PAYMENT = re.compile(
 )
 
 
+_NON_CARD_STMT_RE = re.compile(
+    r'\b(savings\s+(?:bank\s+)?account|current\s+account|consolidated\s+statement|bank\s+account\s+statement'
+    r'|e-?statement\s+of\s+(?:your\s+)?account|suryoday|demat|cas\s+statement|nsdl|cdsl|mutual\s+fund'
+    r'|mobile\s+bill|postpaid\s+bill|broadband\s+bill|electricity\s+bill|gas\s+bill|water\s+bill)\b',
+    re.I,
+)
+_CARD_ONLY_RE = re.compile(
+    r'\b(credit\s*card|sbi\s*card|bob\s*card|onecard|regalia|infinia|millennia|rupay\s+credit'
+    r'|total\s+(?:amount\s+)?dues?|min(?:imum)?\.?\s+(?:amount\s+)?dues?|credit\s+limit)\b',
+    re.I,
+)
+
+# Utility / telecom recurring bill emails (e.g. ebill@airtel.com "Bill for your Airtel Mobile ... - December'26")
+_UTILITY_BILLERS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r'airtel\s+black', re.I), 'Airtel Black'),
+    (re.compile(r'airtel\s+(?:xstream|broadband|fiber|fibre)', re.I), 'Airtel Broadband'),
+    (re.compile(r'airtel\s+(?:mobile|postpaid)|ebill@airtel\.com|\bairtel\b', re.I), 'Airtel'),
+    (re.compile(r'jio\s*fiber|jiofiber', re.I), 'JioFiber'),
+    (re.compile(r'\bjio\s+(?:postpaid|mobile|bill)\b|@jio\.com', re.I), 'Jio'),
+    (re.compile(r'act\s*fibernet|actcorp', re.I), 'ACT Fibernet'),
+    (re.compile(r'tata\s*play|tatasky', re.I), 'Tata Play'),
+    (re.compile(r'\bvi\s+(?:postpaid|mobile|bill)\b|vodafone\s*idea|myvi\.in', re.I), 'Vi'),
+    (re.compile(r'\bhathway\b', re.I), 'Hathway'),
+    (re.compile(r'\bspectranet\b', re.I), 'Spectranet'),
+    (re.compile(r'\bbescom\b', re.I), 'BESCOM'),
+    (re.compile(r'tata\s+power', re.I), 'Tata Power'),
+    (re.compile(r'adani\s+electricity', re.I), 'Adani Electricity'),
+    (re.compile(r'mahanagar\s+gas', re.I), 'Mahanagar Gas'),
+]
+_UTILITY_BILL_SUBJECT_RE = re.compile(
+    r'\b(?:bill\s+for\s+your|e-?bill|postpaid\s+bill|mobile\s+bill|broadband\s+bill'
+    r'|fiber\s+bill|fibre\s+bill|electricity\s+bill|gas\s+bill|water\s+bill|dth\s+bill'
+    r'|payment\s+receipt)\b',
+    re.I,
+)
+_HARD_NOISE_RE = re.compile(
+    r'\b(otp|one[\s-]?time\s+password|verification\s+code|do\s+not\s+share\s+(?:this|the)\s+(?:otp|code)'
+    r'|pre-?approved|limited\s+period|apply\s+now|avail\s+now|exclusive\s+offer|win\s+(?:up\s+to|a)'
+    r'|has\s+been\s+declined|was\s+declined|transaction\s+(?:has\s+)?failed'
+    r'|could\s+not\s+be\s+processed|insufficient\s+(?:funds|balance)|payment\s+failed|unsuccessful)\b',
+    re.I,
+)
+
+
+def detect_utility_biller(sender: str | None, subject: str | None) -> str:
+    """Identify a known Indian telecom/utility biller from sender or subject."""
+    combined = f'{sender or ""}\n{subject or ""}'
+    for rx, label in _UTILITY_BILLERS:
+        if rx.search(combined):
+            return label
+    return ''
+
+
+def is_utility_bill_email(sender: str | None, subject: str | None, body: str | None) -> bool:
+    """Return True for genuine recurring telecom/utility bill emails like ebill@airtel.com."""
+    biller = detect_utility_biller(sender, subject)
+    if not biller:
+        return False
+    subj = subject or ''
+    sender_l = (sender or '').lower()
+    if 'ebill@' in sender_l or _UTILITY_BILL_SUBJECT_RE.search(subj):
+        return True
+    return bool(re.search(r'\bbill\b', subj, re.I) and re.search(r'\bdue\s+(?:on|by|date)\b', body or '', re.I))
+
+
 def classify(sender: str | None, subject: str | None, body: str | None) -> str:
     """Return one of TXN, STATEMENT, CARD_PAYMENT, IGNORED for an email."""
     text = f'{subject}\n{body}'
+    if is_utility_bill_email(sender, subject, body):
+        if _HARD_NOISE_RE.search(text):
+            return 'IGNORED'
+        if _AMOUNT_RE.search(text) or _FOREIGN_AMOUNT_RE.search(text) or _AMOUNT_SUFFIX_RE.search(text):
+            return 'TXN'
+        return 'IGNORED'
     if _STATEMENT_SUBJECT.search(subject or '') and _STATEMENT_BODY.search(body or ''):
+        if _NON_CARD_STMT_RE.search(text) and not _CARD_ONLY_RE.search(text):
+            return 'IGNORED'
+        if not _CARD_STATEMENT_WORDS.search(text):
+            return 'IGNORED'
         return 'STATEMENT'
     if _CARD_PAYMENT.search(text):
         return 'CARD_PAYMENT'
@@ -242,7 +322,8 @@ def classify(sender: str | None, subject: str | None, body: str | None) -> str:
 
 
 _CARD_STATEMENT_WORDS = re.compile(
-    r'credit\s*card|sbi\s*card|bob\s*card|onecard|card\s+(?:ending|no\.?|number|statement|bill)'
+    r'credit\s*card|sbi\s*card|bob\s*card|onecard|regalia|infinia|millennia|rupay\s+credit'
+    r'|card\s+(?:ending|no\.?|number|statement|bill)'
     r'|total\s+(?:amount\s+)?dues?|min(?:imum)?\.?\s+(?:amount\s+)?dues?|payment\s+due\s+date|credit\s+limit',
     re.I,
 )
@@ -250,10 +331,15 @@ _CARD_STATEMENT_WORDS = re.compile(
 
 def looks_like_card_statement(subject: str | None, body: str | None, has_pdf: bool) -> bool:
     """A credit-card statement email whose totals live only in the attached PDF."""
+    if is_utility_bill_email('', subject, body):
+        return False
+    full = f'{subject}\n{body}'
+    if _NON_CARD_STMT_RE.search(full) and not _CARD_ONLY_RE.search(full):
+        return False
     return bool(
         has_pdf
         and _STATEMENT_SUBJECT.search(subject or '')
-        and _CARD_STATEMENT_WORDS.search(f'{subject}\n{body}')
+        and _CARD_STATEMENT_WORDS.search(full)
     )
 
 
@@ -469,7 +555,8 @@ _MERCHANT_PATTERNS = [
 
 _BAD_MERCHANT = re.compile(
     r'^(your\b|the\b|a/c|ac\b|account|card\b|credit\b|debit\b|bank\b|hdfc|icici|sbi\b|axis|kotak|customer'
-    r'|xx|on\s|rs\b|inr\b|\d)',
+    r'|xx|on\s|rs\b|inr\b|\d|every\s+step\b|all\s+times\b|any\s+time\b|your\s+end\b|the\s+earliest\b'
+    r'|no\s+extra\b|zero\s+cost\b|least\b|once\b|selected\b|participating\b)',
     re.I,
 )
 
@@ -542,11 +629,19 @@ _MERCHANT_NOISE = re.compile(
 )
 
 
+_MASKED_VPA_RE = re.compile(r'^(?:vpa\s+)?[*xX]+([a-z0-9._\-]{2,}@[a-z0-9._\-]{2,})$', re.I)
+
+
 def normalize_merchant(raw: str | None) -> tuple[str, str]:
     """Return (display_name, merchant_key). The key is stable across alert formats for learning."""
     s = (raw or '').strip()
     if not s:
         return '', ''
+    masked_vpa = _MASKED_VPA_RE.match(s)
+    if masked_vpa:
+        handle = masked_vpa.group(1).lower()
+        key = re.sub(r'[^A-Z0-9]', '', handle.upper())[:60]
+        return f'UPI · {handle}', key
     if '@' in s and ' ' not in s.strip():
         s = _VPA_NOISE.sub('', s.split('@')[0])
         s = re.sub(r'[._\-]+', ' ', s)
@@ -946,13 +1041,20 @@ def parse_transaction(
         return None
 
     # 2. Merchant extraction & normalization
-    merchant_text, merchant_raw = parse_merchant(text)
-    if not merchant_text:
-        merchant_text, merchant_raw = parse_merchant(subject or '')
+    utility_biller = detect_utility_biller(sender, subject)
+    is_util_bill = is_utility_bill_email(sender, subject, text)
+    if is_util_bill and utility_biller:
+        merchant_text, merchant_raw = utility_biller, utility_biller
+    else:
+        merchant_text, merchant_raw = parse_merchant(text)
+        if not merchant_text:
+            merchant_text, merchant_raw = parse_merchant(subject or '')
+        if not merchant_text and utility_biller:
+            merchant_text, merchant_raw = utility_biller, utility_biller
     display, key = normalize_merchant(merchant_text)
 
     # 3. Instrument, channel & details
-    direction = _direction(full)
+    direction = 'DEBIT' if is_util_bill else _direction(full)
     instrument = parse_instrument(full)
     emi = parse_emi_details(
         full,
@@ -963,10 +1065,12 @@ def parse_transaction(
     if emi['is_emi'] and emi['merchant'] and not display:
         display = emi['merchant']
 
+    txn_date = received_date if is_util_bill and received_date else (parse_date(text, received_date) or received_date or datetime.date.today())
+
     return ParsedTransaction(
         amount=amount,
         direction=direction,
-        txn_date=parse_date(text, received_date) or received_date or datetime.date.today(),
+        txn_date=txn_date,
         txn_time=parse_time(text),
         merchant=display,
         merchant_raw=merchant_raw,

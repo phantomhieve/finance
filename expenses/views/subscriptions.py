@@ -1,0 +1,144 @@
+"""Dedicated Subscriptions hub and ManualSubscription CRUD, logging, linking, and toggling views."""
+from __future__ import annotations
+
+import datetime
+
+from django.contrib import messages
+from django.shortcuts import get_object_or_404, render
+from django.utils import timezone
+from django.views.decorators.http import require_POST
+
+from pftracker.utils import fy_start_year, safe_redirect
+from tracker.services import parse_fy_param
+
+from ..forms import ManualSubscriptionForm
+from ..models import ManualSubscription, PaymentSource
+from ..services import available_fys, ensure_default_categories, fy_summary
+from ..subscriptions import (
+    link_expense_to_subscription,
+    log_manual_subscription_expense,
+    reconcile_manual_subscriptions,
+)
+from ._common import (
+    _expenses,
+    _form_errors,
+    _group,
+    _hides_investments,
+    _manual_subs_payload,
+    _parse_month,
+    _require_expenses,
+    _visible_categories,
+    _visible_subscriptions,
+)
+
+
+@_require_expenses
+def expenses_subscriptions(request):
+    """Dedicated Subscriptions & Recurring Bills hub (manual/offline + auto-detected digital/telecom)."""
+    group = _group(request)
+    hide_inv = _hides_investments(request)
+    today = timezone.localdate()
+    current = fy_start_year(today)
+    fy_start = parse_fy_param(request.GET.get('fy'), current)
+    ensure_default_categories(group)
+    summary = fy_summary(group, fy_start, today=today, hide_investments=hide_inv)
+    subs = summary['subscriptions']
+    manual_subs = subs.get('manual_subscriptions', [])
+    return render(request, 'expenses/subscriptions.html', {
+        'summary': summary,
+        'subs': subs,
+        'fy_start': fy_start,
+        'fy_options': available_fys(group, hide_investments=hide_inv),
+        'today': today,
+        'categories': list(_visible_categories(request, kind='SPEND')),
+        'payment_sources': PaymentSource.objects.filter(group=group),
+        'manual_subs': manual_subs,
+        'manual_subs_payload': _manual_subs_payload(manual_subs),
+    })
+
+
+@_require_expenses
+@require_POST
+def subscription_save(request, pk=None):
+    group = _group(request)
+    hide_inv = _hides_investments(request)
+    instance = get_object_or_404(_visible_subscriptions(request), pk=pk) if pk else ManualSubscription(group=group, created_by=request.user)
+    form = ManualSubscriptionForm(request.POST, instance=instance, group=group, hide_investments=hide_inv)
+    if form.is_valid():
+        sub = form.save(commit=False)
+        sub.group = group
+        if not sub.start_date:
+            sub.start_date = timezone.localdate()
+        if sub.payment_mode != 'CASH':
+            sub.auto_log = False
+        if pk is None:
+            sub.is_active = True
+            sub.created_by = request.user
+        sub.save()
+        extra_msg = ''
+        if sub.payment_mode == 'ONLINE' and sub.match_keyword and sub.is_active:
+            matched = reconcile_manual_subscriptions(group, since=sub.start_date)
+            if matched:
+                extra_msg = f' Auto-linked {matched} matching online transaction{"s" if matched != 1 else ""}.'
+        elif pk is None and sub.payment_mode == 'CASH' and form.cleaned_data.get('log_current_month') and sub.is_active:
+            today = timezone.localdate()
+            if sub.due_in_month(today.year, today.month):
+                _, created = log_manual_subscription_expense(sub, request.user, today.year, today.month)
+                if created:
+                    extra_msg = f' Logged ₹{sub.amount:,.0f} into {today.strftime("%B")} expenses.'
+        messages.success(request, f'Saved subscription "{sub.name}".{extra_msg}')
+    else:
+        messages.error(request, 'Could not save subscription — ' + _form_errors(form))
+    return safe_redirect(request, 'expenses_subscriptions')
+
+
+@_require_expenses
+@require_POST
+def subscription_log(request, pk):
+    sub = get_object_or_404(_visible_subscriptions(request), pk=pk)
+    today = timezone.localdate()
+    year, month = _parse_month(request.POST.get('m'), today)
+    _, created = log_manual_subscription_expense(sub, request.user, year, month)
+    mo_lbl = datetime.date(year, month, 1).strftime('%B %Y')
+    if created:
+        messages.success(request, f'Logged "{sub.name}" (₹{sub.amount:,.0f}) into {mo_lbl} expenses.')
+    else:
+        messages.info(request, f'"{sub.name}" is already tracked for {mo_lbl}.')
+    return safe_redirect(request, 'expenses_subscriptions')
+
+
+@_require_expenses
+@require_POST
+def subscription_link(request, pk):
+    """Link an existing online/statement Expense to a ManualSubscription (zero double-counting)."""
+    sub = get_object_or_404(_visible_subscriptions(request), pk=pk)
+    exp_raw = (request.POST.get('expense_id') or '').strip()
+    if not exp_raw.isdigit():
+        messages.error(request, 'Choose a valid transaction to link.')
+        return safe_redirect(request, 'expenses_subscriptions')
+    expense = get_object_or_404(_expenses(request), pk=int(exp_raw), is_deleted=False, direction='DEBIT')
+    learn_kw = request.POST.get('learn_keyword') in ('1', 'true', 'on', 'yes')
+    link_expense_to_subscription(sub, expense, learn_keyword=learn_kw)
+    extra = f' Saved "{sub.match_keyword}" to auto-match future months.' if (learn_kw and sub.match_keyword) else ''
+    messages.success(request, f'Linked {expense.merchant} (₹{expense.amount:,.0f}) to "{sub.name}".{extra}')
+    return safe_redirect(request, 'expenses_subscriptions')
+
+
+@_require_expenses
+@require_POST
+def subscription_toggle(request, pk):
+    sub = get_object_or_404(_visible_subscriptions(request), pk=pk)
+    sub.is_active = not sub.is_active
+    sub.save(update_fields=['is_active', 'updated_at'])
+    messages.success(request, f'{"Resumed" if sub.is_active else "Paused"} subscription "{sub.name}".')
+    return safe_redirect(request, 'expenses_subscriptions')
+
+
+@_require_expenses
+@require_POST
+def subscription_delete(request, pk):
+    sub = get_object_or_404(_visible_subscriptions(request), pk=pk)
+    name = sub.name
+    sub.delete()
+    messages.success(request, f'Deleted subscription "{name}". Already-logged ledger expenses were kept.')
+    return safe_redirect(request, 'expenses_subscriptions')

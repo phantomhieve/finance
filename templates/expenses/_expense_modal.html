@@ -22,7 +22,7 @@
         <span class="material-symbols-outlined text-base text-amber-400 shrink-0 mt-0.5">flag</span>
         <div class="flex-1 min-w-0">
           <p class="font-bold mb-0.5 text-amber-300">Audited: Unusual Transaction</p>
-          <ul id="expFlagReasons" class="list-disc pl-4 opacity-85 space-y-0.5 text-[11px]"></ul>
+          <ul id="expFlagReasons" class="list-disc pl-4 opacity-85 space-y-0.5 text-xs"></ul>
         </div>
         <button type="submit" form="expReviewForm" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 border-amber-400/35 text-amber-300 hover:bg-amber-400/15 shrink-0 font-semibold cursor-pointer" id="expReviewBtn">Looks fine</button>
       </div>
@@ -32,7 +32,7 @@
         <span class="material-symbols-outlined text-base text-emerald-400 shrink-0">replay</span>
         <div class="flex-1 min-w-0">
           <span class="font-bold">Refunded / Reversal</span>
-          <p id="expRefundDetail" class="text-[11px] opacity-80 mt-0.5 tabular-nums"></p>
+          <p id="expRefundDetail" class="text-xs opacity-80 mt-0.5 tabular-nums"></p>
         </div>
       </div>
 
@@ -42,7 +42,7 @@
           <span class="material-symbols-outlined text-base text-purple-400 shrink-0">event_repeat</span>
           <div class="min-w-0">
             <span class="font-bold text-purple-300">Credit Card EMI</span>
-            <p id="expEmiDetail" class="text-[11px] opacity-80 truncate mt-0.5 tabular-nums"></p>
+            <p id="expEmiDetail" class="text-xs opacity-80 truncate mt-0.5 tabular-nums"></p>
           </div>
         </div>
         <button type="button" id="expRemoveEmiBtn" class="btn btn-ghost btn-sm !min-h-11 lg:!min-h-8 px-2.5 text-error/85 hover:text-error gap-1 shrink-0 cursor-pointer text-xs" onclick="Expenses.toggleEmi(false)" title="Mark this transaction as not an EMI">

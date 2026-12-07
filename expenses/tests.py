@@ -2718,6 +2718,644 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         svc_names = [s['name'] for s in subs['services']]
         self.assertIn('Google Workspace', svc_names)
 
+    def test_parsing_rejects_savings_statements_and_boilerplate_merchants(self):
+        from . import parsing
+
+        # 1. Institution detection: "credited" / "credit" in Federal Bank email must not match CRED
+        self.assertEqual(
+            parsing.detect_institution('alerts@federal.bank.in', 'Your Account has been credited'),
+            'Federal Bank',
+        )
+        self.assertEqual(
+            parsing.detect_institution('estatement@suryodaybank.com', 'Monthly E-Statement'),
+            'Suryoday Bank',
+        )
+        self.assertEqual(
+            parsing.detect_institution('alerts@cred.club', 'CRED pay confirmation'),
+            'CRED',
+        )
+
+        # 2. Savings / bank account e-statements without credit-card signals are ignored
+        self.assertEqual(
+            parsing.classify(
+                'estatement@suryodaybank.com',
+                'Monthly Account E-Statement for your Savings Account',
+                'Please find attached your monthly savings account statement.',
+            ),
+            'IGNORED',
+        )
+        self.assertFalse(
+            parsing.looks_like_card_statement(
+                'Consolidated Account Statement for your Savings Account',
+                'Your Federal Bank savings account e-statement is attached. Total credited Rs 10,000.',
+                has_pdf=True,
+            ),
+        )
+        # Genuine credit card statement still classifies as STATEMENT
+        self.assertEqual(
+            parsing.classify(
+                'statements@hdfcbank.net',
+                'Your HDFC Bank Credit Card Statement - Nov 2026',
+                'Total Amount Due Rs. 24,500.00 Minimum Amount Due Rs. 1,225.00 Payment Due Date 15 Dec 2026',
+            ),
+            'STATEMENT',
+        )
+
+        # 3. Email footer boilerplate ("at every step", "at all times") is rejected as merchant
+        body_footer = (
+            'Dear Customer, Rs. 500.00 has been debited from account **1234 on 01-12-26. '
+            'We are committed to protecting you at every step.'
+        )
+        self.assertEqual(parsing.parse_merchant(body_footer), ('', ''))
+        body_refund_footer = (
+            'Your refund of Rs. 299.00 has been processed. '
+            'Keep your account safe at all times.'
+        )
+        self.assertEqual(parsing.parse_merchant(body_refund_footer), ('', ''))
+
+        # 4. Masked VPAs keep distinct readable handles instead of collapsing into 'Vpa @' / 'VPA'
+        disp1, key1 = parsing.normalize_merchant('VPA **********ika2@okaxis')
+        disp2, key2 = parsing.normalize_merchant('VPA **********singh@okhdfcbank')
+        self.assertEqual(disp1, 'UPI · ika2@okaxis')
+        self.assertEqual(disp2, 'UPI · singh@okhdfcbank')
+        self.assertNotEqual(key1, key2)
+        self.assertNotEqual(key1, 'VPA')
+
+    def test_quick_category_ajax_and_rbac(self):
+        from .models import MerchantRule
+        from tracker.models import AccountGroup
+
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        sub_cat = ExpenseCategory.objects.get(group=self.group, name='Subscriptions')
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+
+        e1 = Expense.objects.create(
+            group=self.group, amount=Decimal('499.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Notion Labs',
+            merchant_key='NOTIONLABS', category=None, category_source='NONE',
+        )
+        e2 = Expense.objects.create(
+            group=self.group, amount=Decimal('499.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 11, 5), merchant='Notion Labs',
+            merchant_key='NOTIONLABS', category=None, category_source='NONE',
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': str(sub_cat.pk), 'remember': '1'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['category']['name'], 'Subscriptions')
+        self.assertEqual(body['learned_count'], 1)
+        e1.refresh_from_db()
+        e2.refresh_from_db()
+        self.assertEqual(e1.category, sub_cat)
+        self.assertEqual(e2.category, sub_cat)
+        self.assertTrue(MerchantRule.objects.filter(group=self.group, merchant_key='NOTIONLABS', category=sub_cat, source='USER').exists())
+
+        # Clear category cleanly
+        resp_clr = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': ''},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_clr.status_code, 200)
+        self.assertIsNone(resp_clr.json()['category'])
+        e1.refresh_from_db()
+        self.assertIsNone(e1.category)
+
+        # RBAC: non-portfolio user cannot assign Investments or touch an Investments expense
+        spouse = User.objects.create_user(
+            username='spouse_quickcat', password='x', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(spouse)
+        resp_inv = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': str(inv_cat.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_inv.status_code, 404)
+        # Normal category works for spouse
+        resp_ok = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': str(food_cat.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+
+        # Cross-household isolation
+        other_group = AccountGroup.objects.create(name='Other Household QuickCat')
+        outsider = User.objects.create_user(username='outsider_qc', password='x', group=other_group, user_type='PRIMARY')
+        self.client.force_login(outsider)
+        resp_cross = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': str(food_cat.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_cross.status_code, 404)
+
+    def test_bulk_actions_and_sort_modes(self):
+        from tracker.models import AccountGroup
+
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+
+        e_manual = Expense.objects.create(
+            group=self.group, amount=Decimal('150.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 2), merchant='Chai Point',
+            source='MANUAL', is_flagged=True, flag_reviewed=False,
+        )
+        e_email = Expense.objects.create(
+            group=self.group, amount=Decimal('3200.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 1), merchant='Big Dinner',
+            source='EMAIL', is_flagged=True, flag_reviewed=False,
+        )
+        other_group = AccountGroup.objects.create(name='Other Household Bulk')
+        e_other = Expense.objects.create(
+            group=other_group, amount=Decimal('999.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 2), merchant='Foreign Txn', source='MANUAL',
+        )
+
+        self.client.force_login(self.user)
+
+        # Sort highest first / lowest first / invalid fallback
+        resp_desc = self.client.get(reverse('expenses_home') + '?m=2026-12&sort=amount_desc')
+        self.assertEqual(resp_desc.status_code, 200)
+        items_desc = [e for d in resp_desc.context['days'] for e in d['items']]
+        self.assertEqual([e.pk for e in items_desc[:2]], [e_email.pk, e_manual.pk])
+        self.assertContains(resp_desc, 'Highest amount first')
+
+        resp_asc = self.client.get(reverse('expenses_home') + '?m=2026-12&sort=amount_asc')
+        items_asc = [e for d in resp_asc.context['days'] for e in d['items']]
+        self.assertEqual([e.pk for e in items_asc[:2]], [e_manual.pk, e_email.pk])
+
+        resp_bad = self.client.get(reverse('expenses_home'), {'m': '2026-12', 'sort': '<script>'})
+        self.assertEqual(resp_bad.context['f_sort'], 'date')
+
+        # Bulk categorise (must ignore e_other from other_group)
+        resp_cat = self.client.post(reverse('expense_bulk_action'), {
+            'action': 'categorise',
+            'category': str(food_cat.pk),
+            'ids': f'{e_manual.pk},{e_email.pk},{e_other.pk}',
+        })
+        self.assertEqual(resp_cat.status_code, 302)
+        e_manual.refresh_from_db()
+        e_email.refresh_from_db()
+        e_other.refresh_from_db()
+        self.assertEqual(e_manual.category, food_cat)
+        self.assertEqual(e_email.category, food_cat)
+        self.assertIsNone(e_other.category)
+
+        # Bulk review
+        self.client.post(reverse('expense_bulk_action'), {
+            'action': 'review',
+            'ids': f'{e_manual.pk},{e_email.pk}',
+        })
+        e_manual.refresh_from_db()
+        e_email.refresh_from_db()
+        self.assertTrue(e_manual.flag_reviewed)
+        self.assertTrue(e_email.flag_reviewed)
+
+        # RBAC: non-portfolio user blocked from bulk-moving to Investments
+        spouse = User.objects.create_user(
+            username='spouse_bulk', password='x', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(spouse)
+        resp_rbac = self.client.post(reverse('expense_bulk_action'), {
+            'action': 'categorise',
+            'category': str(inv_cat.pk),
+            'ids': str(e_manual.pk),
+        })
+        self.assertEqual(resp_rbac.status_code, 404)
+
+        # Bulk delete: manual hard-deleted, email soft-deleted, foreign untouched
+        self.client.force_login(self.user)
+        self.client.post(reverse('expense_bulk_action'), {
+            'action': 'delete',
+            'ids': f'{e_manual.pk},{e_email.pk},{e_other.pk}',
+        })
+        self.assertFalse(Expense.objects.filter(pk=e_manual.pk).exists())
+        e_email.refresh_from_db()
+        self.assertTrue(e_email.is_deleted)
+        self.assertTrue(Expense.objects.filter(pk=e_other.pk, is_deleted=False).exists())
+
+    def test_statement_dismiss_source_merge_delete_and_rule_edit(self):
+        from .models import CardStatement, MerchantRule, PaymentSource, StatementLine
+        from tracker.models import AccountGroup
+
+        self.client.force_login(self.user)
+
+        # 1. Statement dismiss: allowed for FAILED/NEEDS_PASSWORD/DUPLICATE, blocked for PARSED with lines
+        card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='1383',
+        )
+        st_failed = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='FAILED',
+        )
+        st_dup = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='DUPLICATE',
+        )
+        st_parsed = CardStatement.objects.create(
+            group=self.group, payment_source=card, status='PARSED',
+        )
+        StatementLine.objects.create(
+            statement=st_parsed, txn_date=datetime.date(2026, 12, 1),
+            description='TEST LINE', amount=Decimal('100.00'),
+        )
+
+        resp_list = self.client.get(reverse('expenses_statements'))
+        self.assertEqual(resp_list.status_code, 200)
+        self.assertEqual(resp_list.context['duplicate_count'], 1)
+        self.assertEqual(resp_list.context['active_statements_count'], 2)
+
+        self.client.post(reverse('expenses_statement_delete', args=[st_failed.pk]))
+        self.assertFalse(CardStatement.objects.filter(pk=st_failed.pk).exists())
+        self.client.post(reverse('expenses_statement_delete', args=[st_dup.pk]))
+        self.assertFalse(CardStatement.objects.filter(pk=st_dup.pk).exists())
+
+        # Parsed statement with lines is preserved
+        self.client.post(reverse('expenses_statement_delete', args=[st_parsed.pk]))
+        self.assertTrue(CardStatement.objects.filter(pk=st_parsed.pk).exists())
+
+        # 2. PaymentSource delete (unused only) and atomic merge (same household only)
+        unused_src = PaymentSource.objects.create(group=self.group, kind='BANK_ACCOUNT', institution='Test Bank', nickname='Unused Shell')
+        dup_src = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='', last4='2555', nickname='Dup HDFC')
+        dup_src.statement_password = 'secret-pdf-password'
+        dup_src.save()
+        target_src = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='2555', nickname='Main HDFC')
+        exp_on_dup = Expense.objects.create(
+            group=self.group, amount=Decimal('500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 3), merchant='Swiggy', payment_source=dup_src,
+        )
+        st_on_dup = CardStatement.objects.create(
+            group=self.group, payment_source=dup_src, status='BODY_ONLY',
+        )
+
+        # Cannot delete source with linked expenses/statements
+        self.client.post(reverse('expenses_source_delete', args=[dup_src.pk]))
+        self.assertTrue(PaymentSource.objects.filter(pk=dup_src.pk).exists())
+
+        # Can delete truly unused source
+        self.client.post(reverse('expenses_source_delete', args=[unused_src.pk]))
+        self.assertFalse(PaymentSource.objects.filter(pk=unused_src.pk).exists())
+
+        # Cross-household merge blocked
+        other_group = AccountGroup.objects.create(name='Other Household Merge')
+        foreign_src = PaymentSource.objects.create(group=other_group, kind='CREDIT_CARD', institution='Axis', last4='9999')
+        resp_bad_merge = self.client.post(reverse('expenses_source_merge', args=[dup_src.pk]), {'target_id': str(foreign_src.pk)})
+        self.assertEqual(resp_bad_merge.status_code, 404)
+
+        # Valid atomic merge moves expenses, statements, and password
+        self.client.post(reverse('expenses_source_merge', args=[dup_src.pk]), {'target_id': str(target_src.pk)})
+        self.assertFalse(PaymentSource.objects.filter(pk=dup_src.pk).exists())
+        exp_on_dup.refresh_from_db()
+        st_on_dup.refresh_from_db()
+        target_src.refresh_from_db()
+        self.assertEqual(exp_on_dup.payment_source, target_src)
+        self.assertEqual(st_on_dup.payment_source, target_src)
+        self.assertEqual(target_src.statement_password, 'secret-pdf-password')
+
+        # 3. Rule inline edit + apply_past + RBAC
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        travel_cat = ExpenseCategory.objects.get(group=self.group, name='Travel')
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+        rule = MerchantRule.objects.create(
+            group=self.group, merchant_key='UBERINDIA', merchant_label='Uber India',
+            category=food_cat, source='AI',
+        )
+        past_ai = Expense.objects.create(
+            group=self.group, amount=Decimal('320.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 1), merchant='Uber India',
+            merchant_key='UBERINDIA', category=food_cat, category_source='AI',
+        )
+        past_user = Expense.objects.create(
+            group=self.group, amount=Decimal('850.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 2), merchant='Uber India',
+            merchant_key='UBERINDIA', category=food_cat, category_source='USER',
+        )
+
+        self.client.post(reverse('expenses_rule_edit', args=[rule.pk]), {
+            'category': str(travel_cat.pk),
+            'apply_past': '1',
+        })
+        rule.refresh_from_db()
+        past_ai.refresh_from_db()
+        past_user.refresh_from_db()
+        self.assertEqual(rule.category, travel_cat)
+        self.assertEqual(rule.source, 'USER')
+        self.assertEqual(past_ai.category, travel_cat)
+        self.assertEqual(past_user.category, food_cat)  # user-set past row preserved
+
+        # RBAC: non-portfolio user cannot edit rule into Investments
+        spouse = User.objects.create_user(
+            username='spouse_rule_edit', password='x', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(spouse)
+        resp_rule_inv = self.client.post(reverse('expenses_rule_edit', args=[rule.pk]), {
+            'category': str(inv_cat.pk),
+        })
+        self.assertEqual(resp_rule_inv.status_code, 404)
+
+    def test_airtel_ebill_ingestion_dedupe_and_subscription(self):
+        from . import parsing
+        from .ingestion import build_expense, resolve_payment_source
+        from .models import CardStatement, GmailAccount, PaymentSource
+        from .statements import ingest_statement_email
+
+        sender = 'ebill@airtel.com'
+        subject = "Bill for your Airtel Mobile 88528XXXXX - December'26"
+        body = 'Airtel bill December\n₹ 529.82\ndue on Dec 16'
+
+        # Classified as TXN, NOT a credit card statement even when a PDF attachment is present
+        self.assertEqual(parsing.classify(sender, subject, body), 'TXN')
+        self.assertFalse(parsing.looks_like_card_statement(subject, body, has_pdf=True))
+
+        parsed_bill = parsing.parse_transaction(sender, subject, body, datetime.date(2026, 12, 6))
+        self.assertIsNotNone(parsed_bill)
+        self.assertEqual(parsed_bill.amount, Decimal('529.82'))
+        self.assertEqual(parsed_bill.direction, 'DEBIT')
+        self.assertEqual(parsed_bill.merchant, 'Airtel')
+        self.assertEqual(parsed_bill.txn_date, datetime.date(2026, 12, 6))
+
+        exp1, created1 = build_expense(
+            self.group, parsed_bill, source='EMAIL', member=self.user,
+            message_id='airtel-bill-dec', subject=subject, dedupe_key='gm:airtel-bill-dec',
+        )
+        self.assertTrue(created1)
+
+        # Subsequent Airtel payment receipt of same amount within 20 days deduplicates cleanly
+        receipt_parsed = parsing.parse_transaction(
+            'noreply@airtel.com',
+            "Here's your Airtel payment receipt!",
+            'Thank you for your payment of Rs. 529.82 via UPI',
+            datetime.date(2026, 12, 15),
+        )
+        self.assertEqual(receipt_parsed.merchant, 'Airtel')
+        exp2, created2 = build_expense(
+            self.group, receipt_parsed, source='EMAIL', member=self.user,
+            message_id='airtel-rcpt-dec', subject="Here's your Airtel payment receipt!",
+            dedupe_key='gm:airtel-rcpt-dec',
+        )
+        self.assertFalse(created2)
+        self.assertEqual(exp2.pk, exp1.pk)
+
+        # Appears automatically in Subscriptions summary
+        subs = subscription_summary(self.group, 2026, today=datetime.date(2026, 12, 7))
+        self.assertIn('Airtel', [s['name'] for s in subs['services']])
+
+        # resolve_payment_source reuses existing source with same (group, kind, last4)
+        hdfc_card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='2555',
+        )
+        reused = resolve_payment_source(self.group, 'CREDIT_CARD', '', '2555', self.user)
+        self.assertEqual(reused.pk, hdfc_card.pk)
+
+        # BODY_ONLY smart-statement email enriches existing PARSED cycle instead of creating a DUPLICATE row
+        acct = GmailAccount.objects.create(group=self.group, user=self.user, email='u@example.com')
+        parsed_st = CardStatement.objects.create(
+            group=self.group, payment_source=hdfc_card, status='PARSED',
+            statement_date=datetime.date(2026, 11, 23), due_date=datetime.date(2026, 12, 13),
+            line_count=10,
+        )
+        got = ingest_statement_email(
+            self.group, acct, 'smart-stmt-nov',
+            'alerts@hdfcbank.net',
+            'Important : New smart statement for your HDFC Bank card XXXX-2555 is here',
+            'Card ending 2555 Total Amount Due Rs. 1,52,510.00 Payment Due Date 13 Dec 2026',
+            [], lambda _p: b'',
+        )
+        self.assertEqual(got.pk, parsed_st.pk)
+        parsed_st.refresh_from_db()
+        self.assertEqual(parsed_st.total_due, Decimal('152510.00'))
+        self.assertEqual(CardStatement.objects.filter(group=self.group, status='DUPLICATE').count(), 0)
+
+    def test_manual_subscriptions_crud_log_analytics_and_rbac(self):
+        from django.utils import timezone
+        from .models import ManualSubscription
+
+        household_cat = ExpenseCategory.objects.get(group=self.group, name='Household & Services')
+        inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
+        self.client.force_login(self.user)
+
+        # Create manual subscription + auto-log into current month
+        today = timezone.localdate()
+        resp = self.client.post(reverse('expenses_subscription_add'), {
+            'name': 'Car Cleaning',
+            'amount': '1200',
+            'category': str(household_cat.pk),
+            'frequency': 'MONTHLY',
+            'billing_day': '5',
+            'start_date': today.replace(day=1).isoformat(),
+            'log_current_month': '1',
+        })
+        self.assertEqual(resp.status_code, 302)
+        sub = ManualSubscription.objects.get(group=self.group, name='Car Cleaning')
+        self.assertEqual(sub.category, household_cat)
+        self.assertEqual(sub.amount, Decimal('1200.00'))
+
+        dkey = f'msub:{sub.pk}:{today.year:04d}-{today.month:02d}'
+        self.assertEqual(Expense.objects.filter(group=self.group, dedupe_key=dkey).count(), 1)
+
+        # Logging again for same month is idempotent (no double-counting!)
+        self.client.post(reverse('expenses_subscription_log', args=[sub.pk]))
+        self.assertEqual(Expense.objects.filter(group=self.group, dedupe_key=dkey).count(), 1)
+
+        # Shows cleanly in subscription_summary without double-counting the logged month
+        fy_start = today.year if today.month >= 4 else today.year - 1
+        subs = subscription_summary(self.group, fy_start, today=today)
+        car_svc = next(s for s in subs['services'] if s['name'] == 'Car Cleaning')
+        self.assertTrue(car_svc['is_manual'])
+        self.assertEqual(car_svc['total'], Decimal('1200.00'))
+
+        # Year page renders manual subscription + modal cleanly
+        yr_resp = self.client.get(reverse('expenses_year') + f'?fy={fy_start}')
+        self.assertEqual(yr_resp.status_code, 200)
+        self.assertContains(yr_resp, 'Car Cleaning')
+        self.assertContains(yr_resp, 'Add Subscription')
+
+        # Toggle pause/resume
+        self.client.post(reverse('expenses_subscription_toggle', args=[sub.pk]))
+        sub.refresh_from_db()
+        self.assertFalse(sub.is_active)
+
+        # RBAC: non-portfolio user cannot assign Investments to a manual subscription
+        spouse = User.objects.create_user(
+            username='spouse_msub', password='x', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        self.client.force_login(spouse)
+        resp_inv = self.client.post(reverse('expenses_subscription_add'), {
+            'name': 'Hidden SIP',
+            'amount': '5000',
+            'category': str(inv_cat.pk),
+            'frequency': 'MONTHLY',
+            'billing_day': '1',
+        })
+        self.assertEqual(resp_inv.status_code, 302)
+        self.assertFalse(ManualSubscription.objects.filter(group=self.group, name='Hidden SIP').exists())
+
+        # Delete removes ManualSubscription while keeping logged ledger expense
+        self.client.force_login(self.user)
+        self.client.post(reverse('expenses_subscription_delete', args=[sub.pk]))
+        self.assertFalse(ManualSubscription.objects.filter(pk=sub.pk).exists())
+        self.assertTrue(Expense.objects.filter(group=self.group, dedupe_key=dkey).exists())
+
+    def test_manual_subscription_online_automatch_link_and_cash_autolog(self):
+        from django.utils import timezone
+        from tracker.models import AccountGroup
+        from .ingestion import build_expense
+        from .models import ManualSubscription
+        from .parsing import ParsedTransaction
+        from .subscriptions import auto_log_due_subscriptions, pending_subscriptions_for_month
+
+        household_cat = ExpenseCategory.objects.get(group=self.group, name='Household & Services')
+        rent_cat = ExpenseCategory.objects.get(group=self.group, name='Rent & Housing')
+        transfers_cat = ExpenseCategory.objects.get(group=self.group, name='Transfers')
+        today = timezone.localdate()
+        first_of_month = today.replace(day=1)
+
+        # 1. Online subscription with VPA match_keyword auto-links incoming UPI alert & prevents double-counting
+        maid_sub = ManualSubscription.objects.create(
+            group=self.group, name='Maid', amount=Decimal('4000.00'),
+            category=household_cat, frequency='MONTHLY', payment_mode='ONLINE',
+            match_keyword='sita@okaxis', billing_day=1, start_date=first_of_month,
+            created_by=self.user,
+        )
+        parsed_upi = ParsedTransaction(
+            amount=Decimal('4000.00'), direction='DEBIT', txn_date=today,
+            merchant='UPI · sita@okaxis', merchant_raw='VPA ******sita@okaxis',
+            merchant_key='SITAOKAXIS', channel='UPI', instrument='BANK_ACCOUNT',
+        )
+        exp_maid, created = build_expense(
+            self.group, parsed_upi, source='EMAIL', member=self.user,
+            message_id='upi-maid-dec', dedupe_key='gm:upi-maid-dec',
+        )
+        self.assertTrue(created)
+        self.assertEqual(exp_maid.manual_subscription, maid_sub)
+        self.assertEqual(exp_maid.category, household_cat)
+
+        # Clicking Log Cash on an already online-matched month must NOT duplicate
+        self.client.force_login(self.user)
+        self.client.post(reverse('expenses_subscription_log', args=[maid_sub.pk]))
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=maid_sub).count(), 1)
+
+        # subscription_summary reports ONLINE status and single ₹4,000 total
+        fy_start = today.year if today.month >= 4 else today.year - 1
+        subs_data = subscription_summary(self.group, fy_start, today=today)
+        maid_entry = next(s for s in subs_data['manual_subscriptions'] if s.pk == maid_sub.pk)
+        self.assertEqual(maid_entry.current_month_status, 'ONLINE')
+        maid_svc = next(s for s in subs_data['services'] if s['name'] == 'Maid')
+        self.assertEqual(maid_svc['total'], Decimal('4000.00'))
+
+        # 2. Online subscription without keyword: appears in pending with candidate -> 1-click link + learn_keyword
+        maint_sub = ManualSubscription.objects.create(
+            group=self.group, name='Society Maintenance', amount=Decimal('5500.00'),
+            category=rent_cat, frequency='MONTHLY', payment_mode='ONLINE',
+            billing_day=5, start_date=first_of_month, created_by=self.user,
+        )
+        maint_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('5500.00'), direction='DEBIT', txn_date=today,
+            merchant='UPI · mygate@icici', merchant_raw='VPA mygate@icici', merchant_key='MYGATEICICI',
+            category=transfers_cat, category_source='AI', source='EMAIL',
+        )
+        pending = pending_subscriptions_for_month(self.group, today.year, today.month)
+        maint_pending = next(p for p in pending if p['sub'].pk == maint_sub.pk)
+        self.assertIn(maint_exp, maint_pending['candidates'])
+
+        resp_link = self.client.post(reverse('expenses_subscription_link', args=[maint_sub.pk]), {
+            'expense_id': str(maint_exp.pk),
+            'learn_keyword': '1',
+        })
+        self.assertEqual(resp_link.status_code, 302)
+        maint_exp.refresh_from_db()
+        maint_sub.refresh_from_db()
+        self.assertEqual(maint_exp.manual_subscription, maint_sub)
+        self.assertEqual(maint_exp.category, rent_cat)
+        self.assertEqual(maint_sub.match_keyword, 'mygate@icici')
+        self.assertEqual(pending_subscriptions_for_month(self.group, today.year, today.month), [])
+
+        # Cross-household link blocked
+        other_group = AccountGroup.objects.create(name='Other Sub Link')
+        foreign_exp = Expense.objects.create(
+            group=other_group, amount=Decimal('5500.00'), direction='DEBIT', txn_date=today, merchant='Foreign',
+        )
+        resp_foreign = self.client.post(reverse('expenses_subscription_link', args=[maint_sub.pk]), {
+            'expense_id': str(foreign_exp.pk),
+        })
+        self.assertEqual(resp_foreign.status_code, 404)
+
+        # 3. Cash subscription with auto_log=True logs automatically on/after billing_day (idempotent)
+        car_sub = ManualSubscription.objects.create(
+            group=self.group, name='Car Cleaning', amount=Decimal('1200.00'),
+            category=household_cat, frequency='MONTHLY', payment_mode='CASH',
+            auto_log=True, billing_day=10, start_date=datetime.date(2026, 12, 1),
+            created_by=self.user,
+        )
+        # Before billing day (Dec 9): 0 logged
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 9)), 0)
+        # On billing day (Dec 10): 1 logged
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 10)), 1)
+        # Re-run on Dec 11: idempotent (0 new)
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 11)), 0)
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=car_sub).count(), 1)
+
+        # 4. Dedicated /expenses/subscriptions/ page + Monthly ?subs=1 filter
+        sub_page = self.client.get(reverse('expenses_subscriptions'))
+        self.assertEqual(sub_page.status_code, 200)
+        self.assertContains(sub_page, 'Maid')
+        self.assertContains(sub_page, 'Society Maintenance')
+
+        home_subs = self.client.get(reverse('expenses_home') + f'?m={today.year:04d}-{today.month:02d}&subs=1')
+        self.assertEqual(home_subs.status_code, 200)
+        sub_items = [e for d in home_subs.context['days'] for e in d['items']]
+        self.assertIn(exp_maid, sub_items)
+
+        # 5. Linking an online txn replaces an existing manual cash placeholder for the same month (no double count)
+        from .subscriptions import link_expense_to_subscription
+        car_online = Expense.objects.create(
+            group=self.group, amount=Decimal('1200.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 12), merchant='UPI · carwash@okaxis', source='EMAIL',
+        )
+        link_expense_to_subscription(car_sub, car_online, learn_keyword=True)
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=car_sub).count(), 1)
+        self.assertEqual(Expense.objects.get(group=self.group, manual_subscription=car_sub).pk, car_online.pk)
+
+        # 6. Airtel email saying "Monthly Bill ... Total Amount Due" must still classify as TXN, never CardStatement
+        from . import parsing
+        self.assertEqual(
+            parsing.classify(
+                'ebill@airtel.com',
+                "Monthly Bill for your Airtel Mobile 88528XXXXX - December'26",
+                'Total Amount Due Rs. 529.82 Payment Due Date 16 Dec 2026',
+            ),
+            'TXN',
+        )
+        self.assertFalse(
+            parsing.looks_like_card_statement(
+                "Monthly Bill for your Airtel Mobile 88528XXXXX - December'26",
+                'Total Amount Due Rs. 529.82 Payment Due Date 16 Dec 2026',
+                has_pdf=True,
+            ),
+        )
+
+        # 7. statement_unlock with missing pdf_blob returns graceful redirect without crashing
+        from .models import CardStatement, PaymentSource
+        c_test = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='7788')
+        st_no_blob = CardStatement.objects.create(
+            group=self.group, payment_source=c_test, status='NEEDS_PASSWORD', pdf_blob=None,
+        )
+        resp_nb = self.client.post(reverse('expenses_statement_unlock', args=[st_no_blob.pk]), {'password': 'test'})
+        self.assertEqual(resp_nb.status_code, 302)
+        st_no_blob.refresh_from_db()
+        self.assertEqual(st_no_blob.status, 'NEEDS_PASSWORD')
+
+
+
+
+
 
 
 

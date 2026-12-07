@@ -9,11 +9,11 @@
     <div class="flex items-center gap-2 flex-wrap">
       <h1 class="v-title truncate">{{ statement.payment_source.display_name }}</h1>
       {% if statement.is_paid %}
-      <span class="v-delta v-delta-pos text-[10px] py-0.5">
+      <span class="v-delta v-delta-pos text-xs py-0.5">
         <span class="material-symbols-outlined text-xs">check_circle</span>Paid
       </span>
       {% elif statement.due_date and statement.due_date < today %}
-      <span class="v-delta v-delta-neg text-[10px] py-0.5">Overdue</span>
+      <span class="v-delta v-delta-neg text-xs py-0.5">Overdue</span>
       {% endif %}
     </div>
     {% if statement.statement_date %}
@@ -25,18 +25,29 @@
 
   <div class="v-toolbar">
     <a href="{% url 'expenses_statements' %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9">
-      <span class="material-symbols-outlined text-[18px]">arrow_back</span>
+      <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>All Statements</span>
     </a>
 
+    {% if statement.status != 'PARSED' or not lines %}
+    <form method="post" action="{% url 'expenses_statement_delete' statement.pk %}" id="stmtDetailDismissForm" class="hidden">{% csrf_token %}</form>
+    <button type="button" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 text-error border-error/25 hover:bg-error/10 cursor-pointer"
+            onclick="confirmDelete('stmtDetailDismissForm', 'Dismiss this statement record? Existing transactions will not be removed.')">
+      <span class="material-symbols-outlined text-lg">delete_outline</span>
+      <span>Dismiss</span>
+    </button>
+    {% endif %}
+
+    {% if statement.status == 'PARSED' or statement.total_due is not None or statement.is_paid %}
     <form method="post" action="{% url 'expenses_statement_paid' statement.pk %}">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.get_full_path }}">
       <button type="submit" class="v-btn !min-h-11 lg:!min-h-9 cursor-pointer {% if statement.is_paid %}v-btn-secondary{% else %}v-btn-primary bg-emerald-600 hover:bg-emerald-500 border-emerald-600{% endif %}">
-        <span class="material-symbols-outlined text-[18px]">{% if statement.is_paid %}undo{% else %}task_alt{% endif %}</span>
+        <span class="material-symbols-outlined text-lg">{% if statement.is_paid %}undo{% else %}task_alt{% endif %}</span>
         <span>{% if statement.is_paid %}Mark Unpaid{% else %}Mark as Paid{% endif %}</span>
       </button>
     </form>
+    {% endif %}
   </div>
 </div>
 {% endblock %}
@@ -50,7 +61,7 @@
     <div class="v-lead-label">
       <span>Statement Amount Due</span>
       {% if statement.due_date %}
-      <span class="text-[10px] font-semibold {% if not statement.is_paid and statement.due_date < today %}text-error{% else %}opacity-65{% endif %} tabular-nums">
+      <span class="text-xs font-semibold {% if not statement.is_paid and statement.due_date < today %}text-error{% else %}opacity-65{% endif %} tabular-nums">
         {% if statement.is_paid %}Settled{% if statement.paid_at %} on {{ statement.paid_at|date:"j M" }}{% endif %}{% else %}Due {{ statement.due_date|date:"D, j M Y" }}{% endif %}
       </span>
       {% endif %}
@@ -61,7 +72,7 @@
         {% if statement.total_due is not None %}{{ statement.total_due|inr }}{% else %}—{% endif %}
       </span>
       {% if statement.min_due and statement.min_due != statement.total_due %}
-      <span class="v-delta v-delta-caution text-[10px] py-0.5 tabular-nums" title="Minimum payment due">
+      <span class="v-delta v-delta-caution text-xs py-0.5 tabular-nums" title="Minimum payment due">
         Min {{ statement.min_due|inr }}
       </span>
       {% endif %}
@@ -258,7 +269,7 @@
     </span>
     <div>
       <span class="text-xs font-bold text-amber-300 block tabular-nums">{{ statement.review_count }} statement line{{ statement.review_count|pluralize }} require confirmation</span>
-      <span class="text-[11px] opacity-75 block">Confirm whether these match existing email alerts or represent new purchases</span>
+      <span class="text-xs opacity-75 block">Confirm whether these match existing email alerts or represent new purchases</span>
     </div>
   </div>
   <button type="button" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 border-amber-500/30 text-amber-300 hover:bg-amber-500/15 cursor-pointer" onclick="filterStatementLines('REVIEW')">
@@ -348,7 +359,7 @@
             {% endif %}
           </div>
 
-          <div class="text-[11px] opacity-65 mt-0.5 flex items-center gap-1.5 flex-wrap">
+          <div class="text-xs opacity-65 mt-0.5 flex items-center gap-1.5 flex-wrap">
             <span class="font-mono tabular-nums">{{ ln.txn_date|date:"j M Y" }}</span>
             {% if ln.matched_expense and ln.matched_expense.category %}
               <span>· {{ ln.matched_expense.category.name }}</span>

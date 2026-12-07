@@ -14,6 +14,10 @@
       <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>Expenses</span>
     </a>
+    <a href="{% url 'expenses_subscriptions' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Subscriptions" title="Subscriptions &amp; Recurring Bills">
+      <span class="material-symbols-outlined text-lg">subscriptions</span>
+      <span class="hidden sm:inline">Subscriptions</span>
+    </a>
     {% if cards %}
     <button type="button" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9" onclick="openModal('uploadModal')">
       <span class="material-symbols-outlined text-lg">upload_file</span>
@@ -38,7 +42,7 @@
     </div>
     <div class="v-lead-figure-row">
       <span class="v-lead-figure tabular-nums" id="stmtLeadFigure">
-        {{ statements|length }} Statement{{ statements|length|pluralize }}
+        {{ active_statements_count }} Statement{{ active_statements_count|pluralize }}
       </span>
       <span id="stmtLeadBadge" class="v-delta v-delta-neutral hidden tabular-nums"></span>
     </div>
@@ -46,7 +50,7 @@
       {% if statements %}
         Latest statement cycle: {{ statements.0.payment_source.display_name }}{% if statements.0.statement_date %} · {{ statements.0.statement_date|date:"j M Y" }}{% endif %}. Encrypted PDF passwords unlock statements automatically.
       {% else %}
-        Statements in connected inboxes unlock automatically using AES-GCM encrypted passwords and cross-match against bank alert emails.
+        Statements in connected inboxes unlock automatically using encrypted passwords and cross-match against bank alert emails.
       {% endif %}
     </div>
 
@@ -108,7 +112,7 @@
       <span class="material-symbols-outlined text-base text-secondary">receipt</span>
       Statement Register
     </h2>
-    <span class="text-xs text-base-content/55 font-mono tabular-nums" id="stmtVisibleCount">{{ statements|length }} record{{ statements|length|pluralize }}</span>
+    <span class="text-xs text-base-content/55 font-mono tabular-nums" id="stmtVisibleCount">{{ active_statements_count }} record{{ active_statements_count|pluralize }}</span>
   </div>
 
   {% if statements %}
@@ -116,13 +120,13 @@
   <div class="v-filter-bar px-3.5 py-3 border-b border-[var(--v-hairline)] bg-base-200/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
     <div class="v-pill-rail flex gap-1.5 overflow-x-auto scrollbar-hide py-0.5 pr-4 touch-pan-x" role="tablist" aria-label="Filter statements by status">
       <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 is-active stmt-filter-btn cursor-pointer" data-filter="ALL" onclick="filterStatements('ALL', this)">
-        All <span class="opacity-70 tabular-nums">({{ statements|length }})</span>
+        All <span class="opacity-70 tabular-nums">({{ active_statements_count }})</span>
       </button>
       <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 stmt-filter-btn cursor-pointer" data-filter="UNPAID" onclick="filterStatements('UNPAID', this)">
         <span class="material-symbols-outlined text-xs text-secondary">schedule</span>Unpaid <span class="opacity-70 tabular-nums" id="pillUnpaidCount"></span>
       </button>
       <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 stmt-filter-btn cursor-pointer" data-filter="PASSWORD" onclick="filterStatements('PASSWORD', this)">
-        <span class="material-symbols-outlined text-xs text-amber-400">lock</span>Needs Password <span class="opacity-70 tabular-nums" id="pillPwdCount"></span>
+        <span class="material-symbols-outlined text-xs text-amber-400">lock</span>Needs Attention <span class="opacity-70 tabular-nums" id="pillPwdCount"></span>
       </button>
       <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 stmt-filter-btn cursor-pointer" data-filter="REVIEW" onclick="filterStatements('REVIEW', this)">
         <span class="material-symbols-outlined text-xs text-warning">warning</span>Needs Review <span class="opacity-70 tabular-nums" id="pillRevCount"></span>
@@ -130,6 +134,11 @@
       <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 stmt-filter-btn cursor-pointer" data-filter="PAID" onclick="filterStatements('PAID', this)">
         <span class="material-symbols-outlined text-xs text-emerald-400">check_circle</span>Paid
       </button>
+      {% if duplicate_count %}
+      <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 stmt-filter-btn cursor-pointer" data-filter="DUPLICATE" onclick="filterStatements('DUPLICATE', this)">
+        <span class="material-symbols-outlined text-xs opacity-60">content_copy</span>Duplicates <span class="opacity-70 tabular-nums">({{ duplicate_count }})</span>
+      </button>
+      {% endif %}
     </div>
 
     {% if cards|length > 1 %}
@@ -155,7 +164,7 @@
       </thead>
       <tbody>
         {% for st in statements %}
-        <tr class="stmt-row"
+        <tr class="stmt-row{% if st.status == 'DUPLICATE' %} hidden{% endif %}"
             data-card="{{ st.payment_source_id }}"
             data-paid="{% if st.is_paid %}1{% else %}0{% endif %}"
             data-status="{{ st.status }}"
@@ -231,10 +240,21 @@
             {% endif %}
           </td>
           <td class="text-right">
-            <a href="{% url 'expenses_statement_detail' st.pk %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 px-3 text-xs gap-1">
-              <span>{% if st.status == 'NEEDS_PASSWORD' %}Unlock{% else %}Inspect{% endif %}</span>
-              <span class="material-symbols-outlined text-xs">arrow_forward</span>
-            </a>
+            <div class="inline-flex items-center justify-end gap-1.5">
+              {% if st.status != 'PARSED' %}
+              <button type="button"
+                      class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 p-1 text-base-content/55 hover:text-error cursor-pointer"
+                      aria-label="Dismiss statement #{{ st.pk }}"
+                      title="Dismiss this record"
+                      onclick="dismissStatement({{ st.pk }}, '{{ st.payment_source.display_name|escapejs }}')">
+                <span class="material-symbols-outlined text-base">delete_outline</span>
+              </button>
+              {% endif %}
+              <a href="{% url 'expenses_statement_detail' st.pk %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 px-3 text-xs gap-1">
+                <span>{% if st.status == 'NEEDS_PASSWORD' %}Unlock{% else %}Inspect{% endif %}</span>
+                <span class="material-symbols-outlined text-xs">arrow_forward</span>
+              </a>
+            </div>
           </td>
         </tr>
         {% endfor %}
@@ -246,11 +266,12 @@
   <div class="md:hidden" id="stmtMobileList">
     {% for st in statements %}
     <a href="{% url 'expenses_statement_detail' st.pk %}"
-       class="v-mobile-row stmt-mobile-row p-3.5 min-h-16 flex items-center gap-3 hover:bg-[var(--v-hover)] transition-all"
+       class="v-mobile-row stmt-mobile-row p-3.5 min-h-16 flex items-center gap-3 hover:bg-[var(--v-hover)] transition-all{% if st.status == 'DUPLICATE' %} hidden{% endif %}"
        data-card="{{ st.payment_source_id }}"
        data-paid="{% if st.is_paid %}1{% else %}0{% endif %}"
        data-status="{{ st.status }}"
-       data-review="{{ st.review_count|default:0 }}">
+       data-review="{{ st.review_count|default:0 }}"
+       data-due="{{ st.total_due|default:0 }}">
       <span class="jw-type-avatar shrink-0" style="--h:{% if st.is_paid %}150{% elif st.due_date and st.due_date < today %}0{% elif st.status == 'NEEDS_PASSWORD' %}40{% else %}210{% endif %};width:2.5rem;height:2.5rem;border-radius:.75rem">
         <span class="icon-filled material-symbols-outlined text-base">{% if st.is_paid %}task_alt{% elif st.status == 'NEEDS_PASSWORD' %}lock{% else %}credit_card{% endif %}</span>
       </span>
@@ -274,6 +295,8 @@
               <span class="text-xs text-emerald-400 font-semibold tabular-nums">{{ st.matched_count }} matched{% if st.added_count %} · +{{ st.added_count }}{% endif %}</span>
             {% elif st.status == 'FAILED' %}
               <span class="text-xs text-error font-semibold">Read failed</span>
+            {% elif st.status == 'DUPLICATE' %}
+              <span class="text-xs text-base-content/55 font-semibold">Duplicate</span>
             {% endif %}
           </div>
           {% if st.is_paid %}
@@ -330,7 +353,7 @@
         </span>
         <div class="min-w-0">
           <h3 class="font-bold text-base text-base-content truncate">Upload Statement PDF</h3>
-          <p class="text-[11px] opacity-60 truncate">Parse statement lines and reconcile</p>
+          <p class="text-xs opacity-60 truncate">Parse statement lines and reconcile</p>
         </div>
       </div>
       <button type="button" class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 text-base-content/60 hover:text-base-content cursor-pointer" onclick="closeModal('uploadModal')" aria-label="Close">
@@ -364,7 +387,7 @@
           </div>
           <span class="inline-flex items-center gap-1 text-xs text-emerald-400 font-medium px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 pointer-events-none">
             <span class="material-symbols-outlined text-xs">shield_lock</span>
-            <span>AES-GCM Password Encryption</span>
+            <span>Encrypted Password Storage</span>
           </span>
         </div>
       </div>
@@ -399,7 +422,16 @@
 </dialog>
 {% endif %}
 
+<form method="post" id="stmtDismissForm" class="hidden">{% csrf_token %}</form>
+
 <script>
+function dismissStatement(stmtId, label) {
+  var form = document.getElementById('stmtDismissForm');
+  var safeId = parseInt(stmtId, 10);
+  if (!form || isNaN(safeId) || safeId <= 0) return;
+  form.setAttribute('action', '/expenses/statements/' + safeId + '/delete/');
+  confirmDelete('stmtDismissForm', 'Dismiss statement record for ' + label + '? This removes the unread/duplicate entry without affecting existing transactions.');
+}
 function handleStmtFileSelected(input) {
   var nameEl = document.getElementById('stmtFileName');
   var sizeEl = document.getElementById('stmtFileSize');
@@ -443,7 +475,7 @@ function handleStmtFileSelected(input) {
 })();
 (function() {
   var rows = document.querySelectorAll('.stmt-row');
-  var total = rows.length;
+  var total = 0;
   var unpaidCount = 0, unpaidSum = 0, pwdCount = 0, revCount = 0, parsedCount = 0, paidCount = 0;
 
   rows.forEach(function(r) {
@@ -452,13 +484,13 @@ function handleStmtFileSelected(input) {
     var rev = parseInt(r.getAttribute('data-review') || '0', 10) || 0;
     var due = parseFloat(r.getAttribute('data-due') || '0') || 0;
 
-    if (status !== 'DUPLICATE') {
-      if (isPaid) {
-        paidCount++;
-      } else {
-        unpaidCount++;
-        if (due > 0) unpaidSum += due;
-      }
+    if (status === 'DUPLICATE') return;
+    total++;
+    if (isPaid) {
+      paidCount++;
+    } else if (status === 'PARSED' || due > 0) {
+      unpaidCount++;
+      if (due > 0) unpaidSum += due;
     }
     if (status === 'NEEDS_PASSWORD' || status === 'FAILED') pwdCount++;
     if (rev > 0) revCount++;
@@ -514,9 +546,21 @@ function handleStmtFileSelected(input) {
     var okN = Math.max(0, total - actionN);
     var okPct = Math.round((okN / total) * 100);
     var actPct = Math.max(0, 100 - okPct);
-    hBar.innerHTML =
-      (okPct > 0 ? '<span class="v-horizon-seg" style="width:' + okPct + '%;background:var(--v-gain)"></span>' : '') +
-      (actPct > 0 ? '<span class="v-horizon-seg" style="width:' + actPct + '%;background:var(--v-caution)"></span>' : '');
+    hBar.replaceChildren();
+    if (okPct > 0) {
+      var okSeg = document.createElement('span');
+      okSeg.className = 'v-horizon-seg';
+      okSeg.style.width = okPct + '%';
+      okSeg.style.background = 'var(--v-gain)';
+      hBar.appendChild(okSeg);
+    }
+    if (actPct > 0) {
+      var actSeg = document.createElement('span');
+      actSeg.className = 'v-horizon-seg';
+      actSeg.style.width = actPct + '%';
+      actSeg.style.background = 'var(--v-caution)';
+      hBar.appendChild(actSeg);
+    }
   }
 })();
 
@@ -536,11 +580,12 @@ function filterStatements(mode, btnEl) {
     var isPaid = el.getAttribute('data-paid') === '1';
     var status = el.getAttribute('data-status') || '';
     var rev = parseInt(el.getAttribute('data-review') || '0', 10) || 0;
-    if (_activeStmtFilter === 'UNPAID') return !isPaid && status !== 'DUPLICATE';
-    if (_activeStmtFilter === 'PAID') return isPaid;
+    if (_activeStmtFilter === 'UNPAID') return !isPaid && status !== 'DUPLICATE' && (status === 'PARSED' || parseFloat(el.getAttribute('data-due') || '0') > 0);
+    if (_activeStmtFilter === 'PAID') return isPaid && status !== 'DUPLICATE';
     if (_activeStmtFilter === 'PASSWORD') return status === 'NEEDS_PASSWORD' || status === 'FAILED';
     if (_activeStmtFilter === 'REVIEW') return rev > 0;
-    return true;
+    if (_activeStmtFilter === 'DUPLICATE') return status === 'DUPLICATE';
+    return status !== 'DUPLICATE';
   }
 
   var visible = 0;
