@@ -264,6 +264,9 @@ class Expense(models.Model):
     gmail_message_id = models.CharField(max_length=64, blank=True)
     email_subject = models.CharField(max_length=255, blank=True)
     statement = models.ForeignKey(CardStatement, on_delete=models.SET_NULL, null=True, blank=True, related_name='added_expenses')
+    manual_subscription = models.ForeignKey(
+        'ManualSubscription', on_delete=models.SET_NULL, null=True, blank=True, related_name='expenses',
+    )
     # Stable identity for imported rows so re-syncs never duplicate them (blank for manual entries).
     dedupe_key = models.CharField(max_length=100, blank=True)
 
@@ -511,6 +514,10 @@ class ManualSubscription(models.Model):
         ('QUARTERLY', 'Quarterly'),
         ('YEARLY', 'Yearly'),
     )
+    PAYMENT_MODE_CHOICES = (
+        ('ONLINE', 'Online (UPI / Card / Bank)'),
+        ('CASH', 'Cash / Untracked'),
+    )
 
     group = models.ForeignKey('tracker.AccountGroup', on_delete=models.CASCADE, related_name='manual_subscriptions')
     name = models.CharField(max_length=100)
@@ -519,6 +526,15 @@ class ManualSubscription(models.Model):
         ExpenseCategory, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_subscriptions',
     )
     frequency = models.CharField(max_length=12, choices=FREQUENCY_CHOICES, default='MONTHLY')
+    payment_mode = models.CharField(max_length=10, choices=PAYMENT_MODE_CHOICES, default='CASH')
+    match_keyword = models.CharField(
+        max_length=120, blank=True,
+        help_text='Optional VPA, merchant name, or keyword (e.g. sita@okaxis, MyGate) to auto-match online alerts',
+    )
+    auto_log = models.BooleanField(
+        default=False,
+        help_text='For Cash/Untracked subscriptions: automatically log an expense on billing day',
+    )
     billing_day = models.PositiveSmallIntegerField(default=1)
     start_date = models.DateField(default=timezone.localdate)
     end_date = models.DateField(null=True, blank=True)

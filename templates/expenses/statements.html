@@ -14,6 +14,10 @@
       <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>Expenses</span>
     </a>
+    <a href="{% url 'expenses_subscriptions' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Subscriptions" title="Subscriptions &amp; Recurring Bills">
+      <span class="material-symbols-outlined text-lg">subscriptions</span>
+      <span class="hidden sm:inline">Subscriptions</span>
+    </a>
     {% if cards %}
     <button type="button" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9" onclick="openModal('uploadModal')">
       <span class="material-symbols-outlined text-lg">upload_file</span>

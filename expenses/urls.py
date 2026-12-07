@@ -13,9 +13,11 @@ urlpatterns = [
     path('<int:pk>/review/', views.expense_review, name='expense_review'),
     path('emis/set-tenure/', views.expense_set_emi_tenure, name='expense_set_emi_tenure'),
     path('ai-audit/', views.expenses_ai_audit, name='expenses_ai_audit'),
+    path('subscriptions/', views.expenses_subscriptions, name='expenses_subscriptions'),
     path('subscriptions/add/', views.subscription_save, name='expenses_subscription_add'),
     path('subscriptions/<int:pk>/edit/', views.subscription_save, name='expenses_subscription_edit'),
     path('subscriptions/<int:pk>/log/', views.subscription_log, name='expenses_subscription_log'),
+    path('subscriptions/<int:pk>/link/', views.subscription_link, name='expenses_subscription_link'),
     path('subscriptions/<int:pk>/toggle/', views.subscription_toggle, name='expenses_subscription_toggle'),
     path('subscriptions/<int:pk>/delete/', views.subscription_delete, name='expenses_subscription_delete'),
 

@@ -48,6 +48,10 @@
   </div>
 
   <div class="v-toolbar">
+    <a href="{% url 'expenses_subscriptions' %}?fy={{ fy_start }}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Subscriptions and Recurring Bills" title="Subscriptions &amp; Recurring Bills">
+      <span class="material-symbols-outlined text-lg">subscriptions</span>
+      <span class="hidden sm:inline">Subscriptions</span>
+    </a>
     <a href="{% url 'expenses_year' %}?fy={{ fy_start }}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Annual Financial Year View" title="Annual Financial Year View">
       <span class="material-symbols-outlined text-lg">calendar_month</span>
       <span class="hidden sm:inline">Year View</span>
@@ -287,6 +291,7 @@
           {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
           {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
           {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
+          {% if f_subs %}<input type="hidden" name="subs" value="1">{% endif %}
           {% if f_query %}<input type="hidden" name="q" value="{{ f_query }}">{% endif %}
           {% if f_sort and f_sort != 'date' %}<input type="hidden" name="sort" value="{{ f_sort }}">{% endif %}
           <label class="flex items-center gap-1.5 text-xs text-base-content/70">
@@ -325,6 +330,7 @@
             {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
             {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
             {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
+            {% if f_subs %}<input type="hidden" name="subs" value="1">{% endif %}
             <div class="relative flex-1 min-w-0">
               <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base-content/50 z-10">
                 <span class="material-symbols-outlined text-lg">search</span>
@@ -366,6 +372,9 @@
           </a>
           <a href="?{{ period_query }}&emis=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_emis %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-purple-400">event_repeat</span>EMIs{% if summary.emi_count %} · <span class="tabular-nums">{{ summary.emi_count }}</span>{% endif %}
+          </a>
+          <a href="?{{ period_query }}&subs=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_subs %}is-active{% endif %}">
+            <span class="material-symbols-outlined text-xs text-violet-400">subscriptions</span>Subscriptions
           </a>
           <a href="?{{ period_query }}&source=EMAIL{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'EMAIL' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">mail</span>Email
@@ -466,6 +475,11 @@
                     {% if e.is_emi %}
                     <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-bold bg-purple-500/15 text-purple-300 border border-purple-500/25 leading-none tabular-nums">
                       <span class="material-symbols-outlined text-xs">event_repeat</span>EMI{% if e.emi_installment_num %} #{{ e.emi_installment_num }}{% endif %}
+                    </span>
+                    {% endif %}
+                    {% if e.manual_subscription %}
+                    <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 leading-none" title="Linked to recurring subscription: {{ e.manual_subscription.name }}">
+                      <span class="material-symbols-outlined text-xs">subscriptions</span>{{ e.manual_subscription.name }}
                     </span>
                     {% endif %}
                     {% if e.needs_review %}
@@ -644,6 +658,66 @@
           </button>
         </div>
         {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
+    {# Recurring Manual Subscriptions Due This Month (Cash or Online Link) #}
+    {% if pending_subs %}
+    <div class="v-panel !self-stretch !w-full max-w-full min-w-0 animate-up">
+      <div class="v-panel-header">
+        <h2 class="v-panel-title">
+          <span class="material-symbols-outlined text-violet-400 text-base">subscriptions</span>
+          Recurring Bills Due
+        </h2>
+        <a href="{% url 'expenses_subscriptions' %}?fy={{ fy_start }}" class="text-xs font-semibold text-primary hover:underline">Manage</a>
+      </div>
+
+      <div class="divide-y divide-[var(--v-hairline)]">
+        {% for item in pending_subs %}{% with s=item.sub %}
+        <div class="p-3 flex flex-col gap-2">
+          <div class="flex items-center justify-between gap-2.5">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+                <span class="material-symbols-outlined text-base">{{ s.icon }}</span>
+              </span>
+              <div class="min-w-0">
+                <span class="text-xs font-bold text-base-content block truncate">{{ s.name }}</span>
+                <span class="text-xs text-base-content/60 block truncate tabular-nums">
+                  {% if s.category %}{{ s.category.name }} · {% endif %}Day {{ s.billing_day }} · {% if s.payment_mode == 'ONLINE' %}Online{% else %}Cash{% endif %}
+                </span>
+              </div>
+            </div>
+            <span class="text-xs font-bold tabular-nums text-violet-300 shrink-0">{{ s.amount|inr }}</span>
+          </div>
+
+          <div class="flex items-center gap-1.5 flex-wrap">
+            {% if item.candidates %}
+            {% with cand=item.candidates.0 %}
+            <form method="post" action="{% url 'expenses_subscription_link' s.pk %}" class="flex-1">
+              {% csrf_token %}
+              <input type="hidden" name="expense_id" value="{{ cand.pk }}">
+              <input type="hidden" name="learn_keyword" value="1">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="v-btn v-btn-primary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }}">
+                <span class="material-symbols-outlined text-sm">link</span>
+                <span class="truncate">Link {{ cand.merchant|truncatechars:14 }}</span>
+              </button>
+            </form>
+            {% endwith %}
+            {% endif %}
+            <form method="post" action="{% url 'expenses_subscription_log' s.pk %}" class="{% if not item.candidates %}flex-1{% endif %}">
+              {% csrf_token %}
+              <input type="hidden" name="m" value="{{ month_param }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="v-btn v-btn-secondary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center">
+                <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
+                <span>Log Cash</span>
+              </button>
+            </form>
+          </div>
+        </div>
+        {% endwith %}{% endfor %}
       </div>
     </div>
     {% endif %}

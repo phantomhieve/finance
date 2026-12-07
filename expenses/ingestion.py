@@ -147,7 +147,11 @@ def build_expense(
         refund_date=parsed.refund_date,
     )
     cats = cats or categories_by_name(group)
-    categorise_expense(expense, cats)
+    from .subscriptions import match_expense_to_subscription
+
+    matched_sub = match_expense_to_subscription(expense)
+    if not matched_sub or not expense.category:
+        categorise_expense(expense, cats)
     if (
         expense.is_emi
         and expense.direction == 'DEBIT'

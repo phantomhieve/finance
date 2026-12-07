@@ -708,18 +708,28 @@ var Expenses = (function () {
       })
       .then(function (res) {
         if (!res || !res.ok) throw new Error((res && res.error) || 'Could not update category');
+        var prevItem = data[String(expId)];
+        var prevCatObj = prevItem && prevItem.category
+          ? quickCategories.find(function (c) { return String(c.id) === String(prevItem.category); })
+          : null;
+        var prevKind = prevCatObj ? prevCatObj.kind : 'SPEND';
+        var nextKind = res.category ? res.category.kind : 'SPEND';
+        var spendChanged = (prevKind === 'SPEND') !== (nextKind === 'SPEND');
         updateRowCategoryUI(expId, res.category, res.category_source);
         if (res.category) {
           var msg = 'Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name;
           if (res.learned_count > 0) {
             msg += ' (+' + res.learned_count + ' similar updated)';
-            showToast(msg, false);
-            setTimeout(function () { window.location.reload(); }, 900);
-          } else {
-            showToast(msg, false);
+          }
+          showToast(msg, false);
+          if (res.learned_count > 0 || spendChanged) {
+            setTimeout(function () { window.location.reload(); }, 800);
           }
         } else {
           showToast('Cleared category on ' + (res.merchant || 'expense'), false);
+          if (spendChanged) {
+            setTimeout(function () { window.location.reload(); }, 800);
+          }
         }
       })
       .catch(function () {

@@ -20,6 +20,10 @@
       <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>Monthly</span>
     </a>
+    <a href="{% url 'expenses_subscriptions' %}?fy={{ fy_start }}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Subscriptions" title="Subscriptions &amp; Recurring Bills">
+      <span class="material-symbols-outlined text-lg">subscriptions</span>
+      <span class="hidden sm:inline">Subscriptions</span>
+    </a>
     <a href="{% url 'expenses_statements' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Card statements" title="Card statements">
       <span class="material-symbols-outlined text-lg">request_quote</span>
       <span class="hidden sm:inline">Statements</span>
@@ -608,32 +612,55 @@
                 {% if ms.category %}
                 <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-200/80 border border-[var(--v-hairline)] text-base-content/80">{{ ms.category.name }}</span>
                 {% endif %}
+                {% if ms.payment_mode == 'ONLINE' %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25">Online</span>
+                {% else %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-content/8 text-base-content/75">Cash{% if ms.auto_log %} · Auto-log{% endif %}</span>
+                {% endif %}
                 {% if not ms.is_active %}
                 <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25">Paused</span>
                 {% endif %}
               </div>
               <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
-                {{ ms.get_frequency_display }} · Day {{ ms.billing_day }}{% if ms.payment_source %} · {{ ms.payment_source.short_name }}{% endif %}{% if ms.notes %} · {{ ms.notes|truncatechars:40 }}{% endif %}
+                {{ ms.get_frequency_display }} · Day {{ ms.billing_day }}{% if ms.match_keyword %} · Match: <span class="font-mono text-sky-300/90">{{ ms.match_keyword }}</span>{% endif %}{% if ms.payment_source %} · {{ ms.payment_source.short_name }}{% endif %}{% if ms.notes %} · {{ ms.notes|truncatechars:40 }}{% endif %}
               </div>
             </div>
           </div>
 
-          <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+          <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0 flex-wrap">
             <span class="text-sm font-extrabold tabular-nums text-violet-400 mr-1">{{ ms.amount|inr }}</span>
             {% if ms.is_active %}
-              {% if ms.logged_this_month %}
+              {% if ms.current_month_status == 'ONLINE' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                <span class="material-symbols-outlined text-xs">link</span>{{ today|date:"M" }} paid online
+              </span>
+              {% elif ms.current_month_status == 'CASH' %}
               <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
                 <span class="material-symbols-outlined text-xs">check_circle</span>{{ today|date:"M" }} logged
               </span>
               {% else %}
-              <form method="post" action="{% url 'expenses_subscription_log' ms.pk %}">
-                {% csrf_token %}
-                <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
-                <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer" title="Log into {{ today|date:'F' }} expenses">
-                  <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
-                  <span>Log {{ today|date:"M" }}</span>
-                </button>
-              </form>
+                {% if ms.link_candidates %}
+                {% with cand=ms.link_candidates.0 %}
+                <form method="post" action="{% url 'expenses_subscription_link' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="expense_id" value="{{ cand.pk }}">
+                  <input type="hidden" name="learn_keyword" value="1">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+                  <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }} and remember for future months">
+                    <span class="material-symbols-outlined text-sm">link</span>
+                    <span>Link {{ cand.merchant|truncatechars:14 }}</span>
+                  </button>
+                </form>
+                {% endwith %}
+                {% endif %}
+                <form method="post" action="{% url 'expenses_subscription_log' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
+                  <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer" title="Log as cash / manual expense into {{ today|date:'F' }}">
+                    <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
+                    <span>Log Cash</span>
+                  </button>
+                </form>
               {% endif %}
             {% endif %}
             <button type="button" onclick="openManualSubModal({{ ms.pk }})"
@@ -886,179 +913,11 @@
 {% endif %}
 
 {{ chart|json_script:"expense-year-chart" }}
-{{ manual_subs_payload|json_script:"manual-subs-data" }}
-
-{# Add / Edit Manual Subscription Modal (Car Cleaning, Maid, Maintenance, etc.) #}
-<dialog id="manualSubModal" class="modal modal-bottom sm:modal-middle">
-  <div class="modal-box max-w-md p-0 max-h-[90dvh] flex flex-col bg-base-100 border border-[var(--v-hairline-strong)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
-    <div class="v-modal-header flex items-center justify-between px-5 py-3.5 border-b border-[var(--v-hairline)] bg-base-200/50 shrink-0">
-      <div class="flex items-center gap-2.5 min-w-0">
-        <span class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
-          <span class="material-symbols-outlined text-lg">subscriptions</span>
-        </span>
-        <div class="min-w-0">
-          <h3 class="font-bold text-base text-base-content truncate" id="msubModalTitle">Add Manual Subscription</h3>
-          <p class="text-xs text-base-content/60 truncate">Track Maid, Car Cleaning, Maintenance &amp; more</p>
-        </div>
-      </div>
-      <button type="button" class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 text-base-content/60 hover:text-base-content cursor-pointer"
-              onclick="closeModal('manualSubModal')" aria-label="Close">
-        <span class="material-symbols-outlined text-lg">close</span>
-      </button>
-    </div>
-
-    <form method="post" id="manualSubForm" action="{% url 'expenses_subscription_add' %}" class="overflow-y-auto px-5 py-4 flex flex-col gap-3.5 scrollbar-thin">
-      {% csrf_token %}
-      <input type="hidden" name="next" value="{{ request.get_full_path }}#yrSectionSubscriptions">
-      <input type="hidden" name="is_active" id="msubIsActive" value="1">
-
-      {# Quick-fill household presets (shown on create) #}
-      <div id="msubPresets">
-        <div class="text-xs font-semibold text-base-content/65 mb-1.5">Quick presets</div>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Maid', 'Household & Services')">Maid</button>
-          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Car Cleaning', 'Household & Services')">Car Cleaning</button>
-          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Society Maintenance', 'Rent & Housing')">Maintenance</button>
-          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Cook', 'Household & Services')">Cook</button>
-          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Broadband', 'Subscriptions')">Broadband</button>
-        </div>
-      </div>
-
-      <label class="flex flex-col gap-1">
-        <span class="text-xs font-semibold text-base-content/75">Subscription / Service Name</span>
-        <input type="text" name="name" id="msubName" required maxlength="100" placeholder="e.g. Car Cleaning, Maid, Maintenance"
-               class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
-      </label>
-
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Amount (₹)</span>
-          <input type="text" name="amount" id="msubAmount" inputmode="decimal" required placeholder="e.g. 1500"
-                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm font-bold tabular-nums">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Category</span>
-          <select name="category" id="msubCategory" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
-            <option value="">Uncategorised</option>
-            {% for c in categories %}
-            <option value="{{ c.pk }}" data-name="{{ c.name }}">{{ c.name }}</option>
-            {% endfor %}
-          </select>
-        </label>
-      </div>
-
-      <div class="grid grid-cols-2 gap-3">
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Frequency</span>
-          <select name="frequency" id="msubFrequency" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
-            <option value="MONTHLY">Monthly</option>
-            <option value="QUARTERLY">Quarterly</option>
-            <option value="YEARLY">Yearly</option>
-          </select>
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Billing Day (1–31)</span>
-          <input type="number" name="billing_day" id="msubBillingDay" min="1" max="31" value="1" inputmode="numeric"
-                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
-        </label>
-      </div>
-
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Starts From</span>
-          <input type="date" name="start_date" id="msubStartDate" value="{{ today|date:'Y-m-d' }}"
-                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold text-base-content/75">Payment Method (Optional)</span>
-          <select name="payment_source" id="msubSource" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
-            <option value="">Cash / Manual</option>
-            {% for ps in payment_sources %}<option value="{{ ps.pk }}">{{ ps.display_name }}</option>{% endfor %}
-          </select>
-        </label>
-      </div>
-
-      <label class="flex flex-col gap-1">
-        <span class="text-xs font-semibold text-base-content/75">Notes (Optional)</span>
-        <input type="text" name="notes" id="msubNotes" maxlength="255" placeholder="e.g. Morning car wash, paid via UPI"
-               class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
-      </label>
-
-      <label id="msubLogNowRow" class="flex items-center gap-2.5 cursor-pointer p-3 min-h-11 rounded-xl bg-primary/8 border border-primary/20">
-        <input type="checkbox" name="log_current_month" id="msubLogNow" value="1" checked class="checkbox checkbox-sm checkbox-primary rounded shrink-0">
-        <span class="text-xs text-base-content/85 leading-snug">Also log this charge into <strong>{{ today|date:"F" }}</strong> expenses now</span>
-      </label>
-
-      <div class="v-modal-footer flex items-center justify-end gap-2 pt-3 border-t border-[var(--v-hairline)]">
-        <button type="button" class="btn btn-ghost btn-sm !min-h-11 lg:!min-h-9 px-3.5 cursor-pointer rounded-lg" onclick="closeModal('manualSubModal')">Cancel</button>
-        <button type="submit" class="btn btn-primary btn-sm !min-h-11 lg:!min-h-9 px-5 cursor-pointer rounded-lg font-bold" id="msubSubmitBtn">Save Subscription</button>
-      </div>
-    </form>
-  </div>
-  <form method="dialog" class="modal-backdrop"><button>close</button></form>
-</dialog>
+{% with msub_next_url=request.get_full_path|add:"#yrSectionSubscriptions" %}
+{% include 'expenses/_manual_sub_modal.html' %}
+{% endwith %}
 
 <script>
-var _msubAddUrl = "{% url 'expenses_subscription_add' %}";
-var _msubDataEl = document.getElementById('manual-subs-data');
-var _msubData = _msubDataEl ? JSON.parse(_msubDataEl.textContent || '{}') : {};
-
-function applyMsubPreset(name, preferredCat) {
-  var nameInp = document.getElementById('msubName');
-  var catSel = document.getElementById('msubCategory');
-  if (nameInp) nameInp.value = name;
-  if (catSel && preferredCat) {
-    for (var i = 0; i < catSel.options.length; i++) {
-      if ((catSel.options[i].getAttribute('data-name') || '').toLowerCase() === preferredCat.toLowerCase()) {
-        catSel.value = catSel.options[i].value;
-        break;
-      }
-    }
-  }
-  var amtInp = document.getElementById('msubAmount');
-  if (amtInp) amtInp.focus();
-}
-
-function openManualSubModal(id) {
-  var form = document.getElementById('manualSubForm');
-  if (!form) return;
-  form.reset();
-  var sub = id ? _msubData[String(id)] : null;
-  var titleEl = document.getElementById('msubModalTitle');
-  var presetsEl = document.getElementById('msubPresets');
-  var logRow = document.getElementById('msubLogNowRow');
-
-  if (sub) {
-    form.action = '/expenses/subscriptions/' + sub.id + '/edit/';
-    if (titleEl) titleEl.textContent = 'Edit Subscription';
-    if (presetsEl) presetsEl.classList.add('hidden');
-    if (logRow) logRow.classList.add('hidden');
-    document.getElementById('msubName').value = sub.name || '';
-    document.getElementById('msubAmount').value = String(sub.amount || '').replace(/\.00$/, '');
-    document.getElementById('msubCategory').value = sub.category || '';
-    document.getElementById('msubFrequency').value = sub.frequency || 'MONTHLY';
-    document.getElementById('msubBillingDay').value = sub.billing_day || 1;
-    document.getElementById('msubStartDate').value = sub.start_date || '';
-    document.getElementById('msubSource').value = sub.payment_source || '';
-    document.getElementById('msubNotes').value = sub.notes || '';
-    document.getElementById('msubIsActive').value = sub.is_active ? '1' : '';
-  } else {
-    form.action = _msubAddUrl;
-    if (titleEl) titleEl.textContent = 'Add Manual Subscription';
-    if (presetsEl) presetsEl.classList.remove('hidden');
-    if (logRow) logRow.classList.remove('hidden');
-    document.getElementById('msubStartDate').value = '{{ today|date:"Y-m-d" }}';
-    document.getElementById('msubIsActive').value = '1';
-    document.getElementById('msubLogNow').checked = true;
-  }
-  openModal('manualSubModal');
-  if (!sub) {
-    setTimeout(function () {
-      var n = document.getElementById('msubName');
-      if (n) n.focus();
-    }, 60);
-  }
-}
 function toggleYearCategories() {
   var rows = document.querySelectorAll('.exp-ycat-more');
   var btnTxt = document.getElementById('expYearCatTxt');

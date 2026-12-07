@@ -298,6 +298,12 @@ def is_utility_bill_email(sender: str | None, subject: str | None, body: str | N
 def classify(sender: str | None, subject: str | None, body: str | None) -> str:
     """Return one of TXN, STATEMENT, CARD_PAYMENT, IGNORED for an email."""
     text = f'{subject}\n{body}'
+    if is_utility_bill_email(sender, subject, body):
+        if _HARD_NOISE_RE.search(text):
+            return 'IGNORED'
+        if _AMOUNT_RE.search(text) or _FOREIGN_AMOUNT_RE.search(text) or _AMOUNT_SUFFIX_RE.search(text):
+            return 'TXN'
+        return 'IGNORED'
     if _STATEMENT_SUBJECT.search(subject or '') and _STATEMENT_BODY.search(body or ''):
         if _NON_CARD_STMT_RE.search(text) and not _CARD_ONLY_RE.search(text):
             return 'IGNORED'
@@ -308,10 +314,6 @@ def classify(sender: str | None, subject: str | None, body: str | None) -> str:
         return 'CARD_PAYMENT'
     if not _AMOUNT_RE.search(text) and not _FOREIGN_AMOUNT_RE.search(text) and not _AMOUNT_SUFFIX_RE.search(text):
         return 'IGNORED'
-    if is_utility_bill_email(sender, subject, body):
-        if _HARD_NOISE_RE.search(text):
-            return 'IGNORED'
-        return 'TXN'
     if _NOISE.search(text):
         return 'IGNORED'
     if _PAYMENT_RECEIPT_WORDS.search(text) or _DEBIT_WORDS.search(text) or _CREDIT_WORDS.search(text):
@@ -329,6 +331,8 @@ _CARD_STATEMENT_WORDS = re.compile(
 
 def looks_like_card_statement(subject: str | None, body: str | None, has_pdf: bool) -> bool:
     """A credit-card statement email whose totals live only in the attached PDF."""
+    if is_utility_bill_email('', subject, body):
+        return False
     full = f'{subject}\n{body}'
     if _NON_CARD_STMT_RE.search(full) and not _CARD_ONLY_RE.search(full):
         return False

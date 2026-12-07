@@ -521,6 +521,22 @@ def _resolve_subscription_service(e: Expense) -> tuple[str, str]:
     return name, icon
 
 
+def subscription_q() -> Q:
+    """Shared Q filter identifying recurring subscription & telecom/broadband expenses."""
+    q = (
+        Q(category__name__icontains='subscription')
+        | Q(merchant_key__in=SUBSCRIPTION_BRANDS.keys())
+        | Q(dedupe_key__startswith='msub:')
+        | Q(manual_subscription__isnull=False)
+    )
+    for term in (
+        'netflix', 'spotify', 'hotstar', 'youtube', 'openai', 'chatgpt',
+        'prime video', 'amazon prime', 'airtel', 'jiofiber', 'act fibernet', 'tata play',
+    ):
+        q |= Q(merchant__icontains=term)
+    return q
+
+
 def subscription_summary(
     group: AccountGroup,
     fy_start: int,
@@ -538,21 +554,12 @@ def subscription_summary(
     if month_keys is None:
         month_keys = [shift_month(fy_start, 4, i) for i in range(12)]
 
-    sub_q = (
-        Q(category__name__icontains='subscription')
-        | Q(merchant_key__in=SUBSCRIPTION_BRANDS.keys())
-        | Q(dedupe_key__startswith='msub:')
-    )
-    for term in (
-        'netflix', 'spotify', 'hotstar', 'youtube', 'openai', 'chatgpt',
-        'prime video', 'amazon prime', 'airtel', 'jiofiber', 'act fibernet', 'tata play',
-    ):
-        sub_q |= Q(merchant__icontains=term)
+    sub_q = subscription_q()
 
     sub_expenses = list(
         qs.filter(sub_q)
         .exclude(refunded_amount__gte=F('amount'), amount__gt=ZERO)
-        .select_related('category', 'payment_source')
+        .select_related('category', 'payment_source', 'manual_subscription', 'manual_subscription__category')
         .order_by('txn_date', 'id')
     )
 
@@ -574,6 +581,7 @@ def subscription_summary(
     total_spend = ZERO
     total_count = 0
     logged_msub_keys: set[str] = set()
+    linked_msub_months: dict[tuple[int, int, int], str] = {}
 
     for e in sub_expenses:
         net = max(ZERO, e.amount - (e.refunded_amount or ZERO))
@@ -581,8 +589,13 @@ def subscription_summary(
             continue
         if e.dedupe_key and e.dedupe_key.startswith('msub:'):
             logged_msub_keys.add(e.dedupe_key)
-        svc_name, svc_icon = _resolve_subscription_service(e)
         key = (e.txn_date.year, e.txn_date.month)
+        if e.manual_subscription_id:
+            linked_msub_months[(e.manual_subscription_id, key[0], key[1])] = 'CASH' if e.source == 'MANUAL' else 'ONLINE'
+            svc_name = e.manual_subscription.name
+            svc_icon = e.manual_subscription.icon
+        else:
+            svc_name, svc_icon = _resolve_subscription_service(e)
         item = {
             'id': e.pk,
             'service': svc_name,
@@ -593,7 +606,7 @@ def subscription_summary(
             'day_label': e.txn_date.strftime('%d %b'),
             'payment_source': e.payment_source.display_name if e.payment_source else '',
             'category_name': e.category.name if e.category else '',
-            'is_manual': bool(e.dedupe_key and e.dedupe_key.startswith('msub:')),
+            'is_manual': bool(e.manual_subscription_id or (e.dedupe_key and e.dedupe_key.startswith('msub:'))),
         }
         by_month_items[key].append(item)
         total_spend += net
@@ -615,8 +628,51 @@ def subscription_summary(
         manual_qs = manual_qs.exclude(category__name=INVESTMENT_CATEGORY)
     manual_subs = list(manual_qs)
     cur_ym = (today.year, today.month)
+    from .subscriptions import find_link_candidates
+
+    # Also inspect all live linked DEBIT expenses (even if recategorised) so manual subscriptions never double-count.
+    if manual_subs:
+        for m_id, m_dt, m_src, m_dkey in Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            direction='DEBIT',
+            txn_date__gte=start,
+            txn_date__lte=end,
+        ).filter(
+            Q(manual_subscription_id__in=[s.pk for s in manual_subs]) | Q(dedupe_key__startswith='msub:')
+        ).values_list('manual_subscription_id', 'txn_date', 'source', 'dedupe_key'):
+            if m_dkey and m_dkey.startswith('msub:'):
+                logged_msub_keys.add(m_dkey)
+            if m_id:
+                linked_msub_months.setdefault((m_id, m_dt.year, m_dt.month), 'CASH' if m_src == 'MANUAL' else 'ONLINE')
+
+    cur_month_debits = list(
+        Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            direction='DEBIT',
+            manual_subscription__isnull=True,
+            txn_date__year=today.year,
+            txn_date__month=today.month,
+        )
+        .exclude(source='MANUAL')
+        .select_related('category', 'payment_source')
+    )
+    if hide_investments:
+        cur_month_debits = [e for e in cur_month_debits if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
+
     for msub in manual_subs:
-        msub.logged_this_month = f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}' in logged_msub_keys
+        dkey_now = f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}'
+        now_status = linked_msub_months.get((msub.pk, today.year, today.month))
+        if not now_status and dkey_now in logged_msub_keys:
+            now_status = 'CASH'
+        msub.current_month_status = now_status or 'PENDING'
+        msub.logged_this_month = bool(now_status)
+        msub.link_candidates = (
+            find_link_candidates(msub, today.year, today.month, month_expenses=cur_month_debits, hide_investments=hide_investments)
+            if (msub.is_active and not now_status and msub.due_in_month(today.year, today.month))
+            else []
+        )
         if not msub.is_active:
             continue
         rec = by_service[msub.name]
@@ -632,7 +688,7 @@ def subscription_summary(
             if (y, m) > cur_ym or not msub.due_in_month(y, m):
                 continue
             dkey = f'msub:{msub.pk}:{y:04d}-{m:02d}'
-            if dkey in logged_msub_keys or (y, m) in rec['logged_months']:
+            if dkey in logged_msub_keys or (msub.pk, y, m) in linked_msub_months or (y, m) in rec['logged_months']:
                 continue
             day_num = min(msub.billing_day or 1, 28)
             sched_date = datetime.date(y, m, day_num)
@@ -720,7 +776,12 @@ def subscription_summary(
         'avg_month': avg_month,
         'months': months,
         'services': services,
+        'auto_services': [s for s in services if not s['is_manual']],
         'manual_subscriptions': manual_subs,
+        'manual_monthly_commitment': sum((s.monthly_equivalent for s in manual_subs if s.is_active), ZERO),
+        'pending_this_month_count': sum(
+            1 for s in manual_subs if s.is_active and s.current_month_status == 'PENDING' and s.due_in_month(today.year, today.month)
+        ),
         'has_subscriptions': total_spend > ZERO or len(sub_expenses) > 0 or len(manual_subs) > 0,
     }
 

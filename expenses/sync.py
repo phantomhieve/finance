@@ -210,6 +210,8 @@ def _post_ingest(group, since_date, new_expense_ids=()):
     retry_locked_statements(group)
     retry_failed_statements(group)
     reconcile_refunds(group)
+    from .subscriptions import reconcile_manual_subscriptions
+    reconcile_manual_subscriptions(group, since=since_date)
     ai_categorise_pending(group)
     settled = settle_internal_movements(group, since_date)
     affected = list(

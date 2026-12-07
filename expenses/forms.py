@@ -122,25 +122,36 @@ class StatementUploadForm(forms.Form):
 
 
 class ManualSubscriptionForm(forms.ModelForm):
-    log_current_month = forms.BooleanField(required=False, initial=True)
+    log_current_month = forms.BooleanField(required=False, initial=False)
 
     class Meta:
         model = ManualSubscription
         fields = [
-            'name', 'amount', 'category', 'frequency', 'billing_day',
+            'name', 'amount', 'category', 'frequency', 'payment_mode',
+            'match_keyword', 'auto_log', 'billing_day',
             'start_date', 'payment_source', 'notes', 'is_active',
         ]
         widgets = {'start_date': forms.DateInput(attrs={'type': 'date'})}
 
     def __init__(self, *args, group=None, hide_investments=False, **kwargs):
-        super().__init__(*args, group=None, **kwargs) if False else super().__init__(*args, **kwargs)
-        cats = ExpenseCategory.objects.filter(group=group)
+        super().__init__(*args, **kwargs)
+        cats = ExpenseCategory.objects.filter(group=group, kind='SPEND')
         if hide_investments:
             cats = cats.exclude(name=INVESTMENT_CATEGORY)
         self.fields['category'].queryset = cats
         self.fields['payment_source'].queryset = PaymentSource.objects.filter(group=group)
-        for fname in ('category', 'billing_day', 'start_date', 'payment_source', 'notes', 'is_active'):
+        for fname in (
+            'category', 'payment_mode', 'match_keyword', 'auto_log',
+            'billing_day', 'start_date', 'payment_source', 'notes', 'is_active',
+        ):
             self.fields[fname].required = False
+
+    def clean_payment_mode(self):
+        mode = (self.cleaned_data.get('payment_mode') or 'CASH').upper()
+        return mode if mode in ('ONLINE', 'CASH') else 'CASH'
+
+    def clean_match_keyword(self):
+        return (self.cleaned_data.get('match_keyword') or '').strip()
 
     def clean_name(self):
         name = (self.cleaned_data.get('name') or '').strip()

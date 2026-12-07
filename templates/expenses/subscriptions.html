@@ -1,0 +1,452 @@
+{% extends 'base.html' %}
+{% load indian_format %}
+
+{% block title %}Subscriptions &amp; Recurring · {{ summary.label }} | Vault{% endblock %}
+
+{% block page_header %}
+<header class="v-page-header">
+  <div class="min-w-0">
+    <h1 class="v-title">Subscriptions</h1>
+    <p class="v-subtitle tabular-nums">Digital, telecom &amp; household recurring commitments · {{ summary.label }}</p>
+  </div>
+
+  <div class="v-toolbar">
+    <div class="fy-tabs" id="subsFySwitcher">
+      {% for fy in fy_options %}
+      <a href="?fy={{ fy }}" class="fy-tab !min-h-11 lg:!min-h-8 inline-flex items-center {% if fy == fy_start %}fy-tab-active fy-visible{% endif %} tabular-nums">{{ fy }}-{{ fy|add:1 }}</a>
+      {% endfor %}
+    </div>
+    <a href="{% url 'expenses_home' %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9" title="Back to monthly ledger">
+      <span class="material-symbols-outlined text-lg">arrow_back</span>
+      <span class="hidden sm:inline">Monthly</span>
+    </a>
+    <a href="{% url 'expenses_year' %}?fy={{ fy_start }}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Annual Financial Year View" title="Annual Financial Year View">
+      <span class="material-symbols-outlined text-lg">calendar_month</span>
+      <span class="hidden sm:inline">Year View</span>
+    </a>
+    <button type="button" onclick="openManualSubModal()" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 gap-1.5 font-bold cursor-pointer">
+      <span class="material-symbols-outlined text-lg">add</span>
+      <span>Add Subscription</span>
+    </button>
+  </div>
+</header>
+{% endblock %}
+
+{% block content %}
+
+{# --- 1. SIGNATURE LEDGER SUMMARY BAND --- #}
+<section class="v-ledger-band mb-5 animate-up" aria-label="Recurring subscriptions summary">
+  <div class="v-lead-cell">
+    <div class="v-lead-label">
+      <span>Recurring Spend · {{ summary.label }}</span>
+      {% if subs.share_pct %}
+      <span class="text-xs font-semibold text-violet-300 tabular-nums px-2 py-0.5 rounded-full bg-violet-500/10 border border-violet-500/20">
+        {{ subs.share_pct }}% of FY spend
+      </span>
+      {% endif %}
+    </div>
+
+    <div class="v-lead-figure-row">
+      <span class="v-lead-figure tabular-nums text-violet-400">
+        {% if subs.avg_month %}{{ subs.avg_month|inr }}{% else %}₹0{% endif %}<span class="text-base sm:text-lg font-semibold text-base-content/55">/mo</span>
+      </span>
+      {% if subs.pending_this_month_count %}
+      <span class="v-delta v-delta-caution tabular-nums">
+        {{ subs.pending_this_month_count }} due this month
+      </span>
+      {% elif manual_subs %}
+      <span class="v-delta v-delta-pos">All settled for {{ today|date:"M" }}</span>
+      {% endif %}
+    </div>
+
+    <div class="v-lead-sub tabular-nums">
+      FY total <strong class="text-base-content">{{ subs.total|inr }}</strong> across {{ subs.services_count }} service{{ subs.services_count|pluralize }} ({{ subs.count }} charge{{ subs.count|pluralize }}).
+    </div>
+
+    {% if subs.services %}
+    <div class="v-horizon">
+      <div class="v-horizon-bar">
+        {% for s in subs.services|slice:":5" %}
+        <span class="v-horizon-seg" style="width:{% widthratio s.total subs.total 100 %}%;background:{% cycle '#8b5cf6' '#6366f1' '#10b981' '#f59e0b' '#38bdf8' %};" title="{{ s.name }}: {{ s.total|inr }}"></span>
+        {% endfor %}
+      </div>
+      <div class="v-horizon-legend">
+        {% for s in subs.services|slice:":4" %}
+        <div class="v-horizon-item">
+          <span class="v-horizon-dot" style="background:{% cycle '#8b5cf6' '#6366f1' '#10b981' '#f59e0b' %};"></span>
+          <span class="truncate max-w-[100px]">{{ s.name }}:</span>
+          <span class="v-horizon-amount tabular-nums">{{ s.total|inr_short }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="v-stat-grid">
+    <div class="v-stat-cell">
+      <div class="v-stat-label">Active Services</div>
+      <div class="v-stat-value text-base-content tabular-nums">{{ subs.services_count }}</div>
+      <div class="v-stat-sub">Digital, telecom &amp; offline</div>
+    </div>
+
+    <div class="v-stat-cell">
+      <div class="v-stat-label">Household / Manual</div>
+      <div class="v-stat-value text-violet-400 tabular-nums">{{ subs.manual_monthly_commitment|inr_short }}<span class="text-xs font-normal opacity-60">/mo</span></div>
+      <div class="v-stat-sub tabular-nums">{{ manual_subs|length }} tracked rule{{ manual_subs|length|pluralize }}</div>
+    </div>
+
+    <div class="v-stat-cell">
+      <div class="v-stat-label">Auto-Detected</div>
+      <div class="v-stat-value text-sky-400 tabular-nums">{{ subs.auto_services|length }}</div>
+      <div class="v-stat-sub">Airtel, SaaS, streaming</div>
+    </div>
+
+    <div class="v-stat-cell">
+      <div class="v-stat-label">Due in {{ today|date:"M" }}</div>
+      <div class="v-stat-value tabular-nums {% if subs.pending_this_month_count %}text-amber-400{% else %}text-emerald-400{% endif %}">
+        {{ subs.pending_this_month_count }}
+      </div>
+      <div class="v-stat-sub">{% if subs.pending_this_month_count %}Link online or log cash{% else %}Nothing pending{% endif %}</div>
+    </div>
+  </div>
+</section>
+
+{# --- MOBILE SEGMENTED SWITCHER (< lg) --- #}
+<div class="flex lg:hidden bg-base-300/60 p-1 rounded-xl mb-4 text-xs font-semibold border border-base-content/10 gap-1" role="tablist" aria-label="Subscriptions sections">
+  <button type="button" role="tab" aria-selected="true" id="subPageTabManualBtn" onclick="switchSubPageTab('manual')"
+          class="v-segmented-item flex-1 !min-h-11 px-2.5 rounded-lg transition-all bg-base-100 text-primary shadow-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1">
+    <span class="material-symbols-outlined text-sm">home_work</span>
+    <span>Manual</span>
+    <span class="text-xs opacity-65 tabular-nums">({{ manual_subs|length }})</span>
+  </button>
+  <button type="button" role="tab" aria-selected="false" id="subPageTabAutoBtn" onclick="switchSubPageTab('auto')"
+          class="v-segmented-item flex-1 !min-h-11 px-2.5 rounded-lg transition-all opacity-70 hover:opacity-100 cursor-pointer inline-flex items-center justify-center gap-1">
+    <span class="material-symbols-outlined text-sm">auto_awesome</span>
+    <span>Detected</span>
+    <span class="text-xs opacity-65 tabular-nums">({{ subs.auto_services|length }})</span>
+  </button>
+  <button type="button" role="tab" aria-selected="false" id="subPageTabCalBtn" onclick="switchSubPageTab('calendar')"
+          class="v-segmented-item flex-1 !min-h-11 px-2.5 rounded-lg transition-all opacity-70 hover:opacity-100 cursor-pointer inline-flex items-center justify-center gap-1">
+    <span class="material-symbols-outlined text-sm">calendar_view_month</span>
+    <span>Cadence</span>
+  </button>
+</div>
+
+{# --- 2. ASYMMETRIC WORKBENCH (7 cols Manual/Household + 5 cols Auto-Detected) --- #}
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start mb-5">
+
+  {# LEFT: Manual & Household Subscriptions #}
+  <section id="subPageSecManual" class="lg:col-span-7 v-panel !self-stretch !w-full max-w-full min-w-0 animate-up">
+    <div class="v-panel-header flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center gap-2">
+        <span class="material-symbols-outlined text-base text-violet-400">home_work</span>
+        <h2 class="v-panel-title">Manual &amp; Household Subscriptions</h2>
+      </div>
+      <button type="button" onclick="openManualSubModal()" class="v-btn v-btn-secondary !min-h-10 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer">
+        <span class="material-symbols-outlined text-sm">add</span>Add
+      </button>
+    </div>
+
+    {% if manual_subs %}
+    <div class="divide-y divide-[var(--v-hairline-subtle)]">
+      {% for ms in manual_subs %}
+      <div class="p-3.5 sm:px-4 flex flex-col gap-2.5 {% if not ms.is_active %}opacity-55{% endif %}">
+        <div class="flex items-start sm:items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="jw-type-avatar shrink-0" style="--h:{% if ms.category %}{{ ms.category.hue }}{% else %}275{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
+              <span class="icon-filled material-symbols-outlined text-base">{{ ms.icon }}</span>
+            </span>
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-bold text-sm text-base-content truncate">{{ ms.name }}</span>
+                {% if ms.category %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-200/80 border border-[var(--v-hairline)] text-base-content/80">{{ ms.category.name }}</span>
+                {% endif %}
+                {% if ms.payment_mode == 'ONLINE' %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25">Online</span>
+                {% else %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-medium bg-base-content/8 text-base-content/75">Cash{% if ms.auto_log %} · Auto-log{% endif %}</span>
+                {% endif %}
+                {% if not ms.is_active %}
+                <span class="px-1.5 py-0.5 rounded-md text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25">Paused</span>
+                {% endif %}
+              </div>
+              <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
+                {{ ms.get_frequency_display }} · Day {{ ms.billing_day }}{% if ms.match_keyword %} · Match: <span class="font-mono text-sky-300/90">{{ ms.match_keyword }}</span>{% endif %}{% if ms.payment_source %} · {{ ms.payment_source.short_name }}{% endif %}{% if ms.notes %} · {{ ms.notes|truncatechars:45 }}{% endif %}
+              </div>
+            </div>
+          </div>
+
+          <div class="text-right shrink-0">
+            <div class="text-sm sm:text-base font-extrabold tabular-nums text-violet-400">{{ ms.amount|inr }}</div>
+            <div class="text-xs text-base-content/55 tabular-nums">{{ ms.get_frequency_display }}</div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--v-hairline-subtle)] flex-wrap">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            {% if ms.is_active %}
+              {% if ms.current_month_status == 'ONLINE' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                <span class="material-symbols-outlined text-xs">link</span>{{ today|date:"M" }} paid online
+              </span>
+              {% elif ms.current_month_status == 'CASH' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                <span class="material-symbols-outlined text-xs">check_circle</span>{{ today|date:"M" }} logged
+              </span>
+              {% else %}
+                {% if ms.link_candidates %}
+                {% with cand=ms.link_candidates.0 %}
+                <form method="post" action="{% url 'expenses_subscription_link' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="expense_id" value="{{ cand.pk }}">
+                  <input type="hidden" name="learn_keyword" value="1">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }} and auto-match future months">
+                    <span class="material-symbols-outlined text-sm">link</span>
+                    <span>Link {{ cand.merchant|truncatechars:16 }}</span>
+                  </button>
+                </form>
+                {% endwith %}
+                {% endif %}
+                <form method="post" action="{% url 'expenses_subscription_log' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer">
+                    <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
+                    <span>Log Cash</span>
+                  </button>
+                </form>
+              {% endif %}
+            {% else %}
+              <span class="text-xs text-base-content/55">Paused — not scheduled this month</span>
+            {% endif %}
+          </div>
+
+          <div class="flex items-center gap-1">
+            <button type="button" onclick="openManualSubModal({{ ms.pk }})"
+                    class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-primary cursor-pointer"
+                    aria-label="Edit {{ ms.name }}" title="Edit subscription">
+              <span class="material-symbols-outlined text-base">edit</span>
+            </button>
+            <form method="post" action="{% url 'expenses_subscription_toggle' ms.pk %}">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit"
+                      class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-amber-300 cursor-pointer"
+                      aria-label="{% if ms.is_active %}Pause{% else %}Resume{% endif %} {{ ms.name }}"
+                      title="{% if ms.is_active %}Pause{% else %}Resume{% endif %} subscription">
+                <span class="material-symbols-outlined text-base">{% if ms.is_active %}pause_circle{% else %}play_circle{% endif %}</span>
+              </button>
+            </form>
+            <form method="post" action="{% url 'expenses_subscription_delete' ms.pk %}" id="subHubDel{{ ms.pk }}" class="hidden">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+            </form>
+            <button type="button"
+                    onclick="confirmDelete('subHubDel{{ ms.pk }}', 'Delete manual subscription {{ ms.name|escapejs }}? Previously logged expenses stay in your ledger.')"
+                    class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 text-base-content/65 hover:text-rose-400 cursor-pointer"
+                    aria-label="Delete {{ ms.name }}" title="Delete subscription">
+              <span class="material-symbols-outlined text-base">delete_outline</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="v-empty py-12 px-4 text-center flex flex-col items-center justify-center gap-2.5">
+      <div class="w-12 h-12 rounded-2xl bg-violet-500/10 border border-violet-500/20 flex items-center justify-center">
+        <span class="material-symbols-outlined text-2xl text-violet-400">home_work</span>
+      </div>
+      <p class="font-bold text-sm text-base-content">No household subscriptions added yet</p>
+      <p class="text-xs text-base-content/60 max-w-xs">Add Maid, Car Cleaning, Society Maintenance, or Cook — track online UPI payments via auto-match or log cash bills in 1 tap.</p>
+      <button type="button" onclick="openManualSubModal()" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 px-4 text-xs font-bold gap-1 mt-1 cursor-pointer">
+        <span class="material-symbols-outlined text-base">add</span>Add Manual Subscription
+      </button>
+    </div>
+    {% endif %}
+  </section>
+
+  {# RIGHT: Auto-Detected Digital & Telecom Subscriptions #}
+  <section id="subPageSecAuto" class="lg:col-span-5 hidden lg:block v-panel !self-stretch !w-full max-w-full min-w-0 animate-up">
+    <div class="v-panel-header flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <span class="material-symbols-outlined text-base text-sky-400">auto_awesome</span>
+        <h2 class="v-panel-title">Auto-Detected Services</h2>
+      </div>
+      <span class="text-xs text-base-content/60 tabular-nums">{{ subs.auto_services|length }} service{{ subs.auto_services|length|pluralize }}</span>
+    </div>
+
+    {% if subs.auto_services %}
+    <div class="divide-y divide-[var(--v-hairline-subtle)]">
+      {% for s in subs.auto_services %}
+      <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ s.name|urlencode }}"
+         class="px-4 py-3 min-h-14 flex items-center gap-3 hover:bg-[var(--v-hover)] transition-colors cursor-pointer">
+        <div class="w-9 h-9 rounded-xl bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-lg">{{ s.icon }}</span>
+        </div>
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-bold text-sm text-base-content truncate">{{ s.name }}</span>
+            <span class="font-bold text-sm tabular-nums text-violet-400 shrink-0">{{ s.total|inr }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-2 text-xs text-base-content/60 mt-0.5 tabular-nums">
+            <span>{{ s.latest_amount|inr_short }}/charge · {{ s.count }} bill{{ s.count|pluralize }}</span>
+            <span class="px-1.5 py-0 rounded {% if s.months_active == 12 %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10{% endif %}">{{ s.months_active }}/12 mo</span>
+          </div>
+        </div>
+        <span class="material-symbols-outlined text-sm opacity-35 shrink-0">chevron_right</span>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="v-empty py-10 px-4 text-center flex flex-col items-center gap-2">
+      <span class="material-symbols-outlined text-2xl opacity-45">auto_awesome</span>
+      <p class="text-xs font-bold text-base-content/80">No auto-detected services in {{ summary.label }}</p>
+      <p class="text-xs text-base-content/55 max-w-xs">Airtel, Netflix, Spotify, Google Cloud/Workspace, OpenAI, and other recurring bills appear here automatically.</p>
+    </div>
+    {% endif %}
+  </section>
+
+</div>
+
+{# --- 3. 12-MONTH CADENCE MATRIX (Full Width) --- #}
+<section id="subPageSecCal" class="v-panel hidden lg:block mb-5 animate-up">
+  <div class="v-panel-header flex items-center justify-between gap-2 flex-wrap">
+    <div class="flex items-center gap-2">
+      <span class="material-symbols-outlined text-base text-violet-400">calendar_view_month</span>
+      <h2 class="v-panel-title">12-Month Billing Cadence · {{ summary.label }}</h2>
+    </div>
+    <span class="text-xs text-base-content/60 tabular-nums">Apr {{ fy_start }} → Mar {{ fy_start|add:1 }}</span>
+  </div>
+
+  <div class="v-panel-body">
+    {% if subs.services %}
+    {# Mobile 6x2 Pill Cards (< lg) #}
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--v-hairline)] border border-[var(--v-hairline)] rounded-xl overflow-hidden lg:hidden">
+      {% for s in subs.services %}
+      <div class="p-3.5 bg-[var(--v-sheet)] flex flex-col gap-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ s.name|urlencode }}"
+             class="flex items-center gap-2 min-w-0 hover:text-primary transition-colors">
+            <div class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-base">{{ s.icon }}</span>
+            </div>
+            <div class="min-w-0">
+              <div class="font-bold text-xs sm:text-sm truncate text-base-content">{{ s.name }}</div>
+              <div class="text-xs opacity-60 tabular-nums">{{ s.latest_amount|inr_short }} · {{ s.months_active }}/12 mo</div>
+            </div>
+          </a>
+          <span class="text-sm font-extrabold tabular-nums text-violet-400 shrink-0">{{ s.total|inr }}</span>
+        </div>
+        <div class="grid grid-cols-6 gap-1.5 pt-2 border-t border-[var(--v-hairline)]">
+          {% for mv in s.months_data %}
+          <a href="{% url 'expenses_home' %}?m={{ mv.param }}&q={{ s.name|urlencode }}"
+             class="flex flex-col items-center justify-center !min-h-11 rounded-lg text-xs font-bold tabular-nums {% if mv.paid %}bg-violet-500/20 text-violet-300 border border-violet-500/30{% elif mv.started %}bg-[var(--v-elevated)] opacity-55{% else %}opacity-30{% endif %}"
+             title="{{ mv.label }}: {% if mv.paid %}{{ mv.amount|inr }}{% elif mv.started %}No charge{% else %}Upcoming{% endif %}">
+            <span>{{ mv.label }}</span>
+            <span class="text-xs leading-none mt-0.5">{% if mv.paid %}✓{% else %}·{% endif %}</span>
+          </a>
+          {% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+
+    {# Desktop Matrix Table (lg+) #}
+    <div class="v-table-wrap hidden lg:block overflow-x-auto rounded-xl border border-[var(--v-hairline)] bg-base-300/20">
+      <table class="v-table v-table-sticky w-full text-xs">
+        <thead>
+          <tr class="text-xs opacity-60 border-b border-[var(--v-hairline)] bg-base-300/40">
+            <th class="py-2.5 pl-3 sticky left-0 bg-base-300 z-10 text-left">Service</th>
+            <th class="py-2.5 text-right v-num">Rate</th>
+            <th class="py-2.5 text-right v-num">FY Total</th>
+            <th class="py-2.5 text-center">Cadence</th>
+            {% for m in subs.months %}
+            <th class="py-2.5 text-center w-9 px-0.5">{{ m.label }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in subs.services %}
+          <tr class="hover:bg-[var(--v-hover)] border-b border-[var(--v-hairline-subtle)]">
+            <td class="py-2.5 pl-3 sticky left-0 bg-base-200/95 backdrop-blur-sm z-10">
+              <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ s.name|urlencode }}"
+                 class="flex items-center gap-2 hover:text-primary transition-colors">
+                <div class="w-6 h-6 rounded-lg bg-violet-500/15 flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-xs text-violet-400">{{ s.icon }}</span>
+                </div>
+                <span class="font-semibold text-xs truncate max-w-[160px]">{{ s.name }}</span>
+                {% if s.is_manual %}<span class="px-1 py-0 rounded text-xs font-semibold bg-primary/15 text-primary">Manual</span>{% endif %}
+              </a>
+            </td>
+            <td class="py-2.5 text-right v-num tabular-nums text-xs font-medium opacity-80">{{ s.latest_amount|inr_short }}</td>
+            <td class="py-2.5 text-right v-num tabular-nums text-xs font-bold text-violet-400">{{ s.total|inr }}</td>
+            <td class="py-2.5 text-center">
+              <span class="text-xs font-medium px-1.5 py-0.5 rounded tabular-nums {% if s.months_active == 12 %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10 opacity-75{% endif %}">
+                {{ s.months_active }}/12 mo
+              </span>
+            </td>
+            {% for mv in s.months_data %}
+            <td class="py-2.5 text-center px-0.5">
+              {% if mv.paid %}
+              <a href="{% url 'expenses_home' %}?m={{ mv.param }}&q={{ s.name|urlencode }}"
+                 class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-violet-500/20 text-violet-300 hover:bg-violet-600 hover:text-white transition-colors text-xs font-bold"
+                 title="{{ mv.label }}: {{ mv.amount|inr }}">✓</a>
+              {% elif mv.started %}
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-base-content/15" title="{{ mv.label }}: No charge"></span>
+              {% else %}
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-base-content/5" title="{{ mv.label }}: Upcoming"></span>
+              {% endif %}
+            </td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="v-empty py-8 text-center">
+      <p class="text-xs text-base-content/60">No subscription activity recorded for {{ summary.label }} yet.</p>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+{% include 'expenses/_manual_sub_modal.html' with msub_next_url=request.get_full_path %}
+
+<script>
+function switchSubPageTab(tab) {
+  var map = {
+    manual: document.getElementById('subPageSecManual'),
+    auto: document.getElementById('subPageSecAuto'),
+    calendar: document.getElementById('subPageSecCal')
+  };
+  var btns = {
+    manual: document.getElementById('subPageTabManualBtn'),
+    auto: document.getElementById('subPageTabAutoBtn'),
+    calendar: document.getElementById('subPageTabCalBtn')
+  };
+  Object.keys(map).forEach(function (k) {
+    var el = map[k];
+    if (!el) return;
+    var show = k === tab;
+    el.classList.toggle('hidden', !show);
+    el.classList.toggle('block', show);
+  });
+  Object.keys(btns).forEach(function (k) {
+    var b = btns[k];
+    if (!b) return;
+    var active = k === tab;
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+    b.classList.toggle('bg-base-100', active);
+    b.classList.toggle('text-primary', active);
+    b.classList.toggle('shadow-xs', active);
+    b.classList.toggle('font-bold', active);
+    b.classList.toggle('opacity-70', !active);
+  });
+}
+</script>
+{% endblock %}

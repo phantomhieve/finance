@@ -32,9 +32,16 @@ from .models import (
 )
 from .services import (
     INVESTMENT_CATEGORY, ai_categorise_pending, all_refunds_q, available_fys, ensure_default_categories,
-    fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, range_summary, reconcile_refunds, shift_month,
+    fy_summary, learn_category, manual_merchant, month_summary, monthly_trend, range_summary,
+    reconcile_refunds, shift_month, subscription_q,
 )
 from .statements import card_family_ids, read_pdf, reconcile, resolve_line, retry_locked_statements, upcoming_dues
+from .subscriptions import (
+    link_expense_to_subscription,
+    log_manual_subscription_expense,
+    pending_subscriptions_for_month,
+    reconcile_manual_subscriptions,
+)
 from .sync import sync_account
 
 logger = logging.getLogger(__name__)
@@ -245,12 +252,13 @@ def expenses_home(request):
     f_flagged = request.GET.get('flagged') == '1'
     f_refunds = request.GET.get('refunds') == '1'
     f_emis = request.GET.get('emis') == '1'
+    f_subs = request.GET.get('subs') == '1'
     f_query = request.GET.get('q', '').strip()
     raw_sort = request.GET.get('sort', 'date').strip()
     f_sort = raw_sort if raw_sort in ('date', 'amount_desc', 'amount_asc') else 'date'
 
     qs = (_expenses(request).filter(is_deleted=False, refund_of__isnull=True, txn_date__gte=summary['start'], txn_date__lte=summary['end'])
-          .select_related('category', 'payment_source', 'member'))
+          .select_related('category', 'payment_source', 'member', 'manual_subscription'))
     if f_cat == 'none':
         qs = qs.filter(category__isnull=True)
     elif f_cat.isdigit():
@@ -265,6 +273,8 @@ def expenses_home(request):
         qs = qs.filter(all_refunds_q())
     if f_emis:
         qs = qs.filter(is_emi=True)
+    if f_subs:
+        qs = qs.filter(subscription_q())
     if f_query:
         qs = qs.filter(Q(merchant__icontains=f_query) | Q(notes__icontains=f_query) | Q(merchant_raw__icontains=f_query))
     rows = _collapse_transfer_legs(list(qs), group, summary['start'], summary['end'], hide_investments=hide_inv)
@@ -310,9 +320,11 @@ def expenses_home(request):
         group, summary['start'], summary['end'], today=today,
         ongoing=summary['emi_summary']['ongoing'], hide_investments=hide_inv,
     )
+    pending_subs = pending_subscriptions_for_month(group, year, month, hide_investments=hide_inv) if not is_custom_range else []
     context = {
         'summary': summary,
         'emi_plan': emi_plan,
+        'pending_subs': pending_subs,
         'days': days,
         'row_count': len(rows),
         'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl) for e in rows},
@@ -337,8 +349,8 @@ def expenses_home(request):
         'total_dues_amount': total_dues_amount,
         'pending_passwords': pending_passwords,
         'f_cat': f_cat, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged,
-        'f_refunds': f_refunds, 'f_emis': f_emis, 'f_query': f_query, 'f_sort': f_sort,
-        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_refunds or f_emis or f_query or f_sort != 'date'),
+        'f_refunds': f_refunds, 'f_emis': f_emis, 'f_subs': f_subs, 'f_query': f_query, 'f_sort': f_sort,
+        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
         'quick_categories': [
             {'id': c.pk, 'name': c.name, 'icon': c.icon or 'category', 'hue': c.hue, 'kind': c.kind}
             for c in categories
@@ -375,7 +387,7 @@ def expenses_year(request):
     fy_start = parse_fy_param(request.GET.get('fy'), current)
     ensure_default_categories(group)
     summary = fy_summary(group, fy_start, today=today, hide_investments=hide_inv)
-    categories_qs = ExpenseCategory.objects.filter(group=group)
+    categories_qs = ExpenseCategory.objects.filter(group=group, kind='SPEND')
     if hide_inv:
         categories_qs = categories_qs.exclude(name=INVESTMENT_CATEGORY)
     categories = list(categories_qs)
@@ -387,6 +399,9 @@ def expenses_year(request):
             'amount': str(s.amount),
             'category': str(s.category_id or ''),
             'frequency': s.frequency,
+            'payment_mode': s.payment_mode,
+            'match_keyword': s.match_keyword,
+            'auto_log': s.auto_log,
             'billing_day': s.billing_day,
             'start_date': s.start_date.isoformat(),
             'payment_source': str(s.payment_source_id or ''),
@@ -415,42 +430,51 @@ def expenses_year(request):
     })
 
 
-def _log_manual_subscription_expense(sub: ManualSubscription, user, year: int, month: int) -> tuple[Expense, bool]:
-    """Idempotently log a ManualSubscription into the Expenses ledger for (year, month)."""
-    import calendar as _cal
-
-    dkey = f'msub:{sub.pk}:{year:04d}-{month:02d}'
-    existing = Expense.objects.filter(group=sub.group, dedupe_key=dkey).first()
-    if existing:
-        if existing.is_deleted:
-            existing.is_deleted = False
-            existing.amount = sub.amount
-            existing.category = sub.category
-            existing.save(update_fields=['is_deleted', 'amount', 'category', 'updated_at'])
-            return existing, True
-        return existing, False
-
-    last_day = _cal.monthrange(year, month)[1]
-    txn_date = datetime.date(year, month, min(max(1, sub.billing_day or 1), last_day))
-    expense = Expense(
-        group=sub.group,
-        amount=sub.amount,
-        direction='DEBIT',
-        txn_date=txn_date,
-        merchant=sub.name,
-        category=sub.category,
-        category_source='USER' if sub.category else 'NONE',
-        category_confidence=1.0 if sub.category else None,
-        payment_source=sub.payment_source,
-        notes=sub.notes,
-        source='MANUAL',
-        dedupe_key=dkey,
-        member=user,
-        created_by=user,
-    )
-    manual_merchant(expense)
-    expense.save()
-    return expense, True
+@_require_expenses
+def expenses_subscriptions(request):
+    """Dedicated Subscriptions & Recurring Bills hub (manual/offline + auto-detected digital/telecom)."""
+    group = _group(request)
+    hide_inv = _hides_investments(request)
+    today = timezone.localdate()
+    current = fy_start_year(today)
+    fy_start = parse_fy_param(request.GET.get('fy'), current)
+    ensure_default_categories(group)
+    summary = fy_summary(group, fy_start, today=today, hide_investments=hide_inv)
+    subs = summary['subscriptions']
+    categories_qs = ExpenseCategory.objects.filter(group=group, kind='SPEND')
+    if hide_inv:
+        categories_qs = categories_qs.exclude(name=INVESTMENT_CATEGORY)
+    categories = list(categories_qs)
+    manual_subs = subs.get('manual_subscriptions', [])
+    manual_subs_payload = {
+        str(s.pk): {
+            'id': s.pk,
+            'name': s.name,
+            'amount': str(s.amount),
+            'category': str(s.category_id or ''),
+            'frequency': s.frequency,
+            'payment_mode': s.payment_mode,
+            'match_keyword': s.match_keyword,
+            'auto_log': s.auto_log,
+            'billing_day': s.billing_day,
+            'start_date': s.start_date.isoformat(),
+            'payment_source': str(s.payment_source_id or ''),
+            'notes': s.notes,
+            'is_active': s.is_active,
+        }
+        for s in manual_subs
+    }
+    return render(request, 'expenses/subscriptions.html', {
+        'summary': summary,
+        'subs': subs,
+        'fy_start': fy_start,
+        'fy_options': available_fys(group, hide_investments=hide_inv),
+        'today': today,
+        'categories': categories,
+        'payment_sources': PaymentSource.objects.filter(group=group),
+        'manual_subs': manual_subs,
+        'manual_subs_payload': manual_subs_payload,
+    })
 
 
 @_require_expenses
@@ -468,18 +492,24 @@ def subscription_save(request, pk=None):
         sub.group = group
         if not sub.start_date:
             sub.start_date = timezone.localdate()
+        if sub.payment_mode != 'CASH':
+            sub.auto_log = False
         if pk is None:
             sub.is_active = True
             sub.created_by = request.user
         sub.save()
-        logged_msg = ''
-        if pk is None and form.cleaned_data.get('log_current_month') and sub.is_active:
+        extra_msg = ''
+        if sub.payment_mode == 'ONLINE' and sub.match_keyword and sub.is_active:
+            matched = reconcile_manual_subscriptions(group, since=sub.start_date)
+            if matched:
+                extra_msg = f' Auto-linked {matched} matching online transaction{"s" if matched != 1 else ""}.'
+        elif pk is None and sub.payment_mode == 'CASH' and form.cleaned_data.get('log_current_month') and sub.is_active:
             today = timezone.localdate()
             if sub.due_in_month(today.year, today.month):
-                _, created = _log_manual_subscription_expense(sub, request.user, today.year, today.month)
+                _, created = log_manual_subscription_expense(sub, request.user, today.year, today.month)
                 if created:
-                    logged_msg = f' Logged ₹{sub.amount:,.0f} into {today.strftime("%B")} expenses.'
-        messages.success(request, f'Saved subscription "{sub.name}".{logged_msg}')
+                    extra_msg = f' Logged ₹{sub.amount:,.0f} into {today.strftime("%B")} expenses.'
+        messages.success(request, f'Saved subscription "{sub.name}".{extra_msg}')
     else:
         messages.error(request, 'Could not save subscription — ' + _form_errors(form))
     return safe_redirect(request, 'expenses_year')
@@ -496,12 +526,34 @@ def subscription_log(request, pk):
     sub = get_object_or_404(qs, pk=pk)
     today = timezone.localdate()
     year, month = _parse_month(request.POST.get('m'), today)
-    _, created = _log_manual_subscription_expense(sub, request.user, year, month)
+    _, created = log_manual_subscription_expense(sub, request.user, year, month)
     mo_lbl = datetime.date(year, month, 1).strftime('%B %Y')
     if created:
         messages.success(request, f'Logged "{sub.name}" (₹{sub.amount:,.0f}) into {mo_lbl} expenses.')
     else:
-        messages.info(request, f'"{sub.name}" is already logged for {mo_lbl}.')
+        messages.info(request, f'"{sub.name}" is already tracked for {mo_lbl}.')
+    return safe_redirect(request, 'expenses_year')
+
+
+@_require_expenses
+@require_POST
+def subscription_link(request, pk):
+    """Link an existing online/statement Expense to a ManualSubscription (zero double-counting)."""
+    group = _group(request)
+    hide_inv = _hides_investments(request)
+    sub_qs = ManualSubscription.objects.filter(group=group)
+    if hide_inv:
+        sub_qs = sub_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    sub = get_object_or_404(sub_qs, pk=pk)
+    exp_raw = (request.POST.get('expense_id') or '').strip()
+    if not exp_raw.isdigit():
+        messages.error(request, 'Choose a valid transaction to link.')
+        return safe_redirect(request, 'expenses_year')
+    expense = get_object_or_404(_expenses(request), pk=int(exp_raw), is_deleted=False, direction='DEBIT')
+    learn_kw = request.POST.get('learn_keyword') in ('1', 'true', 'on', 'yes')
+    link_expense_to_subscription(sub, expense, learn_keyword=learn_kw)
+    extra = f' Saved "{sub.match_keyword}" to auto-match future months.' if (learn_kw and sub.match_keyword) else ''
+    messages.success(request, f'Linked {expense.merchant} (₹{expense.amount:,.0f}) to "{sub.name}".{extra}')
     return safe_redirect(request, 'expenses_year')
 
 
@@ -1154,6 +1206,7 @@ def source_merge(request, pk):
     with transaction.atomic():
         moved_exp = Expense.objects.filter(group=group, payment_source=source).update(payment_source=target)
         moved_st = CardStatement.objects.filter(group=group, payment_source=source).update(payment_source=target)
+        ManualSubscription.objects.filter(group=group, payment_source=source).update(payment_source=target)
         if source.statement_password_enc and not target.statement_password_enc:
             target.statement_password_enc = source.statement_password_enc
             target.save(update_fields=['statement_password_enc'])
@@ -1301,6 +1354,10 @@ def statement_unlock(request, pk):
     remaining = _unlock_lockout_remaining(statement.pk, request.user.pk)
     if remaining:
         messages.error(request, f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.')
+        return redirect('expenses_statement_detail', pk=statement.pk)
+
+    if not statement.pdf_blob:
+        messages.error(request, 'This statement no longer has an encrypted PDF stored. Upload the PDF again to unlock.')
         return redirect('expenses_statement_detail', pk=statement.pk)
 
     password = request.POST.get('password', '')

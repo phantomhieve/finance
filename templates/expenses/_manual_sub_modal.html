@@ -1,0 +1,230 @@
+{# Shared Add / Edit Manual Subscription Modal (included by subscriptions.html and year.html). #}
+{{ manual_subs_payload|json_script:"manual-subs-data" }}
+
+<dialog id="manualSubModal" class="modal modal-bottom sm:modal-middle">
+  <div class="modal-box max-w-md p-0 max-h-[90dvh] flex flex-col bg-base-100 border border-[var(--v-hairline-strong)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
+    <div class="v-modal-header flex items-center justify-between px-5 py-3.5 border-b border-[var(--v-hairline)] bg-base-200/50 shrink-0">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-lg">subscriptions</span>
+        </span>
+        <div class="min-w-0">
+          <h3 class="font-bold text-base text-base-content truncate" id="msubModalTitle">Add Manual Subscription</h3>
+          <p class="text-xs text-base-content/60 truncate">Track Maid, Car Cleaning, Maintenance &amp; more</p>
+        </div>
+      </div>
+      <button type="button" class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 text-base-content/60 hover:text-base-content cursor-pointer"
+              onclick="closeModal('manualSubModal')" aria-label="Close">
+        <span class="material-symbols-outlined text-lg">close</span>
+      </button>
+    </div>
+
+    <form method="post" id="manualSubForm" action="{% url 'expenses_subscription_add' %}" class="overflow-y-auto px-5 py-4 flex flex-col gap-3.5 scrollbar-thin">
+      {% csrf_token %}
+      <input type="hidden" name="next" value="{{ msub_next_url|default:request.get_full_path }}">
+      <input type="hidden" name="is_active" id="msubIsActive" value="1">
+
+      {# Quick-fill household presets (shown on create) #}
+      <div id="msubPresets">
+        <div class="text-xs font-semibold text-base-content/65 mb-1.5">Quick presets</div>
+        <div class="flex flex-wrap gap-1.5">
+          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Maid', 'Household & Services')">Maid</button>
+          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Car Cleaning', 'Household & Services')">Car Cleaning</button>
+          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Society Maintenance', 'Rent & Housing')">Maintenance</button>
+          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Cook', 'Household & Services')">Cook</button>
+          <button type="button" class="filter-pill !min-h-9 lg:!min-h-7 text-xs cursor-pointer" onclick="applyMsubPreset('Broadband', 'Subscriptions')">Broadband</button>
+        </div>
+      </div>
+
+      <label class="flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/75">Subscription / Service Name</span>
+        <input type="text" name="name" id="msubName" required maxlength="100" placeholder="e.g. Car Cleaning, Maid, Maintenance"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
+      </label>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Amount (₹)</span>
+          <input type="text" name="amount" id="msubAmount" inputmode="decimal" required placeholder="e.g. 1500"
+                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm font-bold tabular-nums">
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Category</span>
+          <select name="category" id="msubCategory" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
+            <option value="">Uncategorised</option>
+            {% for c in categories %}
+            <option value="{{ c.pk }}" data-name="{{ c.name }}">{{ c.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3">
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Frequency</span>
+          <select name="frequency" id="msubFrequency" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
+            <option value="MONTHLY">Monthly</option>
+            <option value="QUARTERLY">Quarterly</option>
+            <option value="YEARLY">Yearly</option>
+          </select>
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Billing Day (1–31)</span>
+          <input type="number" name="billing_day" id="msubBillingDay" min="1" max="31" value="1" inputmode="numeric"
+                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
+        </label>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Starts From</span>
+          <input type="date" name="start_date" id="msubStartDate" value="{{ today|date:'Y-m-d' }}"
+                 class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Payment Method (Optional)</span>
+          <select name="payment_source" id="msubSource" class="v-input select select-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
+            <option value="">Cash / Manual</option>
+            {% for ps in payment_sources %}<option value="{{ ps.pk }}">{{ ps.display_name }}</option>{% endfor %}
+          </select>
+        </label>
+      </div>
+
+      <label class="flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/75">Notes (Optional)</span>
+        <input type="text" name="notes" id="msubNotes" maxlength="255" placeholder="e.g. Morning car wash, paid via UPI"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-10 bg-base-100 rounded-xl text-base sm:text-sm">
+      </label>
+
+      {# How is this paid? Online (auto-match) vs Cash (manual/auto-log) #}
+      <div class="flex flex-col gap-1.5">
+        <span class="text-xs font-semibold text-base-content/75">How do you pay this?</span>
+        <div class="grid grid-cols-2 p-1 bg-base-200/80 rounded-xl border border-[var(--v-hairline)] text-xs font-semibold">
+          <label class="v-segmented-item flex items-center justify-center gap-1.5 min-h-11 lg:min-h-9 px-2 rounded-lg cursor-pointer has-[:checked]:bg-base-100 has-[:checked]:text-sky-400 has-[:checked]:shadow-sm has-[:checked]:font-bold transition-all">
+            <input type="radio" name="payment_mode" value="ONLINE" id="msubModeOnline" class="sr-only" onchange="syncMsubMode()">
+            <span class="material-symbols-outlined text-sm">account_balance</span>
+            <span>Online (UPI / Card)</span>
+          </label>
+          <label class="v-segmented-item flex items-center justify-center gap-1.5 min-h-11 lg:min-h-9 px-2 rounded-lg cursor-pointer has-[:checked]:bg-base-100 has-[:checked]:text-primary has-[:checked]:shadow-sm has-[:checked]:font-bold transition-all">
+            <input type="radio" name="payment_mode" value="CASH" id="msubModeCash" class="sr-only" checked onchange="syncMsubMode()">
+            <span class="material-symbols-outlined text-sm">payments</span>
+            <span>Cash / Untracked</span>
+          </label>
+        </div>
+      </div>
+
+      {# Online auto-match keyword / VPA #}
+      <div id="msubOnlineBox" class="hidden flex-col gap-1.5 p-3 rounded-xl bg-sky-500/8 border border-sky-500/20">
+        <label for="msubMatchKeyword" class="text-xs font-semibold text-sky-300">Auto-match VPA or Merchant Keyword (Optional)</label>
+        <input type="text" name="match_keyword" id="msubMatchKeyword" maxlength="120"
+               placeholder="e.g. sita@okaxis, MyGate, NoBroker"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm font-mono">
+        <p class="text-xs text-base-content/65 leading-snug">
+          When a matching UPI/bank/card alert arrives, Vault auto-links it under your chosen category — never double-counted. Leave blank to link manually in 1 click.
+        </p>
+      </div>
+
+      {# Cash auto-log & log-now controls #}
+      <div id="msubCashBox" class="flex flex-col gap-2">
+        <label class="flex items-center gap-2.5 cursor-pointer p-3 min-h-11 rounded-xl bg-base-200/60 border border-[var(--v-hairline)]">
+          <input type="checkbox" name="auto_log" id="msubAutoLog" value="1" class="checkbox checkbox-sm checkbox-primary rounded shrink-0">
+          <span class="text-xs text-base-content/85 leading-snug">Auto-log into monthly expenses on billing day (no Gmail alert needed)</span>
+        </label>
+        <label id="msubLogNowRow" class="flex items-center gap-2.5 cursor-pointer p-3 min-h-11 rounded-xl bg-primary/8 border border-primary/20">
+          <input type="checkbox" name="log_current_month" id="msubLogNow" value="1" checked class="checkbox checkbox-sm checkbox-primary rounded shrink-0">
+          <span class="text-xs text-base-content/85 leading-snug">Also log this charge into <strong>{{ today|date:"F" }}</strong> expenses now</span>
+        </label>
+      </div>
+
+      <div class="v-modal-footer flex items-center justify-end gap-2 pt-3 border-t border-[var(--v-hairline)]">
+        <button type="button" class="btn btn-ghost btn-sm !min-h-11 lg:!min-h-9 px-3.5 cursor-pointer rounded-lg" onclick="closeModal('manualSubModal')">Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm !min-h-11 lg:!min-h-9 px-5 cursor-pointer rounded-lg font-bold" id="msubSubmitBtn">Save Subscription</button>
+      </div>
+    </form>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<script>
+var _msubAddUrl = "{% url 'expenses_subscription_add' %}";
+var _msubDataEl = document.getElementById('manual-subs-data');
+var _msubData = _msubDataEl ? JSON.parse(_msubDataEl.textContent || '{}') : {};
+
+function applyMsubPreset(name, preferredCat) {
+  var nameInp = document.getElementById('msubName');
+  var catSel = document.getElementById('msubCategory');
+  if (nameInp) nameInp.value = name;
+  if (catSel && preferredCat) {
+    for (var i = 0; i < catSel.options.length; i++) {
+      if ((catSel.options[i].getAttribute('data-name') || '').toLowerCase() === preferredCat.toLowerCase()) {
+        catSel.value = catSel.options[i].value;
+        break;
+      }
+    }
+  }
+  var amtInp = document.getElementById('msubAmount');
+  if (amtInp) amtInp.focus();
+}
+
+function syncMsubMode() {
+  var isOnline = !!(document.getElementById('msubModeOnline') && document.getElementById('msubModeOnline').checked);
+  var onlineBox = document.getElementById('msubOnlineBox');
+  var cashBox = document.getElementById('msubCashBox');
+  if (onlineBox) {
+    onlineBox.classList.toggle('hidden', !isOnline);
+    onlineBox.classList.toggle('flex', isOnline);
+  }
+  if (cashBox) {
+    cashBox.classList.toggle('hidden', isOnline);
+    cashBox.classList.toggle('flex', !isOnline);
+  }
+}
+
+function openManualSubModal(id) {
+  var form = document.getElementById('manualSubForm');
+  if (!form) return;
+  form.reset();
+  var sub = id ? _msubData[String(id)] : null;
+  var titleEl = document.getElementById('msubModalTitle');
+  var presetsEl = document.getElementById('msubPresets');
+  var logRow = document.getElementById('msubLogNowRow');
+
+  if (sub) {
+    form.action = '/expenses/subscriptions/' + sub.id + '/edit/';
+    if (titleEl) titleEl.textContent = 'Edit Subscription';
+    if (presetsEl) presetsEl.classList.add('hidden');
+    if (logRow) logRow.classList.add('hidden');
+    document.getElementById('msubName').value = sub.name || '';
+    document.getElementById('msubAmount').value = String(sub.amount || '').replace(/\.00$/, '');
+    document.getElementById('msubCategory').value = sub.category || '';
+    document.getElementById('msubFrequency').value = sub.frequency || 'MONTHLY';
+    document.getElementById('msubBillingDay').value = sub.billing_day || 1;
+    document.getElementById('msubStartDate').value = sub.start_date || '';
+    document.getElementById('msubSource').value = sub.payment_source || '';
+    document.getElementById('msubNotes').value = sub.notes || '';
+    document.getElementById('msubIsActive').value = sub.is_active ? '1' : '';
+    document.getElementById('msubMatchKeyword').value = sub.match_keyword || '';
+    document.getElementById('msubAutoLog').checked = !!sub.auto_log;
+    (sub.payment_mode === 'ONLINE' ? document.getElementById('msubModeOnline') : document.getElementById('msubModeCash')).checked = true;
+  } else {
+    form.action = _msubAddUrl;
+    if (titleEl) titleEl.textContent = 'Add Manual Subscription';
+    if (presetsEl) presetsEl.classList.remove('hidden');
+    if (logRow) logRow.classList.remove('hidden');
+    document.getElementById('msubStartDate').value = '{{ today|date:"Y-m-d" }}';
+    document.getElementById('msubIsActive').value = '1';
+    document.getElementById('msubMatchKeyword').value = '';
+    document.getElementById('msubAutoLog').checked = false;
+    document.getElementById('msubLogNow').checked = true;
+    document.getElementById('msubModeCash').checked = true;
+  }
+  syncMsubMode();
+  openModal('manualSubModal');
+  if (!sub) {
+    setTimeout(function () {
+      var n = document.getElementById('msubName');
+      if (n) n.focus();
+    }, 60);
+  }
+}
+</script>

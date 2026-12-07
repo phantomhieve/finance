@@ -3203,6 +3203,157 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertFalse(ManualSubscription.objects.filter(pk=sub.pk).exists())
         self.assertTrue(Expense.objects.filter(group=self.group, dedupe_key=dkey).exists())
 
+    def test_manual_subscription_online_automatch_link_and_cash_autolog(self):
+        from django.utils import timezone
+        from tracker.models import AccountGroup
+        from .ingestion import build_expense
+        from .models import ManualSubscription
+        from .parsing import ParsedTransaction
+        from .subscriptions import auto_log_due_subscriptions, pending_subscriptions_for_month
+
+        household_cat = ExpenseCategory.objects.get(group=self.group, name='Household & Services')
+        rent_cat = ExpenseCategory.objects.get(group=self.group, name='Rent & Housing')
+        transfers_cat = ExpenseCategory.objects.get(group=self.group, name='Transfers')
+        today = timezone.localdate()
+        first_of_month = today.replace(day=1)
+
+        # 1. Online subscription with VPA match_keyword auto-links incoming UPI alert & prevents double-counting
+        maid_sub = ManualSubscription.objects.create(
+            group=self.group, name='Maid', amount=Decimal('4000.00'),
+            category=household_cat, frequency='MONTHLY', payment_mode='ONLINE',
+            match_keyword='sita@okaxis', billing_day=1, start_date=first_of_month,
+            created_by=self.user,
+        )
+        parsed_upi = ParsedTransaction(
+            amount=Decimal('4000.00'), direction='DEBIT', txn_date=today,
+            merchant='UPI · sita@okaxis', merchant_raw='VPA ******sita@okaxis',
+            merchant_key='SITAOKAXIS', channel='UPI', instrument='BANK_ACCOUNT',
+        )
+        exp_maid, created = build_expense(
+            self.group, parsed_upi, source='EMAIL', member=self.user,
+            message_id='upi-maid-dec', dedupe_key='gm:upi-maid-dec',
+        )
+        self.assertTrue(created)
+        self.assertEqual(exp_maid.manual_subscription, maid_sub)
+        self.assertEqual(exp_maid.category, household_cat)
+
+        # Clicking Log Cash on an already online-matched month must NOT duplicate
+        self.client.force_login(self.user)
+        self.client.post(reverse('expenses_subscription_log', args=[maid_sub.pk]))
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=maid_sub).count(), 1)
+
+        # subscription_summary reports ONLINE status and single ₹4,000 total
+        fy_start = today.year if today.month >= 4 else today.year - 1
+        subs_data = subscription_summary(self.group, fy_start, today=today)
+        maid_entry = next(s for s in subs_data['manual_subscriptions'] if s.pk == maid_sub.pk)
+        self.assertEqual(maid_entry.current_month_status, 'ONLINE')
+        maid_svc = next(s for s in subs_data['services'] if s['name'] == 'Maid')
+        self.assertEqual(maid_svc['total'], Decimal('4000.00'))
+
+        # 2. Online subscription without keyword: appears in pending with candidate -> 1-click link + learn_keyword
+        maint_sub = ManualSubscription.objects.create(
+            group=self.group, name='Society Maintenance', amount=Decimal('5500.00'),
+            category=rent_cat, frequency='MONTHLY', payment_mode='ONLINE',
+            billing_day=5, start_date=first_of_month, created_by=self.user,
+        )
+        maint_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('5500.00'), direction='DEBIT', txn_date=today,
+            merchant='UPI · mygate@icici', merchant_raw='VPA mygate@icici', merchant_key='MYGATEICICI',
+            category=transfers_cat, category_source='AI', source='EMAIL',
+        )
+        pending = pending_subscriptions_for_month(self.group, today.year, today.month)
+        maint_pending = next(p for p in pending if p['sub'].pk == maint_sub.pk)
+        self.assertIn(maint_exp, maint_pending['candidates'])
+
+        resp_link = self.client.post(reverse('expenses_subscription_link', args=[maint_sub.pk]), {
+            'expense_id': str(maint_exp.pk),
+            'learn_keyword': '1',
+        })
+        self.assertEqual(resp_link.status_code, 302)
+        maint_exp.refresh_from_db()
+        maint_sub.refresh_from_db()
+        self.assertEqual(maint_exp.manual_subscription, maint_sub)
+        self.assertEqual(maint_exp.category, rent_cat)
+        self.assertEqual(maint_sub.match_keyword, 'mygate@icici')
+        self.assertEqual(pending_subscriptions_for_month(self.group, today.year, today.month), [])
+
+        # Cross-household link blocked
+        other_group = AccountGroup.objects.create(name='Other Sub Link')
+        foreign_exp = Expense.objects.create(
+            group=other_group, amount=Decimal('5500.00'), direction='DEBIT', txn_date=today, merchant='Foreign',
+        )
+        resp_foreign = self.client.post(reverse('expenses_subscription_link', args=[maint_sub.pk]), {
+            'expense_id': str(foreign_exp.pk),
+        })
+        self.assertEqual(resp_foreign.status_code, 404)
+
+        # 3. Cash subscription with auto_log=True logs automatically on/after billing_day (idempotent)
+        car_sub = ManualSubscription.objects.create(
+            group=self.group, name='Car Cleaning', amount=Decimal('1200.00'),
+            category=household_cat, frequency='MONTHLY', payment_mode='CASH',
+            auto_log=True, billing_day=10, start_date=datetime.date(2026, 12, 1),
+            created_by=self.user,
+        )
+        # Before billing day (Dec 9): 0 logged
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 9)), 0)
+        # On billing day (Dec 10): 1 logged
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 10)), 1)
+        # Re-run on Dec 11: idempotent (0 new)
+        self.assertEqual(auto_log_due_subscriptions(self.group, today=datetime.date(2026, 12, 11)), 0)
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=car_sub).count(), 1)
+
+        # 4. Dedicated /expenses/subscriptions/ page + Monthly ?subs=1 filter
+        sub_page = self.client.get(reverse('expenses_subscriptions'))
+        self.assertEqual(sub_page.status_code, 200)
+        self.assertContains(sub_page, 'Maid')
+        self.assertContains(sub_page, 'Society Maintenance')
+
+        home_subs = self.client.get(reverse('expenses_home') + f'?m={today.year:04d}-{today.month:02d}&subs=1')
+        self.assertEqual(home_subs.status_code, 200)
+        sub_items = [e for d in home_subs.context['days'] for e in d['items']]
+        self.assertIn(exp_maid, sub_items)
+
+        # 5. Linking an online txn replaces an existing manual cash placeholder for the same month (no double count)
+        from .subscriptions import link_expense_to_subscription
+        car_online = Expense.objects.create(
+            group=self.group, amount=Decimal('1200.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 12), merchant='UPI · carwash@okaxis', source='EMAIL',
+        )
+        link_expense_to_subscription(car_sub, car_online, learn_keyword=True)
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=car_sub).count(), 1)
+        self.assertEqual(Expense.objects.get(group=self.group, manual_subscription=car_sub).pk, car_online.pk)
+
+        # 6. Airtel email saying "Monthly Bill ... Total Amount Due" must still classify as TXN, never CardStatement
+        from . import parsing
+        self.assertEqual(
+            parsing.classify(
+                'ebill@airtel.com',
+                "Monthly Bill for your Airtel Mobile 88528XXXXX - December'26",
+                'Total Amount Due Rs. 529.82 Payment Due Date 16 Dec 2026',
+            ),
+            'TXN',
+        )
+        self.assertFalse(
+            parsing.looks_like_card_statement(
+                "Monthly Bill for your Airtel Mobile 88528XXXXX - December'26",
+                'Total Amount Due Rs. 529.82 Payment Due Date 16 Dec 2026',
+                has_pdf=True,
+            ),
+        )
+
+        # 7. statement_unlock with missing pdf_blob returns graceful redirect without crashing
+        from .models import CardStatement, PaymentSource
+        c_test = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='7788')
+        st_no_blob = CardStatement.objects.create(
+            group=self.group, payment_source=c_test, status='NEEDS_PASSWORD', pdf_blob=None,
+        )
+        resp_nb = self.client.post(reverse('expenses_statement_unlock', args=[st_no_blob.pk]), {'password': 'test'})
+        self.assertEqual(resp_nb.status_code, 302)
+        st_no_blob.refresh_from_db()
+        self.assertEqual(st_no_blob.status, 'NEEDS_PASSWORD')
+
+
+
 
 
 
