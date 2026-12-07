@@ -645,9 +645,11 @@ var Expenses = (function () {
   }
 
   function updateRowCategoryUI(expId, cat, catSource) {
-    var row = document.querySelector('.exp-ledger-row[data-exp-id="' + expId + '"]');
+    var safeId = parseInt(expId, 10);
+    if (isNaN(safeId) || safeId <= 0) return;
+    var row = document.querySelector('.exp-ledger-row[data-exp-id="' + safeId + '"]');
     if (!row) return;
-    var item = data[String(expId)];
+    var item = data[String(safeId)];
     if (item) {
       item.category = cat ? String(cat.id) : '';
       item.category_source = catSource || 'Manual';
@@ -681,12 +683,13 @@ var Expenses = (function () {
   }
 
   function applyQuickCat(catId) {
-    if (!quickCatTargetId) return;
-    var expId = quickCatTargetId;
+    var expId = parseInt(quickCatTargetId, 10);
+    if (isNaN(expId) || expId <= 0) return;
     var rem = $('quickCatRemember');
     var remember = !!(rem && rem.checked && catId);
     var fd = new FormData();
-    fd.append('category', catId ? String(catId) : '');
+    var parsedCat = catId ? parseInt(catId, 10) : NaN;
+    fd.append('category', (!isNaN(parsedCat) && parsedCat > 0) ? String(parsedCat) : '');
     if (remember) fd.append('remember', '1');
     var csrf = getCsrfToken();
     if (csrf) fd.append('csrfmiddlewaretoken', csrf);

@@ -428,7 +428,8 @@
 function dismissStatement(url, label) {
   var form = document.getElementById('stmtDismissForm');
   if (!form) return;
-  form.action = url;
+  if (!/^\/expenses\/statements\/\d+\/delete\/$/.test(String(url || ''))) return;
+  form.setAttribute('action', url);
   confirmDelete('stmtDismissForm', 'Dismiss statement record for ' + label + '? This removes the unread/duplicate entry without affecting existing transactions.');
 }
 function handleStmtFileSelected(input) {
@@ -545,9 +546,21 @@ function handleStmtFileSelected(input) {
     var okN = Math.max(0, total - actionN);
     var okPct = Math.round((okN / total) * 100);
     var actPct = Math.max(0, 100 - okPct);
-    hBar.innerHTML =
-      (okPct > 0 ? '<span class="v-horizon-seg" style="width:' + okPct + '%;background:var(--v-gain)"></span>' : '') +
-      (actPct > 0 ? '<span class="v-horizon-seg" style="width:' + actPct + '%;background:var(--v-caution)"></span>' : '');
+    hBar.replaceChildren();
+    if (okPct > 0) {
+      var okSeg = document.createElement('span');
+      okSeg.className = 'v-horizon-seg';
+      okSeg.style.width = okPct + '%';
+      okSeg.style.background = 'var(--v-gain)';
+      hBar.appendChild(okSeg);
+    }
+    if (actPct > 0) {
+      var actSeg = document.createElement('span');
+      actSeg.className = 'v-horizon-seg';
+      actSeg.style.width = actPct + '%';
+      actSeg.style.background = 'var(--v-caution)';
+      hBar.appendChild(actSeg);
+    }
   }
 })();
 
