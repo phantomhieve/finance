@@ -246,7 +246,7 @@
                       class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 p-1 text-base-content/55 hover:text-error cursor-pointer"
                       aria-label="Dismiss statement #{{ st.pk }}"
                       title="Dismiss this record"
-                      onclick="dismissStatement('{% url 'expenses_statement_delete' st.pk %}', '{{ st.payment_source.display_name|escapejs }}')">
+                      onclick="dismissStatement({{ st.pk }}, '{{ st.payment_source.display_name|escapejs }}')">
                 <span class="material-symbols-outlined text-base">delete_outline</span>
               </button>
               {% endif %}
@@ -425,11 +425,11 @@
 <form method="post" id="stmtDismissForm" class="hidden">{% csrf_token %}</form>
 
 <script>
-function dismissStatement(url, label) {
+function dismissStatement(stmtId, label) {
   var form = document.getElementById('stmtDismissForm');
-  if (!form) return;
-  if (!/^\/expenses\/statements\/\d+\/delete\/$/.test(String(url || ''))) return;
-  form.setAttribute('action', url);
+  var safeId = parseInt(stmtId, 10);
+  if (!form || isNaN(safeId) || safeId <= 0) return;
+  form.setAttribute('action', '/expenses/statements/' + safeId + '/delete/');
   confirmDelete('stmtDismissForm', 'Dismiss statement record for ' + label + '? This removes the unread/duplicate entry without affecting existing transactions.');
 }
 function handleStmtFileSelected(input) {

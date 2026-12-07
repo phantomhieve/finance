@@ -19,7 +19,7 @@
       </button>
     </div>
 
-    <form method="post" id="manualSubForm" action="{% url 'expenses_subscription_add' %}" data-add-url="{% url 'expenses_subscription_add' %}" data-today="{{ today|date:'Y-m-d' }}" class="overflow-y-auto px-5 py-4 flex flex-col gap-3.5 scrollbar-thin">
+    <form method="post" id="manualSubForm" action="{% url 'expenses_subscription_add' %}" data-today="{{ today|date:'Y-m-d' }}" class="overflow-y-auto px-5 py-4 flex flex-col gap-3.5 scrollbar-thin">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ msub_next_url|default:request.get_full_path }}">
       <input type="hidden" name="is_active" id="msubIsActive" value="1">
@@ -209,8 +209,7 @@ function openManualSubModal(id) {
     document.getElementById('msubAutoLog').checked = !!sub.auto_log;
     (sub.payment_mode === 'ONLINE' ? document.getElementById('msubModeOnline') : document.getElementById('msubModeCash')).checked = true;
   } else {
-    var addUrl = form.getAttribute('data-add-url') || '/expenses/subscriptions/add/';
-    form.setAttribute('action', addUrl);
+    form.setAttribute('action', '/expenses/subscriptions/add/');
     if (titleEl) titleEl.textContent = 'Add Manual Subscription';
     if (presetsEl) presetsEl.classList.remove('hidden');
     if (logRow) logRow.classList.remove('hidden');
