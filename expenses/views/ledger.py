@@ -1,0 +1,508 @@
+"""Monthly/annual ledger views, expense CRUD, quick categorisation, bulk triage, EMI tenure & AI audit."""
+from __future__ import annotations
+
+import datetime
+from decimal import Decimal
+from itertools import groupby
+
+from django.contrib import messages
+from django.db import transaction
+from django.db.models import Q
+from django.http import Http404, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.views.decorators.http import require_POST
+
+from pftracker.utils import fy_start_year, safe_redirect
+from tracker.services import parse_fy_param
+
+from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
+from ..emi import emi_projection
+from ..forms import ExpenseForm
+from ..models import CardStatement, Expense, GmailAccount, PaymentSource
+from ..services import (
+    all_refunds_q,
+    available_fys,
+    ensure_default_categories,
+    fy_summary,
+    learn_category,
+    manual_merchant,
+    month_summary,
+    monthly_trend,
+    range_summary,
+    shift_month,
+    subscription_q,
+)
+from ..statements import upcoming_dues
+from ..subscriptions import pending_subscriptions_for_month
+from ._common import (
+    _collapse_transfer_legs,
+    _expense_payload,
+    _expenses,
+    _form_errors,
+    _group,
+    _hides_investments,
+    _manual_subs_payload,
+    _parse_date,
+    _parse_month,
+    _require_expenses,
+    _visible_categories,
+)
+
+
+@_require_expenses
+def expenses_home(request):
+    group = _group(request)
+    ensure_default_categories(group)
+    today = timezone.localdate()
+    hide_inv = _hides_investments(request)
+
+    f_from_dt = _parse_date(request.GET.get('from'))
+    f_to_dt = _parse_date(request.GET.get('to'))
+    is_custom_range = bool(f_from_dt or f_to_dt)
+    if is_custom_range:
+        range_start = f_from_dt or f_to_dt.replace(day=1)
+        range_end = f_to_dt or max(today, range_start)
+        if range_start > range_end:
+            range_start, range_end = range_end, range_start
+        if (range_end - range_start).days > 3660:
+            range_start = range_end - datetime.timedelta(days=3660)
+        summary = range_summary(group, range_start, range_end, today=today, hide_investments=hide_inv)
+        year, month = range_end.year, range_end.month
+        f_from = range_start.isoformat()
+        f_to = range_end.isoformat()
+        period_query = f'from={f_from}&to={f_to}'
+    else:
+        year, month = _parse_month(request.GET.get('m'), today)
+        summary = month_summary(group, year, month, today=today, hide_investments=hide_inv)
+        f_from = summary['start'].isoformat()
+        f_to = summary['end'].isoformat()
+        period_query = f'm={year:04d}-{month:02d}'
+
+    f_cat = request.GET.get('cat', '')
+    f_member = request.GET.get('member', '')
+    f_source = request.GET.get('source', '')
+    f_flagged = request.GET.get('flagged') == '1'
+    f_refunds = request.GET.get('refunds') == '1'
+    f_emis = request.GET.get('emis') == '1'
+    f_subs = request.GET.get('subs') == '1'
+    f_query = request.GET.get('q', '').strip()
+    raw_sort = request.GET.get('sort', 'date').strip()
+    f_sort = raw_sort if raw_sort in ('date', 'amount_desc', 'amount_asc') else 'date'
+
+    qs = (
+        _expenses(request)
+        .filter(is_deleted=False, refund_of__isnull=True, txn_date__gte=summary['start'], txn_date__lte=summary['end'])
+        .select_related('category', 'payment_source', 'member', 'manual_subscription')
+    )
+    if f_cat == 'none':
+        qs = qs.filter(category__isnull=True)
+    elif f_cat.isdigit():
+        qs = qs.filter(category_id=int(f_cat))
+    if f_member.isdigit():
+        qs = qs.filter(member_id=int(f_member))
+    if f_source in ('EMAIL', 'STATEMENT', 'MANUAL'):
+        qs = qs.filter(source=f_source)
+    if f_flagged:
+        qs = qs.filter(is_flagged=True, flag_reviewed=False)
+    if f_refunds:
+        qs = qs.filter(all_refunds_q())
+    if f_emis:
+        qs = qs.filter(is_emi=True)
+    if f_subs:
+        qs = qs.filter(subscription_q())
+    if f_query:
+        qs = qs.filter(Q(merchant__icontains=f_query) | Q(notes__icontains=f_query) | Q(merchant_raw__icontains=f_query))
+
+    rows = _collapse_transfer_legs(list(qs), group, summary['start'], summary['end'], hide_investments=hide_inv)
+    if f_sort in ('amount_desc', 'amount_asc'):
+        rows.sort(key=lambda e: (e.net_amount, e.txn_date, e.pk), reverse=(f_sort == 'amount_desc'))
+        direction_lbl = 'Highest amount first' if f_sort == 'amount_desc' else 'Lowest amount first'
+        days = [{
+            'date': None,
+            'group_label': f'{direction_lbl} · {len(rows)} transaction{"s" if len(rows) != 1 else ""}',
+            'items': rows,
+            'spend': sum((e.net_amount for e in rows if e.is_spend and e.currency == 'INR'), Decimal('0.00')),
+        }] if rows else []
+    else:
+        days = [{'date': d, 'group_label': '', 'items': list(items)} for d, items in groupby(rows, key=lambda e: e.txn_date)]
+        for day in days:
+            day['spend'] = sum((e.net_amount for e in day['items'] if e.is_spend and e.currency == 'INR'), Decimal('0.00'))
+
+    py, pm = shift_month(year, month, -1)
+    ny, nm = shift_month(year, month, 1)
+    accounts = list(GmailAccount.objects.filter(group=group))
+    categories = list(_visible_categories(request))
+    dues = upcoming_dues(group, today)
+    for st in dues:
+        st.days_left = (st.due_date - today).days
+    total_dues_amount = sum((getattr(st, 'remaining_due', st.total_due or st.min_due or Decimal('0.00')) for st in dues), Decimal('0.00'))
+    context_reconnect = [a for a in accounts if a.needs_reconnect]
+    pending_passwords = CardStatement.objects.filter(group=group, status='NEEDS_PASSWORD').count()
+    trend = monthly_trend(group, year, month, today=today, hide_investments=hide_inv)
+    edit_tmpl = reverse('expense_edit', args=[0])
+    delete_tmpl = reverse('expense_delete', args=[0])
+    review_tmpl = reverse('expense_review', args=[0])
+    emi_plan = emi_projection(
+        group, summary['start'], summary['end'], today=today,
+        ongoing=summary['emi_summary']['ongoing'], hide_investments=hide_inv,
+    )
+    pending_subs = pending_subscriptions_for_month(group, year, month, hide_investments=hide_inv) if not is_custom_range else []
+    context = {
+        'summary': summary,
+        'emi_plan': emi_plan,
+        'pending_subs': pending_subs,
+        'days': days,
+        'row_count': len(rows),
+        'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl) for e in rows},
+        'month_param': f'{year:04d}-{month:02d}',
+        'period_query': period_query,
+        'is_custom_range': is_custom_range,
+        'f_from': f_from,
+        'f_to': f_to,
+        'preset_7d_from': (today - datetime.timedelta(days=6)).isoformat(),
+        'preset_30d_from': (today - datetime.timedelta(days=29)).isoformat(),
+        'today_iso': today.isoformat(),
+        'prev_month': f'{py:04d}-{pm:02d}',
+        'next_month': f'{ny:04d}-{nm:02d}' if (ny, nm) <= (today.year, today.month) else '',
+        'is_current_month': (not is_custom_range) and (year, month) == (today.year, today.month),
+        'fy_start': fy_start_year(summary['start']),
+        'categories': categories,
+        'payment_sources': PaymentSource.objects.filter(group=group),
+        'members': group.members.filter(user_type__in=('PRIMARY', 'ACCOUNT_HOLDER')),
+        'accounts': accounts,
+        'reconnect_needed': context_reconnect,
+        'dues': dues,
+        'total_dues_amount': total_dues_amount,
+        'pending_passwords': pending_passwords,
+        'f_cat': f_cat, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged,
+        'f_refunds': f_refunds, 'f_emis': f_emis, 'f_subs': f_subs, 'f_query': f_query, 'f_sort': f_sort,
+        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
+        'quick_categories': [
+            {'id': c.pk, 'name': c.name, 'icon': c.icon or 'category', 'hue': c.hue, 'kind': c.kind}
+            for c in categories
+        ],
+        'today': today,
+        'trend': trend,
+        'open_flags': sum(1 for e in summary['flagged'] if not e.flag_reviewed),
+        'attention_count': len(context_reconnect) + (1 if pending_passwords else 0),
+        'audit_status': audit_cooldown_status(group),
+        'chart': {
+            'daily': summary['daily'], 'prev_daily': summary['prev_daily'],
+            'upto': summary['pace']['day'] if summary['pace'] else len(summary['daily']),
+            'label': summary['label'] if is_custom_range else summary['start'].strftime('%b'),
+            'prev_label': summary['prev_label'] if is_custom_range else summary['prev_label'][:3],
+        },
+        'trend_chart': {
+            'labels': [t['label'] for t in trend['months']],
+            'values': [float(t['total']) for t in trend['months']],
+            'params': [t['param'] for t in trend['months']],
+            'selected': next(i for i, t in enumerate(trend['months']) if t['selected']),
+            'partial': [t['partial'] for t in trend['months']],
+            'avg': float(trend['avg']),
+        },
+    }
+    return render(request, 'expenses/home.html', context)
+
+
+@_require_expenses
+def expenses_year(request):
+    group = _group(request)
+    hide_inv = _hides_investments(request)
+    today = timezone.localdate()
+    current = fy_start_year(today)
+    fy_start = parse_fy_param(request.GET.get('fy'), current)
+    ensure_default_categories(group)
+    summary = fy_summary(group, fy_start, today=today, hide_investments=hide_inv)
+    categories = list(_visible_categories(request, kind='SPEND'))
+    manual_subs = summary['subscriptions'].get('manual_subscriptions', [])
+    return render(request, 'expenses/year.html', {
+        'summary': summary,
+        'fy_start': fy_start,
+        'fy_options': available_fys(group, hide_investments=hide_inv),
+        'today': today,
+        'categories': categories,
+        'payment_sources': PaymentSource.objects.filter(group=group),
+        'manual_subs': manual_subs,
+        'manual_subs_payload': _manual_subs_payload(manual_subs),
+        'chart': {
+            'labels': [m['label'] for m in summary['months']],
+            'params': [m['param'] for m in summary['months']],
+            'totals': [float(m['total']) for m in summary['months']],
+            'partial': [m['partial'] for m in summary['months']],
+            'stack': summary['stack'],
+            'avg': float(summary['avg_month']),
+        },
+    })
+
+
+def _save_expense(request, form, previous_category=None, creating=False):
+    remember = form.cleaned_data.get('remember')
+    obj = form.save(commit=False)
+    obj.group = _group(request)
+    if creating:
+        obj.source = 'MANUAL'
+        obj.created_by = request.user
+        obj.member = obj.member or request.user
+    if 'merchant' in form.changed_data or creating:
+        manual_merchant(obj)
+    if 'is_emi' in form.changed_data:
+        if obj.is_emi and not obj.emi_component:
+            obj.emi_component = 'PURCHASE'
+        elif not obj.is_emi:
+            obj.emi_component = ''
+    new_category = obj.category
+    obj.save()
+    if obj.is_emi and obj.emi_reference and obj.emi_total_installments:
+        Expense.objects.filter(
+            group=obj.group, is_emi=True, emi_reference=obj.emi_reference
+        ).exclude(pk=obj.pk).update(emi_total_installments=obj.emi_total_installments)
+    if new_category and (creating or new_category.pk != previous_category or remember):
+        learned = learn_category(obj, new_category, request.user, apply_to_similar=remember)
+        if learned:
+            messages.info(request, f'Learned: {obj.merchant} → {new_category.name} (re-filed {learned} past '
+                                   f'transaction{"s" if learned != 1 else ""}).')
+    elif new_category and obj.category_source == 'NONE':
+        obj.category_source = 'USER'
+        obj.category_confidence = 1.0
+        obj.save(update_fields=['category_source', 'category_confidence', 'updated_at'])
+    elif not new_category and not creating and previous_category:
+        obj.category_source = 'USER'
+        obj.category_confidence = None
+        obj.save(update_fields=['category_source', 'category_confidence', 'updated_at'])
+    apply_flags(obj)
+    return obj
+
+
+@_require_expenses
+@require_POST
+def expense_add(request):
+    group = _group(request)
+    form = ExpenseForm(request.POST, group=group, hide_investments=_hides_investments(request))
+    if form.is_valid():
+        obj = _save_expense(request, form, creating=True)
+        messages.success(request, f'Added ₹{obj.amount:,.0f} at {obj.merchant}.')
+    else:
+        messages.error(request, 'Could not add expense — ' + _form_errors(form))
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_edit(request, pk):
+    group = _group(request)
+    expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    previous_category = expense.category_id  # is_valid() copies the POSTed values onto the instance
+    form = ExpenseForm(request.POST, instance=expense, group=group, hide_investments=_hides_investments(request))
+    if form.is_valid():
+        obj = _save_expense(request, form, previous_category)
+        messages.success(request, f'Updated {obj.merchant}.')
+    else:
+        messages.error(request, 'Could not update expense — ' + _form_errors(form))
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_quick_category(request, pk):
+    """Inline 1-tap category reassignment for fast ledger triage (AJAX JSON or redirect)."""
+    expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    cat_raw = (request.POST.get('category') or '').strip()
+    remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
+    wants_json = (
+        request.headers.get('x-requested-with') == 'XMLHttpRequest'
+        or 'application/json' in request.headers.get('accept', '')
+    )
+
+    learned = 0
+    if not cat_raw:
+        expense.category = None
+        expense.category_source = 'USER'
+        expense.category_confidence = None
+        expense.save(update_fields=['category', 'category_source', 'category_confidence', 'updated_at'])
+        cat_payload = None
+    else:
+        if not cat_raw.isdigit():
+            if wants_json:
+                return JsonResponse({'ok': False, 'error': 'Invalid category.'}, status=400)
+            messages.error(request, 'Invalid category.')
+            return safe_redirect(request, 'expenses_home')
+        category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
+        learned = learn_category(expense, category, request.user, apply_to_similar=remember)
+        cat_payload = {
+            'id': category.pk,
+            'name': category.name,
+            'icon': category.icon or 'category',
+            'hue': category.hue,
+            'kind': category.kind,
+        }
+
+    if wants_json:
+        return JsonResponse({
+            'ok': True,
+            'id': expense.pk,
+            'category': cat_payload,
+            'category_source': expense.get_category_source_display(),
+            'learned_count': learned,
+            'merchant': expense.merchant,
+        })
+    if cat_payload:
+        msg = f'Moved {expense.merchant} to {cat_payload["name"]}.'
+        if learned:
+            msg += f' Also updated {learned} matching transaction{"s" if learned != 1 else ""}.'
+        messages.success(request, msg)
+    else:
+        messages.success(request, f'Cleared category on {expense.merchant}.')
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_bulk_action(request):
+    """Bulk categorise, review, or remove selected expenses inside the household."""
+    action = (request.POST.get('action') or '').strip().lower()
+    raw_ids = request.POST.getlist('ids')
+    if len(raw_ids) == 1 and ',' in raw_ids[0]:
+        raw_ids = [x.strip() for x in raw_ids[0].split(',') if x.strip()]
+    ids = [int(raw) for raw in raw_ids[:200] if str(raw).isdigit()]
+    if not ids or action not in ('categorise', 'review', 'delete'):
+        messages.error(request, 'Select one or more transactions and choose a valid action.')
+        return safe_redirect(request, 'expenses_home')
+
+    qs = _expenses(request).filter(pk__in=ids, is_deleted=False)
+    items = list(qs.select_related('category'))
+    if not items:
+        messages.info(request, 'No matching transactions were updated.')
+        return safe_redirect(request, 'expenses_home')
+
+    if action == 'categorise':
+        cat_raw = (request.POST.get('category') or '').strip()
+        if not cat_raw.isdigit():
+            messages.error(request, 'Choose a category for the selected transactions.')
+            return safe_redirect(request, 'expenses_home')
+        category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
+        updated = qs.update(
+            category=category,
+            category_source='USER',
+            category_confidence=1.0,
+            updated_at=timezone.now(),
+        )
+        messages.success(
+            request,
+            f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',
+        )
+    elif action == 'review':
+        updated = qs.update(flag_reviewed=True, updated_at=timezone.now())
+        messages.success(
+            request,
+            f'Marked {updated} transaction{"s" if updated != 1 else ""} as reviewed.',
+        )
+    elif action == 'delete':
+        manual_ids = [e.pk for e in items if e.source == 'MANUAL']
+        imported_ids = [e.pk for e in items if e.source != 'MANUAL']
+        removed = 0
+        with transaction.atomic():
+            if manual_ids:
+                deleted_cnt, _ = _expenses(request).filter(pk__in=manual_ids, source='MANUAL').delete()
+                removed += deleted_cnt
+            if imported_ids:
+                removed += _expenses(request).filter(pk__in=imported_ids).update(
+                    is_deleted=True, updated_at=timezone.now(),
+                )
+        messages.success(
+            request,
+            f'Removed {removed} transaction{"s" if removed != 1 else ""}.',
+        )
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_delete(request, pk):
+    expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    if expense.source == 'MANUAL':
+        expense.delete()
+    else:
+        expense.is_deleted = True
+        expense.save(update_fields=['is_deleted', 'updated_at'])
+    messages.success(request, f'Removed {expense.merchant}.')
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_review(request, pk):
+    expense = get_object_or_404(_expenses(request), pk=pk)
+    expense.flag_reviewed = request.POST.get('action') != 'reopen'
+    expense.save(update_fields=['flag_reviewed', 'updated_at'])
+    messages.success(request, 'Marked as fine.' if expense.flag_reviewed else 'Flag reopened.')
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_set_emi_tenure(request):
+    visible_qs = _expenses(request)
+    ref = request.POST.get('ref', '').strip()
+    expense_id = request.POST.get('expense_id')
+    total_raw = request.POST.get('total_installments', '').strip()
+    num_raw = request.POST.get('installment_num', '').strip()
+
+    total_val = int(total_raw) if total_raw.isdigit() and 1 <= int(total_raw) <= 360 else None
+    num_val = int(num_raw) if num_raw.isdigit() and 1 <= int(num_raw) <= 360 else None
+
+    if total_val is not None:
+        if ref:
+            updated = visible_qs.filter(is_emi=True, emi_reference=ref).update(emi_total_installments=total_val)
+            if not updated:
+                raise Http404
+            if num_val is not None:
+                if expense_id:
+                    target = visible_qs.filter(pk=expense_id).first()
+                    if target:
+                        visible_qs.filter(
+                            is_emi=True, emi_reference=ref, txn_date=target.txn_date
+                        ).update(emi_installment_num=num_val)
+                else:
+                    visible_qs.filter(is_emi=True, emi_reference=ref).update(emi_installment_num=num_val)
+            messages.success(request, f"Updated tenure for Loan ••{ref} to {total_val} installments.")
+        elif expense_id:
+            exp = get_object_or_404(visible_qs, pk=expense_id)
+            exp.emi_total_installments = total_val
+            if num_val is not None:
+                exp.emi_installment_num = num_val
+            exp.save(update_fields=['emi_total_installments', 'emi_installment_num', 'updated_at'])
+            if exp.emi_reference:
+                visible_qs.filter(is_emi=True, emi_reference=exp.emi_reference).update(emi_total_installments=total_val)
+            messages.success(request, f"Updated tenure to {total_val} installments.")
+
+    if request.headers.get('x-requested-with') == 'XMLHttpRequest' or 'application/json' in request.headers.get('accept', ''):
+        return JsonResponse({'ok': True, 'total': total_val, 'num': num_val})
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expenses_ai_audit(request):
+    """Run an on-demand Gemini AI forensic audit across recent transactions with rate-limiting guardrails."""
+    group = _group(request)
+    status = audit_cooldown_status(group)
+    if not status['can_audit']:
+        rem_msg = f"{status['remaining_days']}d {status['remaining_hours']}h" if status['remaining_days'] else f"{status['remaining_hours']}h"
+        messages.warning(
+            request,
+            f"AI audit can only be run once a week. "
+            f"Next audit is available in {rem_msg} (on {status['next_available']:%d %b at %I:%M %p})."
+        )
+        return safe_redirect(request, 'expenses_home')
+
+    flagged_count = ai_audit_expenses(group, limit=60, user=request.user, hide_investments=_hides_investments(request))
+    if flagged_count > 0:
+        messages.warning(
+            request,
+            f'AI forensic audit completed: flagged {flagged_count} suspicious transaction{"s" if flagged_count != 1 else ""} for review.'
+        )
+        return redirect(reverse('expenses_home') + '?flagged=1')
+    messages.success(request, 'AI forensic audit completed: all recent transactions look healthy with no anomalies detected.')
+    return safe_redirect(request, 'expenses_home')
