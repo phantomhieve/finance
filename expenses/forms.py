@@ -1,7 +1,7 @@
 from django import forms
 
 from .analytics import INVESTMENT_CATEGORY
-from .models import Expense, ExpenseCategory, PaymentSource
+from .models import Expense, ExpenseCategory, ManualSubscription, PaymentSource
 
 MAX_STATEMENT_BYTES = 10 * 1024 * 1024
 
@@ -119,3 +119,41 @@ class StatementUploadForm(forms.Form):
         if head != b'%PDF-':
             raise forms.ValidationError('Upload the statement as a PDF file.')
         return pdf
+
+
+class ManualSubscriptionForm(forms.ModelForm):
+    log_current_month = forms.BooleanField(required=False, initial=True)
+
+    class Meta:
+        model = ManualSubscription
+        fields = [
+            'name', 'amount', 'category', 'frequency', 'billing_day',
+            'start_date', 'payment_source', 'notes', 'is_active',
+        ]
+        widgets = {'start_date': forms.DateInput(attrs={'type': 'date'})}
+
+    def __init__(self, *args, group=None, hide_investments=False, **kwargs):
+        super().__init__(*args, group=None, **kwargs) if False else super().__init__(*args, **kwargs)
+        cats = ExpenseCategory.objects.filter(group=group)
+        if hide_investments:
+            cats = cats.exclude(name=INVESTMENT_CATEGORY)
+        self.fields['category'].queryset = cats
+        self.fields['payment_source'].queryset = PaymentSource.objects.filter(group=group)
+        for fname in ('category', 'billing_day', 'start_date', 'payment_source', 'notes', 'is_active'):
+            self.fields[fname].required = False
+
+    def clean_name(self):
+        name = (self.cleaned_data.get('name') or '').strip()
+        if not name:
+            raise forms.ValidationError('Enter a subscription name (e.g. Maid, Car Cleaning, Maintenance).')
+        return name
+
+    def clean_amount(self):
+        amount = self.cleaned_data.get('amount')
+        if amount is None or amount <= 0:
+            raise forms.ValidationError('Amount must be greater than zero.')
+        return amount
+
+    def clean_billing_day(self):
+        day = self.cleaned_data.get('billing_day')
+        return 1 if day is None else max(1, min(31, int(day)))

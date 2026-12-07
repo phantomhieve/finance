@@ -10,15 +10,15 @@
   </div>
   <div class="v-toolbar">
     <a href="{% url 'expenses_home' %}" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9">
-      <span class="material-symbols-outlined text-[18px]">arrow_back</span>
+      <span class="material-symbols-outlined text-lg">arrow_back</span>
       <span>Monthly</span>
     </a>
     <a href="{% url 'expenses_year' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Year view" title="Year view">
-      <span class="material-symbols-outlined text-[18px]">calendar_month</span>
+      <span class="material-symbols-outlined text-lg">calendar_month</span>
       <span class="hidden sm:inline">Year View</span>
     </a>
     <a href="{% url 'expenses_statements' %}" class="v-btn v-btn-secondary !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-0" aria-label="Card statements" title="Card statements">
-      <span class="material-symbols-outlined text-[18px]">request_quote</span>
+      <span class="material-symbols-outlined text-lg">request_quote</span>
       <span class="hidden sm:inline">Statements</span>
     </a>
   </div>
@@ -33,17 +33,17 @@
     <div class="v-lead-label">
       <span>Automation &amp; Classification Engine</span>
       {% if reconnect_count %}
-      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-400 border border-rose-500/25 tabular-nums">
+      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-500/15 text-rose-400 border border-rose-500/25 tabular-nums">
         <span class="material-symbols-outlined text-xs">sync_problem</span>
         <span>{{ reconnect_count }} inbox{{ reconnect_count|pluralize:"es" }} need{{ reconnect_count|pluralize:"s," }} attention</span>
       </span>
       {% elif accounts %}
-      <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+      <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
         <span>Auto-sync active</span>
       </span>
       {% else %}
-      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25">
+      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25">
         <span class="material-symbols-outlined text-xs">mail</span>
         <span>No inbox connected</span>
       </span>
@@ -162,7 +162,7 @@
           </div>
           <div>
             <h2 class="v-panel-title">Connected Inboxes</h2>
-            <p class="text-[11px] opacity-55">Read-only bank &amp; card alert sync</p>
+            <p class="text-xs opacity-55">Read-only bank &amp; card alert sync</p>
           </div>
         </div>
         {% if gmail_configured %}
@@ -180,7 +180,7 @@
             <span>Gmail isn't configured on this server</span>
           </div>
           <p class="opacity-80 mt-1 leading-relaxed">Enable the Gmail API in your Google Cloud console with <code>gmail.readonly</code> scope, and set this redirect URI in OAuth credentials:</p>
-          <code class="text-[10px] break-all block mt-2 p-2 rounded bg-base-300/80 font-mono">{{ redirect_uri }}</code>
+          <code class="text-xs break-all block mt-2 p-2 rounded bg-base-300/80 font-mono">{{ redirect_uri }}</code>
         </div>
         {% endif %}
 
@@ -188,19 +188,19 @@
           {% for a in accounts %}
           <div class="py-3 first:pt-0 last:pb-0 {% if a.needs_reconnect %}bg-rose-500/5 -mx-4 px-4{% endif %} transition-all">
             <div class="flex flex-wrap sm:flex-nowrap items-center gap-3 min-w-0">
-              <span class="jw-type-avatar shrink-0" style="--h:{% if a.needs_reconnect %}0{% else %}265{% endif %};width:2.35rem;height:2.35rem;border-radius:.7rem">
+              <span class="jw-type-avatar shrink-0" style="--h:{% if a.needs_reconnect %}0{% else %}265{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
                 <span class="icon-filled material-symbols-outlined text-base">{% if a.needs_reconnect %}sync_problem{% else %}mail{% endif %}</span>
               </span>
               <div class="flex-1 min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap">
                   <p class="font-bold text-xs sm:text-sm truncate">{{ a.email }}</p>
                   {% if a.needs_reconnect %}
-                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/25">Reconnect needed</span>
+                  <span class="text-xs font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/25">Reconnect needed</span>
                   {% elif a.last_synced_at %}
-                  <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">Active</span>
+                  <span class="text-xs font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">Active</span>
                   {% endif %}
                 </div>
-                <p class="text-[11px] opacity-60 truncate mt-0.5 tabular-nums">
+                <p class="text-xs opacity-60 truncate mt-0.5 tabular-nums">
                   {{ a.user.first_name|default:a.user.username }} ·
                   {% if a.needs_reconnect %}<span class="text-rose-400 font-medium">Needs reconnecting</span>
                   {% elif a.last_synced_at %}Synced {{ a.last_synced_at|timesince }} ago{% if a.last_sync_new %} · <span class="text-emerald-400 font-semibold">{{ a.last_sync_new }} new</span>{% endif %}
@@ -227,14 +227,14 @@
               </div>
             </div>
             {% if a.last_error and not a.needs_reconnect %}
-            <p class="text-[11px] text-amber-300 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20">Last sync warning: {{ a.last_error|truncatechars:140 }}</p>
+            <p class="text-xs text-amber-300 mt-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20">Last sync warning: {{ a.last_error|truncatechars:140 }}</p>
             {% endif %}
           </div>
           {% empty %}
           <div class="v-empty p-6 text-center">
             <span class="material-symbols-outlined text-2xl opacity-45 mb-1">mark_email_unread</span>
             <p class="text-xs font-bold opacity-80">No inboxes connected</p>
-            <p class="text-[11px] opacity-55 mt-1 max-w-xs mx-auto">Each household member can connect their own Gmail. Vault asks for read-only access and only parses bank &amp; card alert emails.</p>
+            <p class="text-xs opacity-55 mt-1 max-w-xs mx-auto">Each household member can connect their own Gmail. Vault asks for read-only access and only parses bank &amp; card alert emails.</p>
           </div>
           {% endfor %}
         </div>
@@ -250,10 +250,10 @@
           </div>
           <div>
             <h2 class="v-panel-title">Cards &amp; Accounts</h2>
-            <p class="text-[11px] opacity-55">Nicknames, owners &amp; encrypted PDF passwords</p>
+            <p class="text-xs opacity-55">Nicknames, owners, merge duplicates &amp; PDF passwords</p>
           </div>
         </div>
-        <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 tabular-nums">{{ sources|length }}</span>
+        <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-base-content/10 opacity-75 tabular-nums">{{ sources|length }}</span>
       </div>
 
       <div class="v-panel-body !p-0">
@@ -276,13 +276,13 @@
           {% for s in sources %}
           <details class="px-4 py-2 group transition-colors hover:bg-[var(--v-hover)] open:bg-[var(--v-elevated)]/40">
             <summary class="flex items-center gap-3 cursor-pointer list-none min-h-12">
-              <span class="jw-type-avatar shrink-0" style="--h:{% if s.kind == 'CREDIT_CARD' %}210{% elif s.kind == 'BANK_ACCOUNT' %}150{% else %}40{% endif %};width:2.25rem;height:2.25rem;border-radius:.65rem">
+              <span class="jw-type-avatar shrink-0" style="--h:{% if s.kind == 'CREDIT_CARD' %}210{% elif s.kind == 'BANK_ACCOUNT' %}150{% else %}40{% endif %};width:2.25rem;height:2.25rem;border-radius:.75rem">
                 <span class="icon-filled material-symbols-outlined text-base">{{ s.icon }}</span>
               </span>
               <div class="flex-1 min-w-0">
                 <p class="font-bold text-xs sm:text-sm truncate">{{ s.display_name }}</p>
                 <p class="text-xs opacity-60 truncate">
-                  {{ s.get_kind_display }}{% if s.owner %} · {{ s.owner.first_name|default:s.owner.username }}{% endif %} · <span class="tabular-nums">{{ s.n }} txn{{ s.n|pluralize }}</span>
+                  {{ s.get_kind_display }}{% if s.owner %} · {{ s.owner.first_name|default:s.owner.username }}{% endif %} · <span class="tabular-nums">{{ s.n }} txn{{ s.n|pluralize }}{% if s.stmt_n %} · {{ s.stmt_n }} stmt{{ s.stmt_n|pluralize }}{% endif %}</span>
                 </p>
               </div>
               {% if s.kind == 'CREDIT_CARD' %}
@@ -294,13 +294,48 @@
               {% endif %}
               <span class="material-symbols-outlined text-base opacity-45 group-open:rotate-180 transition-transform">expand_more</span>
             </summary>
-            <form method="post" action="{% url 'expenses_source_edit' s.pk %}" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2 pb-2 pt-3 border-t border-[var(--v-hairline)]">
+            <form method="post" action="{% url 'expenses_source_edit' s.pk %}" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2 pb-3 pt-3 border-t border-[var(--v-hairline)]">
               {% csrf_token %}
               {% include 'expenses/_source_fields.html' with s=s %}
               <div class="sm:col-span-2 flex justify-end">
                 <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 text-xs gap-1 cursor-pointer"><span class="material-symbols-outlined text-sm">check</span>Save changes</button>
               </div>
             </form>
+
+            {% if sources|length > 1 or s.n == 0 and s.stmt_n == 0 %}
+            <div class="pt-3 pb-2 border-t border-[var(--v-hairline)] flex flex-col gap-2.5">
+              {% if sources|length > 1 %}
+              <form method="post" action="{% url 'expenses_source_merge' s.pk %}" id="srcMerge{{ s.pk }}" class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                {% csrf_token %}
+                <select name="target_id" required aria-label="Merge {{ s.display_name }} into another source"
+                        class="v-input select select-bordered min-h-11 lg:min-h-8 flex-1 bg-base-100 rounded-xl text-base sm:text-xs">
+                  <option value="">Merge duplicate into…</option>
+                  {% for other in sources %}
+                    {% if other.pk != s.pk %}
+                    <option value="{{ other.pk }}">{{ other.display_name }} ({{ other.n }} txn{{ other.n|pluralize }})</option>
+                    {% endif %}
+                  {% endfor %}
+                </select>
+                <button type="button"
+                        class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 shrink-0 cursor-pointer"
+                        onclick="confirmSourceMerge('srcMerge{{ s.pk }}', '{{ s.display_name|escapejs }}')">
+                  <span class="material-symbols-outlined text-sm">merge</span>Merge
+                </button>
+              </form>
+              {% endif %}
+
+              {% if s.n == 0 and s.stmt_n == 0 %}
+              <div class="flex justify-end">
+                <form method="post" action="{% url 'expenses_source_delete' s.pk %}" id="srcDel{{ s.pk }}" class="hidden">{% csrf_token %}</form>
+                <button type="button"
+                        class="v-btn v-btn-ghost !min-h-11 lg:!min-h-8 px-2.5 text-xs text-rose-400 hover:bg-rose-500/10 gap-1 cursor-pointer"
+                        onclick="confirmDelete('srcDel{{ s.pk }}', 'Remove unused source {{ s.display_name|escapejs }}?')">
+                  <span class="material-symbols-outlined text-sm">delete_outline</span>Remove unused
+                </button>
+              </div>
+              {% endif %}
+            </div>
+            {% endif %}
           </details>
           {% endfor %}
         </div>
@@ -353,22 +388,43 @@
 
         <div class="divide-y divide-[var(--v-hairline-subtle)] max-h-[480px] overflow-y-auto pr-0.5 scrollbar-thin" id="settingsRulesList">
           {% for r in rules %}
-          <div class="py-2 first:pt-0 last:pb-0 flex items-center gap-2 settings-rule-item"
+          <div class="py-2 first:pt-0 last:pb-0 settings-rule-item"
                data-source="{{ r.source }}"
                data-search="{{ r.merchant_label|default:r.merchant_key|lower }} {{ r.category.name|lower }}">
-            <span class="text-[9px] font-bold px-1.5 py-0.5 rounded {% if r.source == 'USER' %}bg-primary/20 text-primary border border-primary/30{% else %}bg-base-content/10 opacity-75{% endif %} w-9 text-center shrink-0">
-              {% if r.source == 'USER' %}You{% else %}AI{% endif %}
-            </span>
-            <span class="text-xs sm:text-sm font-semibold truncate flex-1 min-w-0">{{ r.merchant_label|default:r.merchant_key }}</span>
-            <span class="material-symbols-outlined text-xs opacity-35 shrink-0">arrow_forward</span>
-            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-base-200/80 border border-base-content/10 text-xs font-medium truncate max-w-[38%] shrink-0">
-              <span class="icon-filled material-symbols-outlined text-xs shrink-0" style="color:hsl({{ r.category.hue|default:230 }} 70% 62%)">{{ r.category.icon|default:'category' }}</span>
-              <span class="truncate">{{ r.category.name }}</span>
-            </span>
-            <form method="post" action="{% url 'expenses_rule_delete' r.pk %}" class="shrink-0">{% csrf_token %}
-              <button type="submit" class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 opacity-65 hover:opacity-100 hover:text-rose-400 cursor-pointer" title="Forget rule" aria-label="Forget rule for {{ r.merchant_label|default:r.merchant_key }}">
-                <span class="material-symbols-outlined text-base">close</span>
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold px-1.5 py-0.5 rounded {% if r.source == 'USER' %}bg-primary/20 text-primary border border-primary/30{% else %}bg-base-content/10 opacity-75{% endif %} w-10 text-center shrink-0">
+                {% if r.source == 'USER' %}You{% else %}AI{% endif %}
+              </span>
+              <span class="text-xs sm:text-sm font-semibold truncate flex-1 min-w-0">{{ r.merchant_label|default:r.merchant_key }}</span>
+              <button type="button"
+                      class="inline-flex items-center gap-1 px-2 py-1 min-h-10 lg:min-h-7 rounded-lg bg-base-200/80 border border-[var(--v-hairline-strong)] hover:border-primary/40 text-xs font-medium truncate max-w-[42%] shrink-0 cursor-pointer transition-colors"
+                      onclick="toggleRuleEditor({{ r.pk }})"
+                      title="Change category for this rule"
+                      aria-label="Edit category for {{ r.merchant_label|default:r.merchant_key }}">
+                <span class="icon-filled material-symbols-outlined text-xs shrink-0" style="color:hsl({{ r.category.hue|default:230 }} 70% 62%)">{{ r.category.icon|default:'category' }}</span>
+                <span class="truncate">{{ r.category.name }}</span>
+                <span class="material-symbols-outlined text-xs opacity-55 shrink-0">edit</span>
               </button>
+              <form method="post" action="{% url 'expenses_rule_delete' r.pk %}" class="shrink-0">{% csrf_token %}
+                <button type="submit" class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 opacity-65 hover:opacity-100 hover:text-rose-400 cursor-pointer" title="Forget rule" aria-label="Forget rule for {{ r.merchant_label|default:r.merchant_key }}">
+                  <span class="material-symbols-outlined text-base">close</span>
+                </button>
+              </form>
+            </div>
+            <form method="post" action="{% url 'expenses_rule_edit' r.pk %}" id="ruleEditForm-{{ r.pk }}"
+                  class="hidden mt-2 pt-2 border-t border-[var(--v-hairline)] flex flex-col sm:flex-row sm:items-center gap-2">
+              {% csrf_token %}
+              <select name="category" aria-label="New category for {{ r.merchant_label|default:r.merchant_key }}"
+                      class="v-input select select-bordered min-h-11 lg:min-h-8 flex-1 bg-base-100 rounded-xl text-base sm:text-xs">
+                {% for c in categories %}
+                <option value="{{ c.pk }}" {% if c.pk == r.category_id %}selected{% endif %}>{{ c.name }}</option>
+                {% endfor %}
+              </select>
+              <label class="flex items-center gap-1.5 text-xs text-base-content/75 cursor-pointer min-h-9 px-1 shrink-0">
+                <input type="checkbox" name="apply_past" value="1" class="checkbox checkbox-xs checkbox-primary rounded">
+                <span>Re-file past</span>
+              </label>
+              <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold shrink-0 cursor-pointer">Save</button>
             </form>
           </div>
           {% endfor %}
@@ -378,7 +434,7 @@
         <div class="v-empty p-6 text-center mt-2">
           <span class="material-symbols-outlined text-2xl opacity-45 mb-1">psychology</span>
           <p class="text-xs font-bold opacity-80">Nothing learned yet</p>
-          <p class="text-[11px] opacity-55 mt-0.5">Edit any transaction's category and check "Remember for this merchant" to teach Vault.</p>
+          <p class="text-xs opacity-55 mt-0.5">Edit any transaction's category and check "Remember for this merchant" to teach Vault.</p>
         </div>
         {% endif %}
       </div>
@@ -444,7 +500,7 @@
           {% for c in categories %}
           <details class="px-3.5 py-2 bg-[var(--v-sheet)] hover:bg-[var(--v-hover)] open:bg-[var(--v-sheet)] open:sm:col-span-2 group settings-cat-item transition-colors" data-kind="{{ c.kind }}" data-name="{{ c.name|lower }}">
             <summary class="flex items-center gap-2.5 cursor-pointer list-none min-h-12">
-              <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.2rem;height:2.2rem;border-radius:.65rem">
+              <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.2rem;height:2.2rem;border-radius:.75rem">
                 <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
               </span>
               <div class="flex-1 min-w-0">
@@ -492,6 +548,24 @@
 <script>
 var _activeCatKind = 'ALL';
 var _activeRuleSource = 'ALL';
+
+function toggleRuleEditor(ruleId) {
+  var form = document.getElementById('ruleEditForm-' + ruleId);
+  if (!form) return;
+  form.classList.toggle('hidden');
+}
+
+function confirmSourceMerge(formId, sourceName) {
+  var form = document.getElementById(formId);
+  if (!form) return;
+  var sel = form.querySelector('select[name="target_id"]');
+  if (!sel || !sel.value) {
+    if (sel) sel.focus();
+    return;
+  }
+  var targetLabel = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : 'the selected account';
+  confirmDelete(formId, 'Merge "' + sourceName + '" into "' + targetLabel + '"? All transactions and statements will be moved and the duplicate removed.');
+}
 
 function syncCatPreview(inputEl) {
   var form = inputEl.closest('form');

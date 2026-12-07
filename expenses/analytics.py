@@ -13,7 +13,7 @@ from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
 from pftracker.utils import fy_label
-from .models import Expense, PaymentSource
+from .models import Expense, ManualSubscription, PaymentSource
 
 if TYPE_CHECKING:
     from tracker.models import AccountGroup
@@ -478,6 +478,17 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'YOUSTABLE': ('YouStable', 'dns'),
     'CULTFIT': ('Cult.fit', 'fitness_center'),
     'STRAVA': ('Strava', 'directions_run'),
+    'AIRTEL': ('Airtel', 'cell_tower'),
+    'AIRTELMOBILE': ('Airtel', 'cell_tower'),
+    'AIRTELBLACK': ('Airtel Black', 'cell_tower'),
+    'AIRTELBROADBAND': ('Airtel Broadband', 'wifi'),
+    'AIRTELXSTREAM': ('Airtel Broadband', 'wifi'),
+    'JIO': ('Jio', 'cell_tower'),
+    'JIOFIBER': ('JioFiber', 'wifi'),
+    'ACTFIBERNET': ('ACT Fibernet', 'wifi'),
+    'TATAPLAY': ('Tata Play', 'tv'),
+    'HATHWAY': ('Hathway', 'wifi'),
+    'VODAFONEIDEA': ('Vi', 'cell_tower'),
 }
 
 
@@ -516,18 +527,26 @@ def subscription_summary(
     qs: QuerySet[Expense] | None = None,
     today: datetime.date | None = None,
     month_keys: list[tuple[int, int]] | None = None,
+    hide_investments: bool = False,
 ) -> dict[str, Any]:
     """Month-wise recurring subscription metrics and cadence matrix across the Indian FY."""
     today = today or timezone.localdate()
     start = datetime.date(fy_start, 4, 1)
     end = datetime.date(fy_start + 1, 3, 31)
     if qs is None:
-        qs = _spend(group, start, end, mail_only=False)
+        qs = _spend(group, start, end, mail_only=False, hide_investments=hide_investments)
     if month_keys is None:
         month_keys = [shift_month(fy_start, 4, i) for i in range(12)]
 
-    sub_q = Q(category__name__icontains='subscription') | Q(merchant_key__in=SUBSCRIPTION_BRANDS.keys())
-    for term in ('netflix', 'spotify', 'hotstar', 'youtube', 'openai', 'chatgpt', 'prime video', 'amazon prime'):
+    sub_q = (
+        Q(category__name__icontains='subscription')
+        | Q(merchant_key__in=SUBSCRIPTION_BRANDS.keys())
+        | Q(dedupe_key__startswith='msub:')
+    )
+    for term in (
+        'netflix', 'spotify', 'hotstar', 'youtube', 'openai', 'chatgpt',
+        'prime video', 'amazon prime', 'airtel', 'jiofiber', 'act fibernet', 'tata play',
+    ):
         sub_q |= Q(merchant__icontains=term)
 
     sub_expenses = list(
@@ -545,15 +564,23 @@ def subscription_summary(
         'count': 0,
         'latest_amount': ZERO,
         'by_month': defaultdict(lambda: ZERO),
+        'is_manual': False,
+        'manual_id': None,
+        'category_name': '',
+        'frequency_label': '',
+        'logged_months': set(),
     })
 
     total_spend = ZERO
     total_count = 0
+    logged_msub_keys: set[str] = set()
 
     for e in sub_expenses:
         net = max(ZERO, e.amount - (e.refunded_amount or ZERO))
         if net <= ZERO:
             continue
+        if e.dedupe_key and e.dedupe_key.startswith('msub:'):
+            logged_msub_keys.add(e.dedupe_key)
         svc_name, svc_icon = _resolve_subscription_service(e)
         key = (e.txn_date.year, e.txn_date.month)
         item = {
@@ -565,6 +592,8 @@ def subscription_summary(
             'txn_date': e.txn_date,
             'day_label': e.txn_date.strftime('%d %b'),
             'payment_source': e.payment_source.display_name if e.payment_source else '',
+            'category_name': e.category.name if e.category else '',
+            'is_manual': bool(e.dedupe_key and e.dedupe_key.startswith('msub:')),
         }
         by_month_items[key].append(item)
         total_spend += net
@@ -577,6 +606,57 @@ def subscription_summary(
         rec['count'] += 1
         rec['latest_amount'] = net
         rec['by_month'][key] += net
+        if e.category and not rec['category_name']:
+            rec['category_name'] = e.category.name
+        rec['logged_months'].add(key)
+
+    manual_qs = ManualSubscription.objects.filter(group=group).select_related('category', 'payment_source')
+    if hide_investments:
+        manual_qs = manual_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    manual_subs = list(manual_qs)
+    cur_ym = (today.year, today.month)
+    for msub in manual_subs:
+        msub.logged_this_month = f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}' in logged_msub_keys
+        if not msub.is_active:
+            continue
+        rec = by_service[msub.name]
+        rec['name'] = msub.name
+        rec['icon'] = msub.icon
+        rec['is_manual'] = True
+        rec['manual_id'] = msub.pk
+        rec['category_name'] = msub.category.name if msub.category else (rec['category_name'] or 'Subscriptions')
+        rec['frequency_label'] = msub.get_frequency_display()
+        if rec['latest_amount'] == ZERO:
+            rec['latest_amount'] = msub.amount
+        for y, m in month_keys:
+            if (y, m) > cur_ym or not msub.due_in_month(y, m):
+                continue
+            dkey = f'msub:{msub.pk}:{y:04d}-{m:02d}'
+            if dkey in logged_msub_keys or (y, m) in rec['logged_months']:
+                continue
+            day_num = min(msub.billing_day or 1, 28)
+            sched_date = datetime.date(y, m, day_num)
+            key = (y, m)
+            by_month_items[key].append({
+                'id': None,
+                'manual_id': msub.pk,
+                'service': msub.name,
+                'merchant': msub.name,
+                'icon': msub.icon,
+                'amount': msub.amount,
+                'txn_date': sched_date,
+                'day_label': sched_date.strftime('%d %b'),
+                'payment_source': msub.payment_source.display_name if msub.payment_source else 'Manual',
+                'category_name': msub.category.name if msub.category else '',
+                'is_manual': True,
+                'is_scheduled': True,
+            })
+            total_spend += msub.amount
+            total_count += 1
+            rec['total'] += msub.amount
+            rec['count'] += 1
+            rec['latest_amount'] = msub.amount
+            rec['by_month'][key] += msub.amount
 
     months = []
     for y, m in month_keys:
@@ -627,6 +707,10 @@ def subscription_summary(
             'latest_amount': rec['latest_amount'],
             'months_active': months_active,
             'months_data': months_data,
+            'is_manual': rec['is_manual'],
+            'manual_id': rec['manual_id'],
+            'category_name': rec['category_name'],
+            'frequency_label': rec['frequency_label'],
         })
 
     return {
@@ -636,7 +720,8 @@ def subscription_summary(
         'avg_month': avg_month,
         'months': months,
         'services': services,
-        'has_subscriptions': total_spend > ZERO or len(sub_expenses) > 0,
+        'manual_subscriptions': manual_subs,
+        'has_subscriptions': total_spend > ZERO or len(sub_expenses) > 0 or len(manual_subs) > 0,
     }
 
 
@@ -870,7 +955,9 @@ def fy_summary(
             'pct': round(m_tot / total * 100) if total else 0,
         })
 
-    subscriptions = subscription_summary(group, fy_start, qs=qs, today=today, month_keys=month_keys)
+    subscriptions = subscription_summary(
+        group, fy_start, qs=qs, today=today, month_keys=month_keys, hide_investments=hide_investments,
+    )
     subscriptions['share_pct'] = round(float(subscriptions['total'] / total * 100), 1) if total > ZERO else 0
     low_candidates = complete if len(complete) >= 2 else (started if len(started) >= 2 else [])
     low_month = min(low_candidates, key=lambda m: m['total']) if low_candidates else None

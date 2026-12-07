@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from . import crypto
 
@@ -500,3 +501,74 @@ class ExpenseAuditRun(models.Model):
 
     def __str__(self):
         return f"{self.group.name} AI audit at {self.created_at:%Y-%m-%d %H:%M} ({self.anomalies_flagged} flagged)"
+
+
+class ManualSubscription(models.Model):
+    """User-defined recurring offline or household subscriptions (e.g. Maid, Car Cleaning, Maintenance)."""
+
+    FREQUENCY_CHOICES = (
+        ('MONTHLY', 'Monthly'),
+        ('QUARTERLY', 'Quarterly'),
+        ('YEARLY', 'Yearly'),
+    )
+
+    group = models.ForeignKey('tracker.AccountGroup', on_delete=models.CASCADE, related_name='manual_subscriptions')
+    name = models.CharField(max_length=100)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    category = models.ForeignKey(
+        ExpenseCategory, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_subscriptions',
+    )
+    frequency = models.CharField(max_length=12, choices=FREQUENCY_CHOICES, default='MONTHLY')
+    billing_day = models.PositiveSmallIntegerField(default=1)
+    start_date = models.DateField(default=timezone.localdate)
+    end_date = models.DateField(null=True, blank=True)
+    payment_source = models.ForeignKey(
+        PaymentSource, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_subscriptions',
+    )
+    notes = models.CharField(max_length=255, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-is_active', 'name', 'id']
+        indexes = [
+            models.Index(fields=['group', 'is_active'], name='msub_grp_active_idx'),
+        ]
+
+    @property
+    def icon(self) -> str:
+        if self.category and self.category.icon:
+            return self.category.icon
+        return 'event_repeat'
+
+    @property
+    def monthly_equivalent(self) -> Decimal:
+        if self.frequency == 'QUARTERLY':
+            return (self.amount / Decimal('3')).quantize(Decimal('0.01'))
+        if self.frequency == 'YEARLY':
+            return (self.amount / Decimal('12')).quantize(Decimal('0.01'))
+        return self.amount
+
+    def due_in_month(self, year: int, month: int) -> bool:
+        """Return True if this subscription recurs in (year, month)."""
+        if not self.is_active:
+            return False
+        start_ym = (self.start_date.year, self.start_date.month)
+        cur_ym = (year, month)
+        if cur_ym < start_ym:
+            return False
+        if self.end_date and cur_ym > (self.end_date.year, self.end_date.month):
+            return False
+        diff = (year - self.start_date.year) * 12 + (month - self.start_date.month)
+        if self.frequency == 'QUARTERLY':
+            return diff % 3 == 0
+        if self.frequency == 'YEARLY':
+            return diff % 12 == 0
+        return True
+
+    def __str__(self):
+        return f'{self.name} ({self.amount} {self.get_frequency_display()})'

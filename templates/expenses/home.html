@@ -288,6 +288,7 @@
           {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
           {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
           {% if f_query %}<input type="hidden" name="q" value="{{ f_query }}">{% endif %}
+          {% if f_sort and f_sort != 'date' %}<input type="hidden" name="sort" value="{{ f_sort }}">{% endif %}
           <label class="flex items-center gap-1.5 text-xs text-base-content/70">
             <span class="font-semibold">From</span>
             <input type="date" name="from" value="{{ f_from }}" required aria-label="Start date"
@@ -310,48 +311,74 @@
           </div>
         </form>
 
-        <form method="get" id="expFilterForm" class="w-full min-w-0">
-          {% if is_custom_range %}
-          <input type="hidden" name="from" value="{{ f_from }}">
-          <input type="hidden" name="to" value="{{ f_to }}">
-          {% else %}
-          <input type="hidden" name="m" value="{{ month_param }}">
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full min-w-0">
+          <form method="get" id="expFilterForm" class="flex-1 flex items-center gap-2 min-w-0">
+            {% if is_custom_range %}
+            <input type="hidden" name="from" value="{{ f_from }}">
+            <input type="hidden" name="to" value="{{ f_to }}">
+            {% else %}
+            <input type="hidden" name="m" value="{{ month_param }}">
+            {% endif %}
+            {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
+            {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
+            {% if f_source %}<input type="hidden" name="source" value="{{ f_source }}">{% endif %}
+            {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
+            {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
+            {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
+            <div class="relative flex-1 min-w-0">
+              <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base-content/50 z-10">
+                <span class="material-symbols-outlined text-lg">search</span>
+              </span>
+              <input type="search" id="expSearchInput" name="q" value="{{ f_query }}" placeholder="Search merchant, notes… (press /)" autocomplete="off"
+                     aria-label="Filter expenses by merchant, description, or notes"
+                     class="v-input input w-full min-h-11 lg:min-h-10 !pl-10 !pr-3 bg-base-100 border border-[var(--v-hairline-strong)] rounded-xl text-base sm:text-sm transition-all focus:border-primary/50">
+            </div>
+            <select name="sort" aria-label="Sort transactions" onchange="this.form.submit()"
+                    class="v-input select select-bordered min-h-11 lg:min-h-10 w-36 sm:w-40 shrink-0 bg-base-100 border border-[var(--v-hairline-strong)] rounded-xl text-base sm:text-xs font-semibold cursor-pointer">
+              <option value="date" {% if f_sort == 'date' %}selected{% endif %}>Newest first</option>
+              <option value="amount_desc" {% if f_sort == 'amount_desc' %}selected{% endif %}>Highest ₹</option>
+              <option value="amount_asc" {% if f_sort == 'amount_asc' %}selected{% endif %}>Lowest ₹</option>
+            </select>
+          </form>
+
+          {% if row_count %}
+          <button type="button" id="expSelectModeBtn" onclick="Expenses.toggleSelectMode()"
+                  aria-pressed="false"
+                  class="v-btn v-btn-secondary !min-h-11 lg:!min-h-10 px-3 text-xs gap-1.5 shrink-0 cursor-pointer justify-center">
+            <span class="material-symbols-outlined text-base" id="expSelectModeIcon">checklist</span>
+            <span id="expSelectModeTxt">Select</span>
+          </button>
           {% endif %}
-          {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
-          {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
-          <div class="relative">
-            <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base-content/50 z-10">
-              <span class="material-symbols-outlined text-lg">search</span>
-            </span>
-            <input type="search" name="q" value="{{ f_query }}" placeholder="Filter by merchant, description, notes…" autocomplete="off"
-                   aria-label="Filter expenses by merchant, description, or notes"
-                   class="v-input input w-full min-h-11 lg:min-h-10 !pl-10 !pr-3 bg-base-100 border border-[var(--v-hairline-strong)] rounded-xl text-base sm:text-sm transition-all focus:border-primary/50">
-          </div>
-        </form>
+        </div>
 
         <div class="v-pill-rail flex gap-1.5 overflow-x-auto scrollbar-hide py-0.5 pr-4 !w-full !max-w-full min-w-0 touch-pan-x">
           <a href="?{{ period_query }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if not is_filtered %}is-active{% endif %}">All</a>
-          <a href="?{{ period_query }}&flagged=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_flagged %}is-active{% endif %}">
+          {% if summary.uncategorised or f_cat == 'none' %}
+          <a href="?{{ period_query }}&cat=none{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_cat == 'none' %}is-active{% endif %}">
+            <span class="material-symbols-outlined text-xs text-amber-400">label_off</span>Uncategorised{% if summary.uncategorised %} · <span class="tabular-nums">{{ summary.uncategorised }}</span>{% endif %}
+          </a>
+          {% endif %}
+          <a href="?{{ period_query }}&flagged=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_flagged %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-warning">flag</span>Flagged{% if open_flags %} · <span class="tabular-nums">{{ open_flags }}</span>{% endif %}
           </a>
-          <a href="?{{ period_query }}&refunds=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_refunds %}is-active{% endif %}">
+          <a href="?{{ period_query }}&refunds=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_refunds %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-emerald-400">replay</span>Refunds{% if summary.refund_count %} · <span class="tabular-nums">{{ summary.refund_count }}</span>{% endif %}
           </a>
-          <a href="?{{ period_query }}&emis=1" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_emis %}is-active{% endif %}">
+          <a href="?{{ period_query }}&emis=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_emis %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-purple-400">event_repeat</span>EMIs{% if summary.emi_count %} · <span class="tabular-nums">{{ summary.emi_count }}</span>{% endif %}
           </a>
-          <a href="?{{ period_query }}&source=EMAIL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'EMAIL' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=EMAIL{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'EMAIL' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">mail</span>Email
           </a>
-          <a href="?{{ period_query }}&source=STATEMENT" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'STATEMENT' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=STATEMENT{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'STATEMENT' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">request_quote</span>Statement
           </a>
-          <a href="?{{ period_query }}&source=MANUAL" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'MANUAL' %}is-active{% endif %}">
+          <a href="?{{ period_query }}&source=MANUAL{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_source == 'MANUAL' %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs">edit</span>Manual
           </a>
           {% if members|length > 1 %}
             {% for m in members %}
-            <a href="?{{ period_query }}&member={{ m.pk }}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_member == m.pk|stringformat:'s' %}is-active{% endif %}">
+            <a href="?{{ period_query }}&member={{ m.pk }}{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_member == m.pk|stringformat:'s' %}is-active{% endif %}">
               <span class="material-symbols-outlined text-xs">person</span>{{ m.first_name|default:m.username }}
             </a>
             {% endfor %}
@@ -368,6 +395,11 @@
               {% else %}
                 {% for c in categories %}{% if f_cat == c.pk|stringformat:'s' %}<span class="badge badge-xs badge-primary font-semibold">{{ c.name }}</span>{% endif %}{% endfor %}
               {% endif %}
+            {% endif %}
+            {% if f_sort == 'amount_desc' %}
+              <span class="badge badge-xs badge-ghost font-semibold">Sorted: Highest ₹</span>
+            {% elif f_sort == 'amount_asc' %}
+              <span class="badge badge-xs badge-ghost font-semibold">Sorted: Lowest ₹</span>
             {% endif %}
           </div>
           <a href="?{{ period_query }}" class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-error/85 hover:text-error gap-1 cursor-pointer rounded-lg">
@@ -386,29 +418,42 @@
             {# Sticky Flush Day Header Band (zero white capsule ring) #}
             <div class="exp-day-header flex items-center justify-between gap-2 px-4 py-2 bg-[var(--v-elevated)] border-b border-[var(--v-hairline)]">
               <span class="text-xs font-bold uppercase tracking-wider text-base-content/70">
-                {% if day.date == today %}Today · {{ day.date|date:"j M" }}{% else %}{{ day.date|date:"l, j F" }}{% endif %}
+                {% if day.date %}
+                  {% if day.date == today %}Today · {{ day.date|date:"j M" }}{% else %}{{ day.date|date:"l, j F" }}{% endif %}
+                {% else %}
+                  {{ day.group_label }}
+                {% endif %}
               </span>
               {% if day.spend %}
               <span class="text-xs font-bold tabular-nums text-base-content">{{ day.spend|inr }}</span>
               {% endif %}
             </div>
 
-            {# Flush Hairline Transaction Rows (zero nested cards) #}
+            {# Flush Hairline Transaction Rows (zero nested cards, zero nested buttons) #}
             <div class="divide-y divide-[var(--v-hairline-subtle)]">
               {% for e in day.items %}
-              <button type="button"
-                      class="exp-ledger-row cursor-pointer flex items-center gap-3 text-left w-full px-4 py-3 min-h-14 bg-transparent hover:bg-[var(--v-hover)] transition-colors {% if e.needs_review %}bg-amber-500/5{% endif %}"
-                      onclick="Expenses.open({{ e.pk }})">
+              <div class="exp-ledger-row flex items-center gap-2.5 sm:gap-3 w-full px-3.5 sm:px-4 py-2.5 min-h-14 bg-transparent hover:bg-[var(--v-hover)] transition-colors cursor-pointer {% if e.needs_review %}bg-amber-500/5{% endif %}"
+                   data-exp-id="{{ e.pk }}"
+                   onclick="Expenses.handleRowClick(event, {{ e.pk }})">
+
+                {# Bulk Select Checkbox (visible in Select Mode) #}
+                <label class="exp-bulk-check hidden items-center justify-center min-w-11 min-h-11 lg:min-w-8 lg:min-h-8 -ml-1.5 shrink-0 cursor-pointer"
+                       onclick="event.stopPropagation()">
+                  <input type="checkbox" class="checkbox checkbox-sm checkbox-primary rounded exp-row-cb"
+                         value="{{ e.pk }}" aria-label="Select {{ e.merchant|default:'expense' }}">
+                </label>
 
                 {# Category Avatar #}
-                <span class="jw-type-avatar shrink-0" style="--h:{% if e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}260{% elif e.direction == 'CREDIT' %}160{% elif e.category %}{{ e.category.hue }}{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
-                  <span class="icon-filled material-symbols-outlined text-lg">{% if e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}credit_score{% elif e.direction == 'CREDIT' %}replay{% else %}{{ e.icon }}{% endif %}</span>
+                <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}260{% elif e.direction == 'CREDIT' %}160{% elif e.category %}{{ e.category.hue }}{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
+                  <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}credit_score{% elif e.direction == 'CREDIT' %}replay{% else %}{{ e.icon }}{% endif %}</span>
                 </span>
 
-                {# Transaction Title & Meta #}
+                {# Transaction Title & Inline Category / Source Meta #}
                 <div class="flex-1 min-w-0">
                   <div class="flex items-center gap-1.5 flex-wrap">
-                    <span class="font-bold text-sm truncate tracking-tight text-base-content max-w-full">{{ e.merchant|default:"Unknown Payee" }}</span>
+                    <button type="button"
+                            class="text-left font-bold text-sm truncate tracking-tight text-base-content hover:text-primary transition-colors cursor-pointer bg-transparent border-0 p-0 max-w-full"
+                            onclick="event.stopPropagation(); Expenses.open({{ e.pk }})">{{ e.merchant|default:"Unknown Payee" }}</button>
                     {% if e.is_refunded %}
                     <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                       <span class="material-symbols-outlined text-xs">replay</span>Refunded
@@ -433,29 +478,39 @@
                     {% endif %}
                   </div>
 
-                  <div class="text-xs text-base-content/60 truncate mt-0.5 flex items-center gap-1.5 flex-wrap">
-                    {% if e.is_refunded and e.refund_date %}
-                      <span class="text-emerald-400 font-semibold">Purchased {{ e.txn_date|date:"d M" }} · Refunded {{ e.refund_date|date:"d M" }}</span>
-                    {% elif e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}
-                      <span class="text-secondary font-semibold">{% if e.direction == 'CREDIT' %}Payment credited{% else %}Payment sent{% endif %}</span>
-                      {% if e.category %} · <span>{{ e.category.name }}</span>{% endif %}
-                    {% elif e.direction == 'CREDIT' %}
-                      <span class="text-emerald-400 font-semibold">Credit received</span>
-                      {% if e.category %} · <span>{{ e.category.name }}</span>{% endif %}
-                    {% else %}
-                      {% if e.category %}
-                        <span class="font-medium text-base-content/80">{{ e.category.name }}</span>
-                        {% if e.category_source == 'AI' %}<span class="px-1.5 py-0 rounded text-xs font-bold bg-primary/15 text-primary border border-primary/25 leading-tight">AI</span>{% endif %}
-                      {% else %}
-                        <span class="text-amber-400 font-semibold">Tap to categorise</span>
+                  <div class="text-xs text-base-content/60 mt-1 flex items-center gap-1.5 flex-wrap">
+                    {# 1-Tap Quick Category Pill #}
+                    <button type="button"
+                            class="exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 min-h-8 lg:min-h-6 rounded-lg text-xs font-medium transition-colors cursor-pointer {% if e.category %}bg-base-200/80 border border-[var(--v-hairline-strong)] text-base-content/85 hover:border-primary/40 hover:text-base-content{% else %}bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 font-semibold{% endif %}"
+                            onclick="Expenses.openQuickCat({{ e.pk }}, event)"
+                            aria-label="Change category for {{ e.merchant|default:'expense' }}"
+                            title="Quick-change category">
+                      <span class="truncate max-w-[140px]" data-exp-cat-name>{% if e.category %}{{ e.category.name }}{% else %}Categorise{% endif %}</span>
+                      {% if e.category and e.category_source == 'AI' %}
+                      <span class="px-1 py-0 rounded text-xs font-bold bg-primary/15 text-primary leading-tight" data-exp-cat-ai>AI</span>
                       {% endif %}
+                      <span class="material-symbols-outlined text-sm opacity-60 -mr-0.5">expand_more</span>
+                    </button>
+
+                    {% if e.is_refunded and e.refund_date %}
+                      <span class="text-emerald-400 font-semibold tabular-nums">Refunded {{ e.refund_date|date:"d M" }}</span>
+                    {% elif e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}
+                      <span class="text-secondary font-semibold">{% if e.direction == 'CREDIT' %}Credited{% else %}Sent{% endif %}</span>
+                    {% elif e.direction == 'CREDIT' %}
+                      <span class="text-emerald-400 font-semibold">Credit</span>
                     {% endif %}
+
+                    {% if not day.date %}
+                      <span class="opacity-35">·</span>
+                      <span class="tabular-nums text-xs text-base-content/70 font-medium">{{ e.txn_date|date:"j M" }}</span>
+                    {% endif %}
+
                     {% if e.payment_source %}
                       <span class="opacity-35">·</span>
-                      <span class="font-mono text-xs text-base-content/60">{{ e.payment_source.short_name }}{% if e.paired_source %} → {{ e.paired_source.short_name }}{% endif %}</span>
+                      <span class="font-mono text-xs text-base-content/60 truncate max-w-[160px]">{{ e.payment_source.short_name }}{% if e.paired_source %} → {{ e.paired_source.short_name }}{% endif %}</span>
                     {% elif e.paired_source %}
                       <span class="opacity-35">·</span>
-                      <span class="font-mono text-xs text-base-content/60">{{ e.paired_source.short_name }}</span>
+                      <span class="font-mono text-xs text-base-content/60 truncate max-w-[160px]">{{ e.paired_source.short_name }}</span>
                     {% endif %}
                   </div>
                 </div>
@@ -480,7 +535,7 @@
                   {% if e.txn_time %}<div class="text-xs text-base-content/60 tabular-nums font-mono">{{ e.txn_time|time:"H:i" }}</div>{% endif %}
                 </div>
 
-              </button>
+              </div>
               {% endfor %}
             </div>
           </div>
@@ -819,9 +874,109 @@
 </div>
 
 {# Floating Action Button on mobile #}
-<button type="button" class="exp-fab btn btn-primary lg:hidden cursor-pointer shadow-xl fixed bottom-20 right-4 z-40 rounded-full h-12 w-12 p-0 flex items-center justify-center" onclick="Expenses.open()" aria-label="Add expense">
+<button type="button" id="expMobileFab" class="exp-fab btn btn-primary lg:hidden cursor-pointer shadow-xl fixed bottom-20 right-4 z-40 rounded-full h-12 w-12 p-0 flex items-center justify-center" onclick="Expenses.open()" aria-label="Add expense">
   <span class="material-symbols-outlined text-2xl">add</span>
 </button>
+
+{# Sticky Bulk Action Bar (above mobile nav on <lg, bottom center on PC) #}
+<div id="expBulkBar" role="region" aria-label="Bulk transaction actions"
+     class="hidden fixed bottom-[4.75rem] lg:bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl bg-base-100/95 backdrop-blur-md border border-primary/30 shadow-2xl rounded-2xl p-2.5 sm:p-3">
+  <div class="flex flex-wrap items-center gap-2">
+    <div class="flex items-center gap-1.5 mr-auto">
+      <span class="badge badge-primary font-bold tabular-nums text-xs px-2.5 py-2.5" id="expBulkCount">0 selected</span>
+      <button type="button" id="expBulkSelectAllBtn" onclick="Expenses.toggleSelectAll()"
+              class="btn btn-ghost btn-xs !min-h-10 lg:!min-h-8 px-2 text-xs text-base-content/80 hover:text-base-content cursor-pointer rounded-lg">
+        Select all
+      </button>
+      <button type="button" onclick="Expenses.toggleSelectMode(false)"
+              class="btn btn-ghost btn-xs !min-h-10 lg:!min-h-8 px-2 text-xs text-base-content/65 hover:text-base-content cursor-pointer rounded-lg">
+        Cancel
+      </button>
+    </div>
+
+    <div class="flex items-center gap-1.5 flex-wrap w-full sm:w-auto">
+      <select id="expBulkCatSelect" aria-label="Bulk move to category"
+              class="v-input select select-bordered min-h-11 lg:min-h-8 flex-1 sm:w-44 bg-base-200 rounded-xl text-base sm:text-xs">
+        <option value="">Move to category…</option>
+        {% for c in categories %}<option value="{{ c.pk }}">{{ c.name }}</option>{% endfor %}
+      </select>
+      <button type="button" onclick="Expenses.submitBulk('categorise')"
+              class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold cursor-pointer">
+        Apply
+      </button>
+      <button type="button" onclick="Expenses.submitBulk('review')"
+              class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-2.5 text-xs cursor-pointer gap-1" title="Mark selected flagged items as reviewed">
+        <span class="material-symbols-outlined text-sm text-emerald-400">check_circle</span>
+        <span class="hidden sm:inline">Reviewed</span>
+      </button>
+      <button type="button" onclick="Expenses.submitBulk('delete')"
+              class="v-btn v-btn-ghost !min-h-11 lg:!min-h-8 px-2.5 text-xs text-error hover:bg-error/10 cursor-pointer gap-1" title="Remove selected transactions">
+        <span class="material-symbols-outlined text-sm">delete</span>
+        <span class="hidden sm:inline">Delete</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<form method="post" action="{% url 'expense_bulk_action' %}" id="expBulkForm" class="hidden">
+  {% csrf_token %}
+  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+  <input type="hidden" name="action" id="expBulkActionInput">
+  <input type="hidden" name="category" id="expBulkCatInput">
+  <input type="hidden" name="ids" id="expBulkIdsInput">
+</form>
+
+{# 1-Tap Quick Category Picker Dialog (bottom sheet on mobile, compact palette on PC) #}
+<dialog id="quickCatModal" class="modal modal-bottom sm:modal-middle">
+  <div class="modal-box max-w-md p-0 max-h-[85dvh] flex flex-col bg-base-100 border border-[var(--v-hairline-strong)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
+    <div class="v-modal-header flex items-center justify-between px-4 py-3 border-b border-[var(--v-hairline)] bg-base-200/60 shrink-0">
+      <div class="min-w-0">
+        <h3 class="font-bold text-sm text-base-content truncate" id="quickCatTitle">Categorise</h3>
+        <p class="text-xs text-base-content/60 truncate tabular-nums" id="quickCatSub">Tap a category to apply immediately</p>
+      </div>
+      <button type="button" class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/60 hover:text-base-content cursor-pointer"
+              onclick="closeModal('quickCatModal')" aria-label="Close">
+        <span class="material-symbols-outlined text-lg">close</span>
+      </button>
+    </div>
+
+    <div class="p-3 border-b border-[var(--v-hairline)] flex flex-col gap-2.5 shrink-0">
+      <div class="relative">
+        <span class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-base-content/50">
+          <span class="material-symbols-outlined text-base">search</span>
+        </span>
+        <input type="search" id="quickCatSearch" placeholder="Find category…" autocomplete="off"
+               aria-label="Filter categories"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-9 !pl-9 !pr-3 bg-base-200/70 rounded-xl text-base sm:text-sm">
+      </div>
+      <label class="flex items-center gap-2.5 cursor-pointer min-h-9 px-1">
+        <input type="checkbox" id="quickCatRemember" class="checkbox checkbox-sm checkbox-primary rounded shrink-0">
+        <span class="text-xs text-base-content/85 leading-snug">Remember &amp; apply to all for <strong id="quickCatMerchantLbl" class="text-primary">this merchant</strong></span>
+      </label>
+    </div>
+
+    <div id="quickCatList" class="overflow-y-auto p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 scrollbar-thin flex-1 min-h-0"></div>
+
+    <div class="px-4 py-2.5 border-t border-[var(--v-hairline)] bg-base-200/40 flex items-center justify-between gap-2 shrink-0">
+      <button type="button" id="quickCatClearBtn" onclick="Expenses.applyQuickCat('')"
+              class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-xs text-base-content/70 hover:text-error cursor-pointer rounded-lg">
+        Clear category
+      </button>
+      <button type="button" id="quickCatFullEditBtn" onclick="Expenses.openFullFromQuickCat()"
+              class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-xs text-primary hover:bg-primary/10 cursor-pointer rounded-lg gap-1">
+        <span class="material-symbols-outlined text-sm">edit</span>Full edit
+      </button>
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+{# Live Toast Feedback for Inline Edits #}
+<div id="expLiveToast" role="status" aria-live="polite"
+     class="hidden fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-50 max-w-sm px-4 py-2.5 rounded-xl bg-base-100 border border-emerald-500/35 shadow-2xl text-xs font-semibold text-base-content flex items-center gap-2">
+  <span class="material-symbols-outlined text-base text-emerald-400 shrink-0" id="expLiveToastIcon">check_circle</span>
+  <span id="expLiveToastText" class="truncate"></span>
+</div>
 
 {# Quick Modal to set/edit EMI tenure and installment count #}
 <dialog id="emiTenureModal" class="modal modal-bottom sm:modal-middle">
@@ -898,6 +1053,7 @@
 
 {% include 'expenses/_expense_modal.html' %}
 {{ payload|json_script:"expense-data" }}
+{{ quick_categories|json_script:"expense-categories-data" }}
 {{ chart|json_script:"expense-chart" }}
 {% if trend_chart %}{{ trend_chart|json_script:"expense-trend-chart" }}{% endif %}
 

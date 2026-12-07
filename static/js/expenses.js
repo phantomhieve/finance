@@ -7,9 +7,38 @@ var Expenses = (function () {
   }
 
   var data = readJson('expense-data') || {};
+  var quickCategories = readJson('expense-categories-data') || [];
   var current = null;
+  var quickCatTargetId = null;
+  var selectMode = false;
+  var lastCheckedIndex = -1;
+  var _toastTimer = null;
   var addUrl = (document.getElementById('expenseForm') || {}).action;
   var _reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function getCsrfToken() {
+    var input = document.querySelector('#expBulkForm input[name="csrfmiddlewaretoken"], #expenseForm input[name="csrfmiddlewaretoken"]');
+    return input ? input.value : '';
+  }
+
+  function showToast(msg, isError) {
+    var el = $('expLiveToast');
+    var txt = $('expLiveToastText');
+    var icon = $('expLiveToastIcon');
+    if (!el || !txt) return;
+    txt.textContent = msg;
+    if (icon) {
+      icon.textContent = isError ? 'error' : 'check_circle';
+      icon.className = 'material-symbols-outlined text-base shrink-0 ' + (isError ? 'text-error' : 'text-emerald-400');
+    }
+    el.classList.toggle('border-error/40', !!isError);
+    el.classList.toggle('border-emerald-500/35', !isError);
+    el.classList.remove('hidden');
+    clearTimeout(_toastTimer);
+    _toastTimer = setTimeout(function () {
+      el.classList.add('hidden');
+    }, 3200);
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -517,14 +546,309 @@ var Expenses = (function () {
       if (!isNaN(num) && num > 0) {
         var pending = Math.max(0, tot - num);
         noteEl.textContent = pending === 0 ? '✓ Final installment' : (pending + ' installment' + (pending === 1 ? '' : 's') + ' pending');
-        noteEl.className = 'text-[11px] font-semibold tabular-nums ' + (pending === 0 ? 'text-emerald-400' : 'text-indigo-300');
+        noteEl.className = 'text-xs font-semibold tabular-nums ' + (pending === 0 ? 'text-emerald-400' : 'text-indigo-300');
       } else {
         noteEl.textContent = tot + ' total installments';
-        noteEl.className = 'text-[11px] font-semibold tabular-nums text-indigo-300';
+        noteEl.className = 'text-xs font-semibold tabular-nums text-indigo-300';
       }
     } else {
       noteEl.textContent = '';
     }
+  }
+
+  /* ── Inline Quick Category Picker ──────────────────────────────── */
+
+  function renderQuickCatList(filterText) {
+    var container = $('quickCatList');
+    if (!container) return;
+    var q = (filterText || '').trim().toLowerCase();
+    var item = quickCatTargetId ? data[String(quickCatTargetId)] : null;
+    var activeCatId = item ? String(item.category || '') : '';
+    container.replaceChildren();
+    var shown = 0;
+
+    quickCategories.forEach(function (cat) {
+      if (q && cat.name.toLowerCase().indexOf(q) === -1) return;
+      shown++;
+      var isActive = String(cat.id) === activeCatId;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'flex items-center gap-2.5 px-2.5 py-2 min-h-11 lg:min-h-9 rounded-xl border text-left transition-colors cursor-pointer ' +
+        (isActive
+          ? 'bg-primary/15 border-primary/40 text-base-content font-bold'
+          : 'bg-base-200/50 border-[var(--v-hairline)] text-base-content/90 hover:bg-[var(--v-hover)] hover:border-primary/30');
+      btn.addEventListener('click', function () { applyQuickCat(cat.id); });
+
+      var avatar = document.createElement('span');
+      avatar.className = 'jw-type-avatar shrink-0';
+      avatar.style.setProperty('--h', String(cat.hue || 230));
+      avatar.style.width = '1.85rem';
+      avatar.style.height = '1.85rem';
+      avatar.style.borderRadius = '0.5rem';
+      var iconSpan = document.createElement('span');
+      iconSpan.className = 'icon-filled material-symbols-outlined text-sm';
+      iconSpan.textContent = cat.icon || 'category';
+      avatar.appendChild(iconSpan);
+
+      var label = document.createElement('span');
+      label.className = 'text-xs truncate flex-1';
+      label.textContent = cat.name;
+
+      btn.appendChild(avatar);
+      btn.appendChild(label);
+
+      if (isActive) {
+        var check = document.createElement('span');
+        check.className = 'material-symbols-outlined text-base text-primary shrink-0';
+        check.textContent = 'check';
+        btn.appendChild(check);
+      }
+      container.appendChild(btn);
+    });
+
+    if (!shown) {
+      var empty = document.createElement('p');
+      empty.className = 'col-span-full text-xs text-base-content/55 text-center py-6';
+      empty.textContent = 'No matching categories';
+      container.appendChild(empty);
+    }
+  }
+
+  function openQuickCat(id, evt) {
+    if (evt) evt.stopPropagation();
+    var item = data[String(id)];
+    if (!item) {
+      open(id);
+      return;
+    }
+    quickCatTargetId = parseInt(id, 10);
+    setText('quickCatTitle', item.merchant || 'Categorise expense');
+    setText('quickCatSub', '₹' + String(item.amount).replace(/\.00$/, '') + ' · ' + (item.txn_date || ''));
+    setText('quickCatMerchantLbl', item.merchant || 'this merchant');
+    var rem = $('quickCatRemember');
+    if (rem) rem.checked = false;
+    var search = $('quickCatSearch');
+    if (search) search.value = '';
+    var clearBtn = $('quickCatClearBtn');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !item.category);
+    renderQuickCatList('');
+    openModal('quickCatModal');
+    if (search && window.innerWidth >= 1024) {
+      setTimeout(function () { search.focus(); }, 60);
+    }
+  }
+
+  function openFullFromQuickCat() {
+    var id = quickCatTargetId;
+    closeModal('quickCatModal');
+    if (id) open(id);
+  }
+
+  function updateRowCategoryUI(expId, cat, catSource) {
+    var row = document.querySelector('.exp-ledger-row[data-exp-id="' + expId + '"]');
+    if (!row) return;
+    var item = data[String(expId)];
+    if (item) {
+      item.category = cat ? String(cat.id) : '';
+      item.category_source = catSource || 'Manual';
+    }
+    var btn = row.querySelector('.exp-quick-cat-btn');
+    var nameEl = row.querySelector('[data-exp-cat-name]');
+    var aiEl = row.querySelector('[data-exp-cat-ai]');
+    if (aiEl) aiEl.remove();
+
+    if (nameEl) {
+      nameEl.textContent = cat ? cat.name : 'Categorise';
+    }
+    if (btn) {
+      if (cat) {
+        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 min-h-8 lg:min-h-6 rounded-lg text-xs font-medium transition-colors cursor-pointer bg-base-200/80 border border-[var(--v-hairline-strong)] text-base-content/85 hover:border-primary/40 hover:text-base-content';
+      } else {
+        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 min-h-8 lg:min-h-6 rounded-lg text-xs font-semibold transition-colors cursor-pointer bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20';
+      }
+    }
+
+    var avatar = row.querySelector('[data-exp-avatar]');
+    var iconEl = row.querySelector('[data-exp-avatar-icon]');
+    if (avatar && iconEl && item) {
+      var isTransfer = cat && (cat.name === 'Credit Card Payment' || cat.kind === 'TRANSFER');
+      var isCredit = item.direction === 'CREDIT';
+      var hue = isTransfer ? 260 : (isCredit ? 160 : (cat ? cat.hue : 40));
+      var icon = isTransfer ? 'credit_score' : (isCredit ? 'replay' : (cat ? (cat.icon || 'category') : 'receipt_long'));
+      avatar.style.setProperty('--h', String(hue));
+      iconEl.textContent = icon;
+    }
+  }
+
+  function applyQuickCat(catId) {
+    if (!quickCatTargetId) return;
+    var expId = quickCatTargetId;
+    var rem = $('quickCatRemember');
+    var remember = !!(rem && rem.checked && catId);
+    var fd = new FormData();
+    fd.append('category', catId ? String(catId) : '');
+    if (remember) fd.append('remember', '1');
+    var csrf = getCsrfToken();
+    if (csrf) fd.append('csrfmiddlewaretoken', csrf);
+
+    closeModal('quickCatModal');
+
+    fetch('/expenses/' + expId + '/quick-category/', {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json',
+        'X-CSRFToken': csrf,
+      },
+      body: fd,
+    })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('Request failed');
+        return resp.json();
+      })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Could not update category');
+        updateRowCategoryUI(expId, res.category, res.category_source);
+        if (res.category) {
+          var msg = 'Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name;
+          if (res.learned_count > 0) {
+            msg += ' (+' + res.learned_count + ' similar updated)';
+            showToast(msg, false);
+            setTimeout(function () { window.location.reload(); }, 900);
+          } else {
+            showToast(msg, false);
+          }
+        } else {
+          showToast('Cleared category on ' + (res.merchant || 'expense'), false);
+        }
+      })
+      .catch(function () {
+        showToast('Could not save category. Please try again.', true);
+      });
+  }
+
+  /* ── Bulk Selection & Actions ──────────────────────────────────── */
+
+  function getRowCheckboxes() {
+    return Array.prototype.slice.call(document.querySelectorAll('.exp-row-cb'));
+  }
+
+  function syncBulkBar() {
+    var boxes = getRowCheckboxes();
+    var checked = boxes.filter(function (cb) { return cb.checked; });
+    var count = checked.length;
+    var bar = $('expBulkBar');
+    var fab = $('expMobileFab');
+    var countEl = $('expBulkCount');
+    var selAllBtn = $('expBulkSelectAllBtn');
+
+    if (countEl) countEl.textContent = count + ' selected';
+    if (selAllBtn) selAllBtn.textContent = (boxes.length > 0 && count === boxes.length) ? 'Deselect all' : 'Select all';
+
+    if (bar) {
+      bar.classList.toggle('hidden', !selectMode);
+    }
+    if (fab) {
+      fab.classList.toggle('hidden', selectMode);
+    }
+
+    boxes.forEach(function (cb) {
+      var row = cb.closest('.exp-ledger-row');
+      if (row) row.classList.toggle('bg-primary/10', cb.checked);
+    });
+  }
+
+  function toggleSelectMode(force) {
+    selectMode = (typeof force === 'boolean') ? force : !selectMode;
+    lastCheckedIndex = -1;
+    var checks = document.querySelectorAll('.exp-bulk-check');
+    checks.forEach(function (el) {
+      el.classList.toggle('hidden', !selectMode);
+      el.classList.toggle('flex', selectMode);
+    });
+    if (!selectMode) {
+      getRowCheckboxes().forEach(function (cb) { cb.checked = false; });
+    }
+    var btn = $('expSelectModeBtn');
+    var txt = $('expSelectModeTxt');
+    var icon = $('expSelectModeIcon');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(selectMode));
+      btn.classList.toggle('v-btn-primary', selectMode);
+      btn.classList.toggle('v-btn-secondary', !selectMode);
+    }
+    if (txt) txt.textContent = selectMode ? 'Done' : 'Select';
+    if (icon) icon.textContent = selectMode ? 'check' : 'checklist';
+    syncBulkBar();
+  }
+
+  function toggleSelectAll() {
+    var boxes = getRowCheckboxes();
+    if (!boxes.length) return;
+    var allChecked = boxes.every(function (cb) { return cb.checked; });
+    boxes.forEach(function (cb) { cb.checked = !allChecked; });
+    syncBulkBar();
+  }
+
+  function handleRowClick(evt, id) {
+    if (selectMode) {
+      var row = evt.currentTarget;
+      var cb = row ? row.querySelector('.exp-row-cb') : null;
+      if (cb) {
+        var boxes = getRowCheckboxes();
+        var idx = boxes.indexOf(cb);
+        var nextState = !cb.checked;
+        if (evt.shiftKey && lastCheckedIndex >= 0 && idx >= 0) {
+          var start = Math.min(lastCheckedIndex, idx);
+          var end = Math.max(lastCheckedIndex, idx);
+          for (var i = start; i <= end; i++) {
+            boxes[i].checked = nextState;
+          }
+        } else {
+          cb.checked = nextState;
+        }
+        lastCheckedIndex = idx;
+        syncBulkBar();
+      }
+      return;
+    }
+    open(id);
+  }
+
+  function submitBulk(action) {
+    var checked = getRowCheckboxes().filter(function (cb) { return cb.checked; });
+    if (!checked.length) {
+      showToast('Select at least one transaction first.', true);
+      return;
+    }
+    var ids = checked.map(function (cb) { return cb.value; });
+    var form = $('expBulkForm');
+    if (!form) return;
+
+    if (action === 'categorise') {
+      var catSel = $('expBulkCatSelect');
+      if (!catSel || !catSel.value) {
+        showToast('Choose a target category first.', true);
+        if (catSel) catSel.focus();
+        return;
+      }
+      $('expBulkCatInput').value = catSel.value;
+    } else {
+      $('expBulkCatInput').value = '';
+    }
+
+    $('expBulkActionInput').value = action;
+    $('expBulkIdsInput').value = ids.join(',');
+
+    if (action === 'delete') {
+      var n = ids.length;
+      confirmDelete(
+        'expBulkForm',
+        'Remove ' + n + ' selected transaction' + (n === 1 ? '' : 's') + '? Imported transactions will not re-appear on sync.'
+      );
+      return;
+    }
+    form.submit();
   }
 
   document.addEventListener('DOMContentLoaded', function () {
@@ -532,6 +856,54 @@ var Expenses = (function () {
     var category = $('expCategory');
     if (merchant) merchant.addEventListener('input', syncRemember);
     if (category) category.addEventListener('change', syncRemember);
+
+    var quickSearch = $('quickCatSearch');
+    if (quickSearch) {
+      quickSearch.addEventListener('input', function () {
+        renderQuickCatList(this.value);
+      });
+    }
+
+    getRowCheckboxes().forEach(function (cb, idx) {
+      cb.addEventListener('click', function (evt) {
+        if (evt.shiftKey && lastCheckedIndex >= 0) {
+          var boxes = getRowCheckboxes();
+          var start = Math.min(lastCheckedIndex, idx);
+          var end = Math.max(lastCheckedIndex, idx);
+          for (var i = start; i <= end; i++) {
+            boxes[i].checked = cb.checked;
+          }
+        }
+        lastCheckedIndex = idx;
+        syncBulkBar();
+      });
+    });
+
+    document.addEventListener('keydown', function (evt) {
+      var tag = (evt.target && evt.target.tagName) ? evt.target.tagName.toLowerCase() : '';
+      var isEditing = tag === 'input' || tag === 'textarea' || tag === 'select' || (evt.target && evt.target.isContentEditable);
+      var openDialog = document.querySelector('dialog[open]');
+
+      if (evt.key === 'Escape' && !openDialog && selectMode) {
+        toggleSelectMode(false);
+        return;
+      }
+      if (isEditing || openDialog || evt.metaKey || evt.ctrlKey || evt.altKey) return;
+
+      if (evt.key === '/') {
+        var searchEl = $('expSearchInput');
+        if (searchEl) {
+          evt.preventDefault();
+          searchEl.focus();
+          searchEl.select();
+        }
+      } else if (evt.key === 'n' || evt.key === 'N') {
+        if ($('expenseModal')) {
+          evt.preventDefault();
+          open();
+        }
+      }
+    });
 
     var isEmi = $('expIsEmi');
     if (isEmi) {
@@ -566,5 +938,12 @@ var Expenses = (function () {
     toggleEmi: toggleEmi,
     syncEmiPending: syncEmiPending,
     setYearChartMode: setYearChartMode,
+    handleRowClick: handleRowClick,
+    openQuickCat: openQuickCat,
+    openFullFromQuickCat: openFullFromQuickCat,
+    applyQuickCat: applyQuickCat,
+    toggleSelectMode: toggleSelectMode,
+    toggleSelectAll: toggleSelectAll,
+    submitBulk: submitBulk,
   };
 })();
