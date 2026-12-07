@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 # Content-based so it keeps working as banks move sender domains (e.g. to *.bank.in).
 GMAIL_QUERY = (
     '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR statement '
-    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR payment OR UPI OR purchase OR withdrawal) '
+    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR "bill for your" OR ebill OR "e-bill" '
+    'OR "postpaid bill" OR "mobile bill" OR "broadband bill" OR payment OR UPI OR purchase OR withdrawal) '
     '"has been debited" "has been credited" "spent on your" "is debited" "is credited"} '
     '-category:social -category:promotions -in:chats'
 )

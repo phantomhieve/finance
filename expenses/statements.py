@@ -249,13 +249,6 @@ def read_pdf(statement, data, password=''):
         fc = PaymentSource.objects.filter(pk=fid).first()
         if fc and fc.statement_password and fc.statement_password not in passwords:
             passwords.append(fc.statement_password)
-    # When the email body hid the card last4, try other saved credit card passwords in the same household
-    if not statement.payment_source.last4:
-        for fc in PaymentSource.objects.filter(
-            group_id=statement.group_id, kind='CREDIT_CARD'
-        ).exclude(statement_password_enc=''):
-            if fc.statement_password and fc.statement_password not in passwords:
-                passwords.append(fc.statement_password)
 
     text = None
     if passwords:
@@ -333,7 +326,7 @@ def retry_locked_statements(group, card=None):
           .select_related('payment_source'))
     if card is not None:
         family_ids = card_family_ids(card)
-        qs = qs.filter(Q(payment_source_id__in=family_ids) | Q(payment_source__last4=''))
+        qs = qs.filter(payment_source_id__in=family_ids)
     opened = 0
     for st in qs:
         data = crypto.decrypt_bytes(st.pdf_blob)
@@ -808,6 +801,31 @@ def ingest_statement_email(group, account, message_id, sender, subject, body, pd
     """Create a CardStatement from a statement email. fetch_pdf(descriptor) -> bytes."""
     summary = parse_statement_summary(sender, subject, body)
     card = get_or_create_card(group, summary.institution, summary.last4, owner=account.user)
+
+    # If a totals-only notification (e.g. HDFC "New smart statement is here" without a PDF) arrives
+    # for a cycle we already have, enrich the existing statement instead of creating a duplicate row.
+    if not pdfs and not CardStatement.objects.filter(group=group, gmail_message_id=message_id).exists():
+        family = card_family_ids(card)
+        existing_qs = CardStatement.objects.filter(
+            group=group,
+            payment_source_id__in=family,
+            status__in=('PARSED', 'BODY_ONLY'),
+        )
+        cycle_q = Q()
+        if summary.statement_date:
+            cycle_q |= Q(statement_date=summary.statement_date) | Q(period_end=summary.statement_date)
+        if summary.due_date:
+            cycle_q |= Q(
+                due_date__gte=summary.due_date - datetime.timedelta(days=4),
+                due_date__lte=summary.due_date + datetime.timedelta(days=4),
+            )
+        if cycle_q:
+            existing = existing_qs.filter(cycle_q).order_by('-line_count', '-id').first()
+            if existing:
+                _apply_summary(existing, summary)
+                existing.save()
+                return existing
+
     statement, created = CardStatement.objects.get_or_create(
         group=group, gmail_message_id=message_id,
         defaults={'payment_source': card, 'gmail_account': account},

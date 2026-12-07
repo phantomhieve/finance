@@ -25,15 +25,37 @@ def resolve_payment_source(
     last4: str,
     owner: User | None = None,
 ) -> PaymentSource | None:
-    """Find or auto-create a PaymentSource matching the instrument, bank, and last 4 digits."""
+    """Find or auto-create a PaymentSource matching the instrument, bank, and last 4 digits.
+
+    Reuses an existing source with the same ``(group, kind, last4)`` even when an email omits
+    the bank name, preventing duplicate card/account shells like ``Credit card ••2555`` alongside
+    ``HDFC Bank credit card ••2555``.
+    """
     if not (institution or last4):
         return None
     kind = instrument if instrument in dict(PaymentSource.KIND_CHOICES) else 'OTHER'
+    inst = institution or ''
+    l4 = last4 or ''
+    if l4:
+        qs = PaymentSource.objects.filter(group=group, kind=kind, last4=l4)
+        if inst:
+            exact = qs.filter(institution__iexact=inst).first()
+            if exact:
+                return exact
+            blank = qs.filter(institution='').first()
+            if blank:
+                blank.institution = inst
+                blank.save(update_fields=['institution'])
+                return blank
+        else:
+            existing = qs.exclude(institution='').first() or qs.first()
+            if existing:
+                return existing
     source, _ = PaymentSource.objects.get_or_create(
         group=group,
         kind=kind,
-        institution=institution or '',
-        last4=last4 or '',
+        institution=inst,
+        last4=l4,
         defaults={'owner': owner, 'is_auto': True},
     )
     return source
@@ -62,6 +84,39 @@ def build_expense(
     merchant = parsed.merchant
     if not merchant and parsed.channel == 'ATM':
         merchant = 'Cash withdrawal'
+
+    # Deduplicate recurring telecom/utility bill emails against their subsequent payment receipt
+    # or bank/UPI debit (same biller + exact amount within ±20 days) so a bill is never counted twice.
+    if source == 'EMAIL' and parsed.direction == 'DEBIT' and parsed.merchant_key:
+        bill_prefixes = ('AIRTEL', 'JIO', 'ACTFIBERNET', 'TATAPLAY', 'HATHWAY', 'BESCOM', 'TATAPOWER')
+        matched_prefix = next((p for p in bill_prefixes if parsed.merchant_key.startswith(p)), '')
+        if matched_prefix:
+            twin = (
+                Expense.objects.filter(
+                    group=group,
+                    is_deleted=False,
+                    direction='DEBIT',
+                    amount=parsed.amount,
+                    currency=parsed.currency,
+                    merchant_key__startswith=matched_prefix,
+                    txn_date__gte=parsed.txn_date - datetime.timedelta(days=20),
+                    txn_date__lte=parsed.txn_date + datetime.timedelta(days=20),
+                )
+                .order_by('-txn_date')
+                .first()
+            )
+            if twin and twin.gmail_message_id != message_id:
+                updated_fields = []
+                if payment_source and not twin.payment_source_id:
+                    twin.payment_source = payment_source
+                    updated_fields.append('payment_source')
+                if parsed.reference and not twin.reference:
+                    twin.reference = parsed.reference[:64]
+                    updated_fields.append('reference')
+                if updated_fields:
+                    updated_fields.append('updated_at')
+                    twin.save(update_fields=updated_fields)
+                return twin, False
 
     expense = Expense(
         group=group,
