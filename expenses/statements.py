@@ -70,25 +70,32 @@ class PdfPasswordRequired(Exception):
 
 def pdf_text(data, password=''):
     """Extract text from a (possibly encrypted) PDF. Raises PdfPasswordRequired."""
-    from pypdf import PdfReader, filters as pypdf_filters
+    from contextlib import nullcontext
+    import pypdf
+    from pypdf import PdfReader
 
-    if hasattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH'):
-        pypdf_filters.ZLIB_MAX_OUTPUT_LENGTH = min(pypdf_filters.ZLIB_MAX_OUTPUT_LENGTH, 20 * 1024 * 1024)
+    apply_cfg = getattr(pypdf, 'apply_configuration', None)
+    cfg_ctx = (
+        apply_cfg(zlib_maximum_output_length=20 * 1024 * 1024)
+        if callable(apply_cfg)
+        else nullcontext()
+    )
 
-    reader = PdfReader(io.BytesIO(data))
-    if reader.is_encrypted:
-        if not reader.decrypt(password or ''):
-            raise PdfPasswordRequired()
-    # Card statements are a few pages; cap both page count and extracted text size to bound work.
-    chunks = []
-    total_chars = 0
-    for page in itertools.islice(reader.pages, MAX_PDF_PAGES):
-        chunk = page.extract_text() or ''
-        chunks.append(chunk)
-        total_chars += len(chunk) + 1
-        if total_chars >= MAX_PDF_TEXT:
-            break
-    return '\n'.join(chunks)[:MAX_PDF_TEXT]
+    with cfg_ctx:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            if not reader.decrypt(password or ''):
+                raise PdfPasswordRequired()
+        # Card statements are a few pages; cap both page count and extracted text size to bound work.
+        chunks = []
+        total_chars = 0
+        for page in itertools.islice(reader.pages, MAX_PDF_PAGES):
+            chunk = page.extract_text() or ''
+            chunks.append(chunk)
+            total_chars += len(chunk) + 1
+            if total_chars >= MAX_PDF_TEXT:
+                break
+        return '\n'.join(chunks)[:MAX_PDF_TEXT]
 
 
 def find_card(group, institution, last4):

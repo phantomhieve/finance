@@ -3574,6 +3574,24 @@ class ExpensesSecurityAndPerfRegressionTests(TestCase):
             ai_detect_anomalies_for_expenses(exps, group=self.group)
         self.assertEqual(mocked_eval.call_count, 3)
 
+    def test_pdf_text_uses_pypdf_configuration_without_legacy_mutation(self):
+        import io
+        import pypdf
+        from pypdf import PdfWriter, filters as pypdf_filters
+        from .statements import pdf_text
+
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        orig_legacy = getattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH', None)
+        with mock.patch.object(pypdf, 'apply_configuration', wraps=pypdf.apply_configuration) as mocked_cfg:
+            extracted = pdf_text(buf.getvalue(), '')
+        self.assertIsInstance(extracted, str)
+        mocked_cfg.assert_called_once_with(zlib_maximum_output_length=20 * 1024 * 1024)
+        self.assertEqual(getattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH', None), orig_legacy)
+
 
 
 
