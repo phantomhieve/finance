@@ -365,6 +365,148 @@ class PortfolioSecurityTests(TestCase):
         self.assertEqual(ws.get_all_values.call_count, 1)
         self.assertEqual(res[0]['stocks'], 1)
         self.assertEqual(res[0]['index_mf'], 1)
+        self.assertEqual(res[0]['other_mf'], 0)
+
+    def test_sync_zerodha_empty_stocks_section_does_not_duplicate_mfs_and_clears_stale(self):
+        """Regression: an empty Stock Holdings section (e.g. LAS-pledged stocks) must
+        never fall back to all_rows and duplicate MFs/summary rows into StockHolding,
+        and must delete stale StockHolding rows."""
+        from unittest.mock import MagicMock, patch
+
+        from portfolio.models import MutualFundHolding, StockHolding, ZerodhaAccount
+        from portfolio.services import sync_zerodha_from_sheets
+
+        acct = ZerodhaAccount.objects.create(
+            group=self.group,
+            name='Atul',
+            slug='atul-pledged',
+            sheet_id='sheet-atul',
+            sheet_range_stocks='Atul',
+            sheet_range_index_mf='Atul',
+            sheet_range_other_mf='Atul',
+        )
+        # Pre-existing stale stock from before pledging
+        StockHolding.objects.create(
+            account=acct, symbol='INFY', quantity=10,
+            purchase_value=Decimal('10000'), current_value=Decimal('12000'),
+        )
+
+        ws = MagicMock()
+        ws.get_all_values.return_value = [
+            ['📈 Stock Holdings', '', '', '', ''],
+            ['Symbol', 'Quantity', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['', '', '', '', ''],
+            ['📊 Index Mutual Funds', '', '', '', ''],
+            ['Fund', 'Units', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['ICICI PRUDENTIAL NIFTY 50 INDEX FUND - DIRECT PLAN', '7514.215', '₹1,845,007.95', '₹2,042,449.30', '₹197,441.35'],
+            ['', '', '', '', ''],
+            ['📊 Other Mutual Funds', '', '', '', ''],
+            ['Fund', 'Units', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['PARAG PARIKH FLEXI CAP FUND - DIRECT PLAN', '11,534.022', '₹1,060,946.84', '₹1,113,146.16', '₹52,199.32'],
+            ['SBI SMALL CAP FUND - DIRECT PLAN', '983.111', '₹132,993.55', '₹208,996.72', '₹76,003.17'],
+            ['', '', '', '', ''],
+            ['📊 Summary: Stocks', '', '', '', ''],
+            ['Total Value', '0.', '', '', ''],
+            ['', '', '', '', ''],
+            ['📊 Summary: Index Mutual Funds', '', '', '', ''],
+            ['Total Value', '₹2,042,449.30', '', '', ''],
+            ['', '', '', '', ''],
+            ['🎯 Overall Portfolio Summary', '', '', '', ''],
+            ['Total Portfolio Value', '₹3,364,592.18', '', '', ''],
+            ['Total Investment', '3038948.34', '', '', ''],
+            ['Total P&L', '325643.84', '', '', ''],
+        ]
+        spreadsheet = MagicMock()
+        spreadsheet.worksheet.return_value = ws
+        gc = MagicMock()
+        gc.open_by_key.return_value = spreadsheet
+
+        with patch('portfolio.services.get_google_credentials', return_value={'type': 'service_account'}):
+            with patch('gspread.service_account_from_dict', return_value=gc):
+                res = sync_zerodha_from_sheets(account=acct, group=self.group)
+
+        self.assertEqual(res[0]['stocks'], 0)
+        self.assertEqual(res[0]['index_mf'], 1)
+        self.assertEqual(res[0]['other_mf'], 2)
+        self.assertEqual(StockHolding.objects.filter(account=acct).count(), 0)
+        self.assertEqual(MutualFundHolding.objects.filter(account=acct, fund_type='INDEX').count(), 1)
+        self.assertEqual(MutualFundHolding.objects.filter(account=acct, fund_type='OTHER').count(), 2)
+
+    def test_sync_zerodha_empty_mf_section_legacy_tab_and_failed_read(self):
+        """Empty MF sections clear stale rows without cross-contamination; legacy
+        single-table tabs without section headers still sync; empty/failed reads
+        do not wipe existing holdings."""
+        from unittest.mock import MagicMock, patch
+
+        from portfolio.models import MutualFundHolding, StockHolding, ZerodhaAccount
+        from portfolio.services import sync_zerodha_from_sheets
+
+        acct = ZerodhaAccount.objects.create(
+            group=self.group,
+            name='Mixed',
+            slug='mixed-acct',
+            sheet_id='sheet-mixed',
+            sheet_range_stocks='Tab1',
+            sheet_range_index_mf='Tab1',
+            sheet_range_other_mf='Tab1',
+        )
+        MutualFundHolding.objects.create(
+            account=acct, fund_name='Old Index', fund_type='INDEX',
+            units=Decimal('10'), purchase_value=Decimal('1000'), current_value=Decimal('1100'),
+        )
+
+        # 1. Multi-section sheet where both MF sections are empty
+        ws = MagicMock()
+        ws.get_all_values.return_value = [
+            ['📈 Stock Holdings', '', '', '', ''],
+            ['Symbol', 'Quantity', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['POLYCAB', '10', '₹50,000.00', '₹60,000.00', '₹10,000.00'],
+            ['', '', '', '', ''],
+            ['📊 Index Mutual Funds', '', '', '', ''],
+            ['Fund', 'Units', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['', '', '', '', ''],
+            ['📊 Other Mutual Funds', '', '', '', ''],
+            ['Fund', 'Units', 'Value (Purchased)', 'Value (Current)', 'P&L'],
+            ['', '', '', '', ''],
+        ]
+        spreadsheet = MagicMock()
+        spreadsheet.worksheet.return_value = ws
+        gc = MagicMock()
+        gc.open_by_key.return_value = spreadsheet
+
+        with patch('portfolio.services.get_google_credentials', return_value={'type': 'service_account'}):
+            with patch('gspread.service_account_from_dict', return_value=gc):
+                res = sync_zerodha_from_sheets(account=acct, group=self.group)
+
+        self.assertEqual(res[0]['stocks'], 1)
+        self.assertEqual(res[0]['index_mf'], 0)
+        self.assertEqual(res[0]['other_mf'], 0)
+        self.assertEqual(MutualFundHolding.objects.filter(account=acct).count(), 0)
+
+        # 2. Failed/blank read preserves existing StockHolding
+        ws.get_all_values.return_value = []
+        with patch('portfolio.services.get_google_credentials', return_value={'type': 'service_account'}):
+            with patch('gspread.service_account_from_dict', return_value=gc):
+                res = sync_zerodha_from_sheets(account=acct, group=self.group)
+
+        self.assertEqual(res[0]['stocks'], 0)
+        self.assertEqual(StockHolding.objects.filter(account=acct).count(), 1)
+
+        # 3. Legacy single-table tab without section headers
+        acct.sheet_range_stocks = 'LegacyStocks'
+        acct.sheet_range_index_mf = ''
+        acct.sheet_range_other_mf = ''
+        acct.save()
+        ws.get_all_values.return_value = [
+            ['Symbol', 'Quantity', 'Buy', 'Cur', 'PnL'],
+            ['TCS', '5', '15000', '18000', '3000'],
+        ]
+        with patch('portfolio.services.get_google_credentials', return_value={'type': 'service_account'}):
+            with patch('gspread.service_account_from_dict', return_value=gc):
+                res = sync_zerodha_from_sheets(account=acct, group=self.group)
+
+        self.assertEqual(res[0]['stocks'], 1)
+        self.assertEqual(list(StockHolding.objects.filter(account=acct).values_list('symbol', flat=True)), ['TCS'])
 
     def test_master_and_baby_portfolio_deduplicated_queries(self):
         from django.db import connection

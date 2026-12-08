@@ -962,36 +962,79 @@ def _get_worksheet_rows(spreadsheet, range_name, acct_name, label, sheet_cache=N
     return rows
 
 
+_SECTION_MARKERS = ("stock holdings", "index mutual funds", "other mutual funds")
+_NON_HOLDING_MARKERS = (
+    "mutual funds",
+    "stock holdings",
+    "summary:",
+    "overall portfolio",
+    "total value",
+    "total investment",
+    "total p&l",
+    "total portfolio",
+)
+
+
 def _norm_cell(v) -> str:
     """Normalize a sheet cell for section/header detection."""
     s = (v or "").strip().lower()
     # common emoji / bullets in section headers
-    s = s.replace("📈", "").replace("📊", "").replace("•", "").strip()
+    s = s.replace("📈", "").replace("📊", "").replace("🎯", "").replace("•", "").strip()
     return s
+
+
+def _is_section_boundary(first_cell: str) -> bool:
+    """Return True if a normalized first cell starts a new section or summary block."""
+    return (
+        ("mutual funds" in first_cell)
+        or ("stock holdings" in first_cell)
+        or ("summary:" in first_cell)
+        or ("overall portfolio" in first_cell)
+    )
+
+
+def _is_multi_section_sheet(all_rows) -> bool:
+    """Return True if the worksheet uses multi-section headers (Stocks / Index MF / Other MF)."""
+    for row in all_rows:
+        first = _norm_cell(row[0] if row else "")
+        if "summary:" in first:
+            continue
+        if any(marker in first for marker in _SECTION_MARKERS):
+            return True
+    return False
 
 
 def _slice_section_rows(all_rows, section_keyword: str):
     """
     Slice out data rows for a given section from a single worksheet that contains
     multiple sections (Stocks + Index MFs + Other MFs).
+
+    Returns:
+      - list of data rows (possibly empty `[]`) if the section header was found.
+      - None if the section header was not present in the worksheet.
     """
     if not all_rows:
-        return []
+        return None
 
     section_keyword = section_keyword.lower()
     start_idx = None
     for i, row in enumerate(all_rows):
         first = _norm_cell(row[0] if row else "")
+        if "summary:" in first:
+            continue
         if section_keyword in first:
             start_idx = i
             break
     if start_idx is None:
-        return []
+        return None
 
-    # header is typically the next non-empty row
+    # header is typically the next non-empty row (stop if another section starts first)
     header_idx = None
     for i in range(start_idx + 1, min(start_idx + 8, len(all_rows))):
         row = all_rows[i]
+        first = _norm_cell(row[0] if row else "")
+        if _is_section_boundary(first):
+            return []
         if any(_norm_cell(c) for c in row):
             header_idx = i
             break
@@ -1004,18 +1047,32 @@ def _slice_section_rows(all_rows, section_keyword: str):
         # stop at blank spacer row
         if not any(_norm_cell(c) for c in row):
             break
-        # stop at next section header
-        if ("mutual funds" in first) or ("stock holdings" in first):
+        # stop at next section or summary header
+        if _is_section_boundary(first):
             break
         data.append(row)
     return data
 
 
+def _resolve_section_rows(all_rows, section_keyword: str):
+    """
+    Resolve rows for a section:
+      - Multi-section worksheet: return the sliced section rows (including `[]` if empty/absent).
+      - Legacy single-table worksheet (no section headers): return `all_rows`.
+    """
+    sliced = _slice_section_rows(all_rows, section_keyword)
+    if sliced is not None:
+        return sliced
+    if _is_multi_section_sheet(all_rows):
+        return []
+    return all_rows
+
+
 def _sync_stocks(acct, spreadsheet, range_name, sheet_cache=None):
     all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, 'stocks', sheet_cache=sheet_cache)
-    rows = _slice_section_rows(all_rows, "stock holdings") or all_rows
-    if not rows:
+    if not all_rows:
         return 0
+    rows = _resolve_section_rows(all_rows, "stock holdings")
 
     baby_symbols = set(StockHolding.objects.filter(account=acct, is_baby=True).values_list('symbol', flat=True))
     StockHolding.objects.filter(account=acct).delete()
@@ -1024,7 +1081,10 @@ def _sync_stocks(acct, spreadsheet, range_name, sheet_cache=None):
         if len(row) < 5:
             continue
         symbol = str(row[0]).strip()
-        if not symbol or symbol.lower() in ('symbol', 'stock', '\U0001f4c8'):
+        sym_norm = _norm_cell(symbol)
+        if not sym_norm or sym_norm in ('symbol', 'stock', 'fund', 'scheme'):
+            continue
+        if any(m in sym_norm for m in _NON_HOLDING_MARKERS):
             continue
         # Guard against non-symbol strings that would violate DB constraints.
         # (Real ticker symbols should be short; long values usually mean header/notes.)
@@ -1033,6 +1093,8 @@ def _sync_stocks(acct, spreadsheet, range_name, sheet_cache=None):
         try:
             qty = int(float(str(row[1]).replace(',', '').strip() or '0'))
         except (ValueError, TypeError):
+            continue
+        if qty <= 0:
             continue
         bulk.append(StockHolding(
             account=acct, symbol=symbol, quantity=qty,
@@ -1047,10 +1109,10 @@ def _sync_stocks(acct, spreadsheet, range_name, sheet_cache=None):
 
 def _sync_mf(acct, spreadsheet, range_name, fund_type, sheet_cache=None):
     all_rows = _get_worksheet_rows(spreadsheet, range_name, acct.name, f'MF-{fund_type}', sheet_cache=sheet_cache)
-    section = "index mutual funds" if fund_type == "INDEX" else "other mutual funds"
-    rows = _slice_section_rows(all_rows, section) or all_rows
-    if not rows:
+    if not all_rows:
         return 0
+    section = "index mutual funds" if fund_type == "INDEX" else "other mutual funds"
+    rows = _resolve_section_rows(all_rows, section)
 
     baby_funds = set(MutualFundHolding.objects.filter(account=acct, fund_type=fund_type, is_baby=True).values_list('fund_name', flat=True))
     MutualFundHolding.objects.filter(account=acct, fund_type=fund_type).delete()
@@ -1059,15 +1121,17 @@ def _sync_mf(acct, spreadsheet, range_name, fund_type, sheet_cache=None):
         if len(row) < 5:
             continue
         fund_name = str(row[0]).strip()
-        fn = fund_name.lower()
-        if not fund_name or fn in ('fund', 'scheme', '\U0001f4ca'):
+        fn = _norm_cell(fund_name)
+        if not fn or fn in ('fund', 'scheme', 'symbol', 'stock'):
             continue
-        # Skip section headers accidentally captured as data rows.
-        if ("mutual funds" in fn) or ("stock holdings" in fn):
+        # Skip section/summary headers accidentally captured as data rows.
+        if any(m in fn for m in _NON_HOLDING_MARKERS):
             continue
         try:
             units = Decimal(str(row[1]).replace(',', '').strip() or '0')
         except (InvalidOperation, TypeError, ValueError):
+            continue
+        if units <= 0:
             continue
         bulk.append(MutualFundHolding(
             account=acct, fund_name=fund_name, fund_type=fund_type,
