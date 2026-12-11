@@ -79,11 +79,11 @@ Authoritative route-by-route Information Architecture specification for the **Va
 
 ### 2.5 `tracker/dashboard.html` (Indian FY Monthly Savings & Goal Pacing Ledger)
 - **Header**: FY title + date range on left; `.fy-tabs`, `Manage Goals`, and primary `+ Add Entry` on right.
-- **Ledger Summary Band**: Annual Savings Goal & Achieved % + `.v-horizon` bar on left (`5` cols); *Net Savings*, *Extra Income*, *Transfers*, and *HRA Balance* on right (`7` cols).
+- **Ledger Summary Band**: Annual Savings Goal & Achieved % + `.v-horizon` bar on left (`5` cols); *Net Savings* and *Extra Income* on right (`7` cols), with read-only *Transfers* and *HRA Balance* cells retained for legacy FYs `< 2026`.
 - **Workbench**: 12-cell April–March fiscal pacing matrix, side-by-side `#barChart` and `#lineChart` panels, and paginated FY transactions & goal increments ledger.
 
-### 2.6 `tracker/hra.html`, `tracker/notes.html` & `tracker/login.html`
-- **`tracker/hra.html`**: `.v-ledger-band` (Net HRA Balance, Rent Paid, HRA Transferred, Landlord info) + chronological rent verification ledger shared across `PRIMARY`, `ACCOUNT_HOLDER`, and `LANDLORD`.
+### 2.6 `tracker/hra.html` (Retired), `tracker/notes.html` & `tracker/login.html`
+- **`tracker/hra.html` (Retired / Unmounted)**: Page template and underlying view/model code remain preserved in the repository, while `/hra/` routes are unmounted (`404`) and hidden from navigation.
 - **`tracker/notes.html`**: Collaborative household checklists and notes workspace with `>=44px` quick-add controls and active/completed sections.
 - **`tracker/login.html`**: Private Bank sign-in portal with centered narrow authentication card (`max-w-[420px]`), Google SSO, inline-icon password input, and `DEBUG`-only dev-login role switcher.
 

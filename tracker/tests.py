@@ -94,7 +94,8 @@ class HouseholdAccessTests(TestCase):
         html = self.client.get('/').content.decode()
         self.assertNotIn('href="/jewellery/"', html)
         self.assertNotIn('href="/notes/"', html)
-        self.assertIn('href="/hra/"', html)
+        self.assertNotIn('href="/hra/"', html)
+        self.assertIn('href="/expenses/"', html)
 
 
 class NotesSecurityAndFeatureTests(TestCase):
@@ -232,6 +233,8 @@ class TransactionAndHRATests(TestCase):
 
     def test_hra_tracker_and_balance_calculation(self):
         from tracker.models import HRAExpense
+        from tracker.services import current_fy_start_year, fy_date_range
+        from tracker.views import _build_hra_monthly
         self.client.force_login(self.owner)
 
         # Add Rent Paid (Addition)
@@ -252,15 +255,24 @@ class TransactionAndHRATests(TestCase):
         )
 
         resp = self.client.get('/hra/')
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.context['total_expense'], 15000.0)
-        self.assertEqual(resp.context['total_additions'], 40000.0)
-        self.assertEqual(resp.context['remaining_balance'], 25000.0)
+        self.assertEqual(resp.status_code, 404)
+
+        fy_start = current_fy_start_year(self.today)
+        fy_start_date, fy_end_date = fy_date_range(fy_start)
+        qs = HRAExpense.objects.filter(
+            user=self.owner, date__gte=fy_start_date, date__lte=fy_end_date,
+        )
+        monthly = _build_hra_monthly(qs, fy_start, self.today)
+        total_expense = sum(m['expense'] for m in monthly)
+        total_additions = sum(m['addition'] for m in monthly)
+        self.assertEqual(total_expense, 15000.0)
+        self.assertEqual(total_additions, 40000.0)
+        self.assertEqual(total_additions - total_expense, 25000.0)
 
     def test_landlord_views_hra_only(self):
         self.client.force_login(self.landlord)
-        self.assertEqual(self.client.get('/hra/').status_code, 200)
-        self.assertEqual(self.client.get('/').status_code, 302)  # Redirects to /hra/
+        self.assertEqual(self.client.get('/hra/').status_code, 404)
+        self.assertEqual(self.client.get('/').status_code, 403)
         self.assertEqual(self.client.get('/notes/').status_code, 403)
 
 
@@ -357,15 +369,22 @@ class TrackerSecurityHardeningTests(TestCase):
             self.assertEqual(resp.status_code, 404, url)
 
     def test_disabled_hra_feature_blocks_hra_mutations(self):
-        self.group.config.feature_hra = False
-        self.group.config.save()
         self.client.force_login(self.owner)
 
+        self.assertEqual(self.client.get('/hra/').status_code, 404)
         self.assertEqual(self.client.post('/hra/add/', {
             'date': '2026-05-10', 'amount': '5000', 'hra_type': 'EXPENSE', 'mode_of_payment': 'UPI'
         }).status_code, 404)
         self.assertEqual(self.client.post(f'/hra/edit/{self.hra.pk}/', {}).status_code, 404)
         self.assertEqual(self.client.post(f'/hra/delete/{self.hra.pk}/').status_code, 404)
+
+        # Even if feature_hra is manually re-enabled, retired UI routes remain 404
+        self.group.config.feature_hra = True
+        self.group.config.save()
+        self.assertEqual(self.client.get('/hra/').status_code, 404)
+        self.assertEqual(self.client.post('/hra/add/', {
+            'date': '2026-05-10', 'amount': '5000', 'hra_type': 'EXPENSE', 'mode_of_payment': 'UPI'
+        }).status_code, 404)
 
     def test_cross_household_idor_and_private_note_isolation(self):
         self.client.force_login(self.owner)
@@ -478,16 +497,43 @@ class LegacyHRADecouplingTests(TestCase):
         html = resp.content.decode()
         self.assertIn('HRA Balance', html)
         self.assertIn('<div class="v-stat-label">Transfers</div>', html)
+        self.assertNotIn('href="/hra/', html)
 
-    def test_hra_page_renders_deprecation_banner_for_primary_and_landlord(self):
-        for u in (self.owner, self.landlord):
-            self.client.force_login(u)
-            resp = self.client.get('/hra/')
-            self.assertEqual(resp.status_code, 200)
-            self.assertContains(resp, 'will be discarded shortly')
+    def test_hra_pages_retired_for_all_roles_and_navigation(self):
+        from tracker.models import HRAExpense
+
+        self.assertFalse(self.group.config.feature_hra)
+        spouse = User.objects.create_user(
+            username="dec_spouse", password="x", user_type="ACCOUNT_HOLDER", group=self.group
+        )
+        entry = HRAExpense.objects.create(
+            user=self.owner, date=datetime.date(2026, 5, 10),
+            amount=Decimal('15000'), expense_type='Rent', hra_type='EXPENSE', mode_of_payment='UPI',
+        )
+
+        self.group.config.feature_hra = True
+        self.group.config.save()
+
+        for u in (None, self.owner, spouse, self.landlord):
+            if u is None:
+                self.client.logout()
+            else:
+                self.client.force_login(u)
+            self.assertEqual(self.client.get('/hra/').status_code, 404)
+            self.assertEqual(self.client.post('/hra/add/', {
+                'date': '2026-05-10', 'amount': '5000', 'hra_type': 'EXPENSE', 'mode_of_payment': 'UPI',
+            }).status_code, 404)
+            self.assertEqual(self.client.post(f'/hra/edit/{entry.pk}/', {}).status_code, 404)
+            self.assertEqual(self.client.post(f'/hra/delete/{entry.pk}/').status_code, 404)
+
+        self.client.force_login(self.owner)
+        html = self.client.get('/').content.decode()
+        self.assertNotIn('href="/hra/"', html)
+        self.assertNotIn('HRA &amp; Rent', html)
 
     def test_hra_totals_and_fy_context_minmax_range(self):
         from tracker.models import HRAExpense
+        from tracker.views import _build_hra_monthly
 
         # Data spanning FY 2023-24 and FY 2026-27 -> fy_options must fill 2023..2027 continuously
         Transaction.objects.create(user=self.owner, date=datetime.date(2023, 6, 1), amount=Decimal('1000'), type='SAVINGS')
@@ -496,15 +542,24 @@ class LegacyHRADecouplingTests(TestCase):
         HRAExpense.objects.create(user=self.owner, date=datetime.date(2026, 6, 5), amount=Decimal('12000'), expense_type='Maint', hra_type='EXPENSE')
 
         self.client.force_login(self.owner)
-        resp = self.client.get('/hra/?fy=2026')
+        resp = self.client.get('/?fy=2026')
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.context['total_additions'], 30000.0)
-        self.assertEqual(resp.context['total_expense'], 12000.0)
-        self.assertEqual(resp.context['remaining_balance'], 18000.0)
         self.assertIn(2023, resp.context['fy_options'])
         self.assertIn(2024, resp.context['fy_options'])
         self.assertIn(2025, resp.context['fy_options'])
         self.assertIn(2026, resp.context['fy_options'])
+
+        qs = HRAExpense.objects.filter(
+            user=self.owner,
+            date__gte=datetime.date(2026, 4, 1),
+            date__lte=datetime.date(2027, 3, 31),
+        )
+        monthly = _build_hra_monthly(qs, 2026, datetime.date(2026, 7, 1))
+        total_additions = sum(m['addition'] for m in monthly)
+        total_expense = sum(m['expense'] for m in monthly)
+        self.assertEqual(total_additions, 30000.0)
+        self.assertEqual(total_expense, 12000.0)
+        self.assertEqual(total_additions - total_expense, 18000.0)
 
 
 

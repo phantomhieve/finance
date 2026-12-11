@@ -344,7 +344,7 @@ class HouseholdConfig(models.Model):
         default=True, help_text="Jewellery vault",
     )
     feature_hra = models.BooleanField(
-        default=True, help_text="HRA & rent tracking",
+        default=False, help_text="HRA & rent tracking (retired — UI pages hidden)",
     )
     feature_notes = models.BooleanField(
         default=True, help_text="Personal notes",

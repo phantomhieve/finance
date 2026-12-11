@@ -1,7 +1,7 @@
 {
   "name": "Vault — Personal Finance",
   "short_name": "Vault",
-  "description": "Personal finance dashboard for tracking savings, investments, and HRA.",
+  "description": "Personal finance dashboard for tracking savings, investments, jewellery, and expenses.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#1a1b26",

@@ -279,13 +279,13 @@ class SecurityAndHardeningPhase2Tests(TestCase):
         user = User.objects.create_user(username="slide_user", password="pw", user_type="PRIMARY", group=group)
         self.client.force_login(user)
 
-        resp1 = self.client.get('/hra/')
+        resp1 = self.client.get('/')
         self.assertEqual(resp1.status_code, 200)
         t1 = self.client.session.get('_session_touched_at')
         self.assertIsNotNone(t1)
 
         # Second immediate request must not rewrite session touch timestamp
-        resp2 = self.client.get('/hra/')
+        resp2 = self.client.get('/')
         self.assertEqual(resp2.status_code, 200)
         self.assertEqual(self.client.session.get('_session_touched_at'), t1)
 

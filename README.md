@@ -6,7 +6,7 @@ A household wealth management, multi-asset portfolio ledger, and automated expen
 
 ## Features
 
-- **Monthly Savings Tracker (`/`)** — Annual and monthly savings targets, mid-year salary step-ups (`GoalIncrement`), single-month adjustments (`MonthlyGoalAdjustment`), cumulative carry-forward pace tracking, and monthly commentary per Indian FY (April–March).
+- **Monthly Savings Tracker (`/`)** — Annual and monthly savings targets, mid-year salary step-ups (`GoalIncrement`), single-month adjustments (`MonthlyGoalAdjustment`), cumulative carry-forward pace tracking, and monthly commentary per Indian FY (April–March). Historical `HRAExpense` data and legacy FY `< 2026` HRA balance calculations remain preserved, while the user-facing `/hra/` pages have been retired.
 - **Automated Household Expense Intelligence (`/expenses/`)** — Automated household spend tracking and reconciliation:
   - **Multi-Inbox Gmail OAuth 2.0 Sync**: Connects household Gmail accounts (`gmail.readonly`) in parallel to ingest transaction alerts across 30+ Indian banks, credit cards, UPI apps, and recurring telecom/utility e-bills (e.g. Airtel, JioFiber, ACT Fibernet) with automatic bill-vs-receipt deduplication.
   - **Fast Ledger Triage & Custom Date Ranges (`/expenses/`)**: 1-tap inline category reassignment, multi-select bulk actions (categorise, review, delete), custom `from`/`to` date ranges, amount/date sorting, and PC keyboard shortcuts (`/`, `n`, `Esc`).
@@ -17,7 +17,6 @@ A household wealth management, multi-asset portfolio ledger, and automated expen
   - **Net Spend & Refund Accounting**: Nets partial/full refunds (`refunded_amount`, `refund_of` links, and standalone credit reversals) to report true household burn.
   - **Annual FY Spend Review (`/expenses/year/`)**: Full April–March analytical matrix with Fixed vs. Discretionary split, YoY pace comparisons, category 12-month sparklines, a **12-Month Recurring Subscription Cadence Matrix**, and **AI Forensic Anomaly Auditing** (`ExpenseAuditRun`).
   - **Self-Learning Categorization & Control Center (`/expenses/settings/`)**: 4-tier categorization waterfall (`Household MerchantRule` → `Global BrandKnowledge / KeywordKnowledge` → `Channel Heuristics` → `AI Batch Categorizer`) with inline rule editing, duplicate card/account merging, and one-click retrospective re-filing.
-- **HRA & Rent Tracker (`/hra/`)** — Tracks rent paid, landlord receipts, maintenance deductions, and balance reconciliations with dedicated landlord read-only views.
 - **Multi-Asset Portfolio Tracker (`/portfolio/`)** — Consolidated household net-worth and 11-asset-class ledger:
   - **Equities & Mutual Funds**: Multi-account Zerodha holdings (Direct Stocks, Index Funds, Active MFs) synced from Google Sheets with consolidated blotter views.
   - **Fixed Income & Retirement**: EPF ledger (Employee + Employer + Interest), PPF (`pf`), NPS state tracking, and Fixed Deposits (`SIMPLE`, `MONTHLY`, `QUARTERLY`, `ANNUAL` compounding).
@@ -40,8 +39,8 @@ Every household is isolated to an `AccountGroup` with per-household feature flag
 
 | Capability / Module | Primary Account Holder (`PRIMARY`) | Account Holder (`ACCOUNT_HOLDER`) | Landlord (`LANDLORD`) |
 | :--- | :--- | :--- | :--- |
-| **Savings Dashboard (`/`)** | Full CRUD | View Only (Household Primary's ledger) | Redirected to `/hra/` |
-| **HRA & Rent (`/hra/`)** | Full CRUD | Full CRUD | View Only (Rent ledger) |
+| **Savings Dashboard (`/`)** | Full CRUD | View Only (Household Primary's ledger) | No Access (`403 Forbidden`) |
+| **HRA & Rent (`/hra/`)** | Retired / Hidden (`404`; historical data & code preserved) | Retired / Hidden (`404`; historical data & code preserved) | Retired / Hidden (`404`; historical data & code preserved) |
 | **Portfolio Tracker (`/portfolio/`)** | Full Access (behind `_vault_gate`) | No Access | No Access |
 | **Jewellery Vault (`/jewellery/`)** | Full Access (behind `_vault_gate`) | View Only — valuations & CRUD hidden (behind `_vault_gate`) | No Access |
 | **Expense Tracker (`/expenses/`)** | Full Access (all categories) | Full Access (**`Investments` category masked**) | No Access |
@@ -159,8 +158,8 @@ python manage.py runserver 8000
 
 Open `http://127.0.0.1:8000/`. When `DJANGO_DEBUG=True`, use the **Dev Mode** switcher on `/login/` to sign in as:
 - **`atul`** (`PRIMARY` — Full household, portfolio, jewellery, and expense access)
-- **`spouse`** (`ACCOUNT_HOLDER` — Shared savings view, HRA, read-only jewellery catalog, and expenses with `Investments` masked)
-- **`landlord`** (`LANDLORD` — Read-only HRA rent verification view)
+- **`spouse`** (`ACCOUNT_HOLDER` — Shared savings view, read-only jewellery catalog, notes, and expenses with `Investments` masked)
+- **`landlord`** (`LANDLORD` — Legacy role retained in data/code; HRA UI pages are retired and return `404`)
 
 ---
 
@@ -244,10 +243,10 @@ finance/
 │   ├── settings.py          # Django 6.0, Unfold admin, CSP, OAuth2 PKCE & AI settings
 │   ├── urls.py              # Root URL routing, .well-known OAuth metadata & /vault-manage/
 │   └── utils.py             # Indian FY helpers (fy_start_year, fy_label) & Decimal pct helpers
-├── tracker/                 # Multi-tenancy, Monthly Savings, Goals, HRA & Notes
-│   ├── models.py            # AccountGroup, User, HouseholdConfig, WebAuthnCredential, Transaction, HRAExpense, Note
-│   ├── services.py          # Savings & goal pacing calculations
-│   └── views.py             # Savings dashboard, HRA ledger, Notes CRUD, SSO & dev-login
+├── tracker/                 # Multi-tenancy, Monthly Savings, Goals & Notes (HRA data/code preserved, UI unmounted)
+│   ├── models.py            # AccountGroup, User, HouseholdConfig, WebAuthnCredential, Transaction, HRAExpense (archived), Note
+│   ├── services.py          # Savings, goal pacing & legacy FY < 2026 HRA calculations
+│   └── views.py             # Savings dashboard, archived HRA views, Notes CRUD, SSO & dev-login
 ├── portfolio/               # Multi-Asset Wealth Ledger & AI Valuation DAGs
 │   ├── ai/                  # Portfolio AI schemas, prompt builders & gateway runners
 │   ├── templatetags/        # indian_format.py (inr, inr_short, indian_number filters)
