@@ -135,9 +135,9 @@
     </div>
     {% endif %}
 
-    {% if user.can_view_expenses and household_config.feature_expenses or household_config.feature_hra %}
+    {% if user.can_view_expenses and household_config.feature_expenses %}
     <div class="sidebar-group-sep" aria-hidden="true"></div>
-    <div class="sidebar-section-title sidebar-label pt-2">Cashflow &amp; Tax</div>
+    <div class="sidebar-section-title sidebar-label pt-2">Cashflow</div>
     {% endif %}
 
     {% if user.can_view_expenses and household_config.feature_expenses %}
@@ -145,15 +145,6 @@
       <a href="{% url 'expenses_home' %}" {% if 'expense' in route_name %}aria-current="page"{% endif %} class="sidebar-link {% if 'expense' in route_name %}sidebar-active{% endif %}">
         <span class="material-symbols-outlined sidebar-nav-icon {% if 'expense' in route_name %}icon-filled{% endif %}" aria-hidden="true">receipt_long</span>
         <span class="sidebar-label truncate">Expenses &amp; Cards</span>
-      </a>
-    </div>
-    {% endif %}
-
-    {% if household_config.feature_hra %}
-    <div class="tooltip tooltip-right sidebar-tip" data-tip="HRA &amp; Rent">
-      <a href="{% url 'hra_tracker' %}" {% if route_name == 'hra_tracker' %}aria-current="page"{% endif %} class="sidebar-link {% if route_name == 'hra_tracker' %}sidebar-active{% endif %}">
-        <span class="material-symbols-outlined sidebar-nav-icon {% if route_name == 'hra_tracker' %}icon-filled{% endif %}" aria-hidden="true">home_work</span>
-        <span class="sidebar-label truncate">HRA &amp; Rent</span>
       </a>
     </div>
     {% endif %}
@@ -214,7 +205,6 @@
           {% if 'portfolio' in route_name %}Portfolio
           {% elif 'expense' in route_name %}Spends
           {% elif 'jewellery' in route_name %}Jewellery
-          {% elif 'hra' in route_name %}HRA &amp; Rent
           {% elif 'notes' in route_name %}Notes
           {% else %}Savings{% endif %}
         </span>
@@ -228,7 +218,6 @@
           {% if 'portfolio' in route_name %}Portfolio Intelligence
           {% elif 'expense' in route_name %}Cashflow &amp; Spends
           {% elif 'jewellery' in route_name %}Precious Metals &amp; Custody
-          {% elif 'hra' in route_name %}HRA &amp; Rent
           {% elif 'notes' in route_name %}Financial Workspace
           {% else %}Monthly Savings{% endif %}
         </span>
@@ -338,14 +327,9 @@
     <span class="material-symbols-outlined text-xl {% if 'jewellery' in route_name %}icon-filled{% endif %}" aria-hidden="true">diamond</span>
     <span class="dock-label">Jewellery</span>
   </a>
-  {% elif household_config.feature_hra %}
-  <a href="{% url 'hra_tracker' %}" {% if route_name == 'hra_tracker' %}aria-current="page"{% endif %} class="v-dock-item {% if route_name == 'hra_tracker' %}dock-active{% endif %}">
-    <span class="material-symbols-outlined text-xl {% if route_name == 'hra_tracker' %}icon-filled{% endif %}" aria-hidden="true">home_work</span>
-    <span class="dock-label">HRA</span>
-  </a>
   {% endif %}
 
-  <button type="button" onclick="openModal('mobileNavDrawer')" class="v-dock-item {% if route_name == 'notes_list' or route_name == 'hra_tracker' and user.can_view_jewellery and household_config.feature_jewellery %}dock-active{% endif %}" aria-label="More destinations and workspace menu" aria-haspopup="dialog">
+  <button type="button" onclick="openModal('mobileNavDrawer')" class="v-dock-item {% if route_name == 'notes_list' %}dock-active{% endif %}" aria-label="More destinations and workspace menu" aria-haspopup="dialog">
     <span class="material-symbols-outlined text-xl" aria-hidden="true">apps</span>
     <span class="dock-label">More</span>
   </button>
@@ -396,14 +380,6 @@
       <a href="{% url 'jewellery_dashboard' %}" {% if 'jewellery' in route_name %}aria-current="page"{% endif %} class="v-drawer-nav-link {% if 'jewellery' in route_name %}is-active{% endif %}">
         <span class="material-symbols-outlined sidebar-nav-icon {% if 'jewellery' in route_name %}icon-filled{% endif %}" aria-hidden="true">diamond</span>
         <span class="flex-1">Jewellery Vault</span>
-        <span class="material-symbols-outlined text-base opacity-40" aria-hidden="true">chevron_right</span>
-      </a>
-      {% endif %}
-
-      {% if household_config.feature_hra %}
-      <a href="{% url 'hra_tracker' %}" {% if route_name == 'hra_tracker' %}aria-current="page"{% endif %} class="v-drawer-nav-link {% if route_name == 'hra_tracker' %}is-active{% endif %}">
-        <span class="material-symbols-outlined sidebar-nav-icon {% if route_name == 'hra_tracker' %}icon-filled{% endif %}" aria-hidden="true">home_work</span>
-        <span class="flex-1">HRA &amp; Rent Ledger</span>
         <span class="material-symbols-outlined text-base opacity-40" aria-hidden="true">chevron_right</span>
       </a>
       {% endif %}

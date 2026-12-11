@@ -173,7 +173,7 @@ The palette pairs a deep obsidian folio slate (`night` mode default) and a crisp
 
 Vault uses a responsive shell built for wide desktop monitors (`1280px–1600px+`) and one-handed mobile PWA operation (`360px–430px` & `768px`):
 
-- **Desktop Left Navigation Rail (`aside#desktopSidebar`, ≥1024px)**: Fixed `240px` width (collapses smoothly to `64px` centered icon rail). Organized into domain groups (Wealth & Portfolio, Cashflow & Tax, Workspace) with a compact user/role footer and lock indicator.
+- **Desktop Left Navigation Rail (`aside#desktopSidebar`, ≥1024px)**: Fixed `240px` width (collapses smoothly to `64px` centered icon rail). Organized into domain groups (Wealth & Portfolio, Cashflow, Workspace) with a compact user/role footer and lock indicator.
 - **Sticky Utility Topbar (`header.v-topbar`, `56px` height)**: Displays route context on desktop, brand identity on mobile, vault session lock timer when unlocked, quick theme switch, and account menu.
 - **Main Stage Container (`max-w-[1440px] mx-auto px-4 lg:px-8`)**: Consistent `24px` vertical rhythm between major zones and `16px` inside workbenches.
 - **Page Structure Grammar**:
@@ -181,7 +181,7 @@ Vault uses a responsive shell built for wide desktop monitors (`1280px–1600px+
   2. **Ledger Summary Band (`.v-ledger-band`)**: Full-width ruled container with lead metric + delta badge + `.v-horizon` bar on the left (`5` cols) and a `1px` hairline-divided `.v-stat-grid` of 3–4 KPI cells on the right (`7` cols).
   3. **Primary Workbench (`.v-workbench`)**: Balanced asymmetric 2-column split (`8/4`, `7/5`, or `1/1`) with `align-items: start` and natural panel height (zero dead vertical voids), or segmented tabbed workspace.
 - **Mobile Ergonomic Adaptation (`360px–430px` & `768px`, `<1024px`)**:
-  - **Bottom Dock + Navigation Sheet**: `aside#desktopSidebar` hides below `1024px` in favor of a 5-slot fixed bottom dock (`nav.dock.v-mobile-dock`: Portfolio, Savings, Spends, Jewellery [or HRA fallback], and `More`) paired with `<dialog id="mobileNavDrawer">` and `env(safe-area-inset-bottom)` clearance.
+  - **Bottom Dock + Navigation Sheet**: `aside#desktopSidebar` hides below `1024px` in favor of a 5-slot fixed bottom dock (`nav.dock.v-mobile-dock`: Portfolio, Savings, Spends, Jewellery, and `More`) paired with `<dialog id="mobileNavDrawer">` and `env(safe-area-inset-bottom)` clearance.
   - **Touch Targets & Input Clearance**: Interactive controls below `1024px` enforce `>=44x44px` hit targets, `16px` mobile input text (preventing iOS Safari auto-zoom), and guaranteed leading/trailing icon padding clearance inside search and password fields.
   - **Dense Mobile Financial Tables**: Three complementary zero-overflow (`overflow-x: clip`) patterns: `.v-table-wrap.v-table-sticky` (scroll shadows + pinned first column), `.v-table.v-table-stack` (`td[data-label]` card stack `<640px`), and `.v-mobile-row` (`md:hidden` 2-column ledger rows synced with `initPagination()`).
   - **Bottom-Sheet Modals (`<768px`)**: Standard `dialog.modal:not(.v-modal-drawer)` dialogs anchor to the bottom viewport edge (`max-height: 92dvh`, sticky `.v-modal-header`, safe-area `.v-modal-footer`).

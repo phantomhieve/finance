@@ -127,7 +127,7 @@ def _fy_context(request):
 @_require_feature('savings')
 def dashboard(request):
     if not request.user.can_view_savings:
-        return redirect('hra_tracker')
+        return HttpResponseForbidden('You do not have permission to view this page.')
 
     fc = _fy_context(request)
     today, fy_start = fc['today'], fc['fy_start']

@@ -109,16 +109,13 @@
       <div class="v-stat-sub truncate">Internal allocations</div>
     </div>
 
-    <a href="{% url 'hra_tracker' %}?fy={{ fy_start }}" class="v-stat-cell no-underline text-inherit group hover:bg-[var(--v-hover)] transition-colors cursor-pointer" title="HRA transfers minus HRA expenses this FY">
-      <div class="v-stat-label flex items-center justify-between gap-1">
-        <span>HRA Balance</span>
-        <span class="material-symbols-outlined text-xs opacity-45 group-hover:opacity-100">arrow_forward</span>
-      </div>
+    <div class="v-stat-cell" title="HRA transfers minus HRA expenses this FY">
+      <div class="v-stat-label">HRA Balance</div>
       <div class="v-stat-value tabular-nums {% if hra_balance >= 0 %}text-emerald-400{% else %}text-rose-400{% endif %}">
         {% if hra_balance >= 0 %}+{% endif %}{{ hra_balance|inr }}
       </div>
       <div class="v-stat-sub truncate">Rent &amp; allowance pool</div>
-    </a>
+    </div>
     {% endif %}
   </div>
 </section>

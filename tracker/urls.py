@@ -6,15 +6,16 @@ from . import views
 
 urlpatterns = [
     path('', views.dashboard, name='dashboard'),
-    path('hra/', views.hra_tracker, name='hra_tracker'),
+    # HRA pages are retired from the UI; models, views, templates, and data are preserved.
+    # path('hra/', views.hra_tracker, name='hra_tracker'),
 
     # Data entry endpoints
     path('transactions/add/', views.add_transaction, name='add_transaction'),
     path('transactions/edit/<int:pk>/', views.edit_transaction, name='edit_transaction'),
     path('transactions/delete/<int:pk>/', views.delete_transaction, name='delete_transaction'),
-    path('hra/add/', views.add_hra_entry, name='add_hra_entry'),
-    path('hra/edit/<int:pk>/', views.edit_hra_entry, name='edit_hra_entry'),
-    path('hra/delete/<int:pk>/', views.delete_hra_entry, name='delete_hra_entry'),
+    # path('hra/add/', views.add_hra_entry, name='add_hra_entry'),
+    # path('hra/edit/<int:pk>/', views.edit_hra_entry, name='edit_hra_entry'),
+    # path('hra/delete/<int:pk>/', views.delete_hra_entry, name='delete_hra_entry'),
 
     # Notes
     path('notes/', views.notes_list, name='notes_list'),
