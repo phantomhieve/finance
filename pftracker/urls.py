@@ -29,7 +29,7 @@ def _blocked(request, *args, **kwargs):
 
 
 def _healthz(request):
-    return HttpResponse('ok', content_type='text/plain')
+    return JsonResponse({'status': 'ok', 'service': 'vault'})
 
 
 def _service_worker(request):
