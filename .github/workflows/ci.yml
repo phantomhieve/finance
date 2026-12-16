@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # Never cancel a run on main mid-deploy (rsync/migrate); only superseded PR runs.
+  # Never cancel a run on main mid-deploy; only superseded PR runs.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -49,48 +49,138 @@ jobs:
       - name: Dependency vulnerability audit
         run: pip-audit -r requirements.txt
 
-  deploy:
+  build:
+    name: Build & Push to GHCR
     needs: check
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    environment: production
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute immutable image tag
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          echo "tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/phantomhieve/finance:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/phantomhieve/finance:${{ steps.meta.outputs.tag }}
+            ghcr.io/phantomhieve/finance:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/phantomhieve/finance
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Migrate & Roll Out on Homelab k3s
+    needs: build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, homelab-k8s, finance]
     concurrency:
       group: production-deploy
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure SSH
+      - name: Run pre-rollout Django DB migrations & cache table
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
-          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
-          SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
-          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          JOB_NAME: vault-migrate-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          if [[ -n "$KNOWN_HOSTS" ]]; then
-            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            echo "::warning::DEPLOY_KNOWN_HOSTS not set; trusting the host key on first use."
-            ssh-keyscan -4 -t ed25519,rsa -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          kubectl -n vault delete job "$JOB_NAME" --ignore-not-found
+          cat <<EOF | kubectl apply -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: ${JOB_NAME}
+            namespace: vault
+            labels:
+              app.kubernetes.io/name: vault
+              app.kubernetes.io/component: migrate
+          spec:
+            backoffLimit: 1
+            ttlSecondsAfterFinished: 600
+            activeDeadlineSeconds: 180
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: vault
+                  app.kubernetes.io/component: migrate
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 1000
+                  runAsGroup: 1000
+                  fsGroup: 1000
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: migrate
+                    image: ${IMAGE}
+                    imagePullPolicy: Always
+                    command:
+                      - sh
+                      - -ec
+                      - |
+                        python manage.py migrate --noinput
+                        python manage.py createcachetable
+                    env:
+                      - name: DJANGO_CACHE_LOCATION
+                        value: vault_cache
+                    envFrom:
+                      - secretRef:
+                          name: vault-env
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: ["ALL"]
+                    resources:
+                      requests:
+                        cpu: 50m
+                        memory: 128Mi
+                      limits:
+                        cpu: 500m
+                        memory: 512Mi
+          EOF
+          if ! kubectl -n vault wait --for=condition=complete "job/${JOB_NAME}" --timeout=180s; then
+            kubectl -n vault logs "job/${JOB_NAME}" --tail=100 || true
+            exit 1
           fi
+          kubectl -n vault logs "job/${JOB_NAME}" --tail=50
 
-      - name: Deploy
+      - name: Update Deployment & CronJob images and verify rollout
         env:
-          SSH_KEY_FILE: ~/.ssh/deploy_key
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_APP_DIR: ${{ secrets.DEPLOY_APP_DIR }}
-          DEPLOY_APP_OWNER: ${{ secrets.DEPLOY_APP_OWNER }}
-          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
-          DEPLOY_STATIC_DIR: ${{ secrets.DEPLOY_STATIC_DIR }}
-          DEPLOY_SERVICE_NAME: ${{ secrets.DEPLOY_SERVICE_NAME }}
-          DEPLOY_CRON_NAME: ${{ secrets.DEPLOY_CRON_NAME }}
-          DEPLOY_CRON_LOG: ${{ secrets.DEPLOY_CRON_LOG }}
-          DEPLOY_HEALTHCHECK_URL: ${{ secrets.DEPLOY_HEALTHCHECK_URL }}
+          IMAGE: ${{ needs.build.outputs.image }}
         run: |
-          chmod +x scripts/deploy.sh
-          ./scripts/deploy.sh
+          set -euo pipefail
+          kubectl -n vault set image deployment/vault "vault=${IMAGE}"
+          for cj in $(kubectl -n vault get cronjobs -o name); do
+            kubectl -n vault set image "$cj" "vault=${IMAGE}"
+          done
+          kubectl -n vault rollout status deployment/vault --timeout=180s
+          kubectl -n vault get pods -l app.kubernetes.io/name=vault -o wide

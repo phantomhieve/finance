@@ -1,8 +1,7 @@
 from django.contrib import admin
-from django.http import Http404
+from django.http import Http404, HttpResponse, JsonResponse
 from django.urls import path, include
 from django.views.generic import RedirectView
-from django.http import JsonResponse
 
 admin.site.site_header = 'Vault Administration'
 
@@ -27,6 +26,22 @@ def _public_page(template, page):
 
 def _blocked(request, *args, **kwargs):
     raise Http404
+
+
+def _healthz(request):
+    return HttpResponse('ok', content_type='text/plain')
+
+
+def _service_worker(request):
+    from django.conf import settings as dj_settings
+
+    sw_path = dj_settings.BASE_DIR / 'static' / 'sw.js'
+    if not sw_path.exists():
+        raise Http404
+    resp = HttpResponse(sw_path.read_bytes(), content_type='application/javascript')
+    resp['Cache-Control'] = 'no-cache'
+    resp['Service-Worker-Allowed'] = '/'
+    return resp
 
 def oauth_discovery(request):
     base = request.build_absolute_uri('/')[:-1]
@@ -71,10 +86,12 @@ urlpatterns = [
     path('.well-known/oauth-protected-resource', oauth_protected_resource),
     path('.well-known/oauth-protected-resource/', oauth_protected_resource),
     path('.well-known/oauth-protected-resource/<path:path>', oauth_protected_resource),
+    path('healthz', _healthz),
+    path('healthz/', _healthz),
     path('favicon.ico', RedirectView.as_view(url='/static/icons/icon-192.png', permanent=True)),
     path('apple-touch-icon.png', RedirectView.as_view(url='/static/icons/icon-180.png', permanent=True)),
     path('apple-touch-icon-precomposed.png', RedirectView.as_view(url='/static/icons/icon-180.png', permanent=True)),
-    path('sw.js', RedirectView.as_view(url='/static/sw.js', permanent=True)),
+    path('sw.js', _service_worker),
     path('about/', _public_page('public/about.html', 'about'), name='about'),
     path('privacy/', _public_page('public/privacy.html', 'privacy'), name='privacy'),
     path('terms/', _public_page('public/terms.html', 'terms'), name='terms'),
