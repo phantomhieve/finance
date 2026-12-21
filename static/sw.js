@@ -1,15 +1,9 @@
-const CACHE_NAME = 'vault-v35';
+const CACHE_NAME = 'vault-v36';
 
 const PRECACHE_URLS = [
   '/static/css/style.css',
   '/static/favicon.svg',
   '/static/icons/icon-192.png',
-];
-
-const CDN_URLS = [
-  'https://fonts.googleapis.com',
-  'https://fonts.gstatic.com',
-  'https://cdn.jsdelivr.net',
 ];
 
 self.addEventListener('install', (event) => {
@@ -37,10 +31,13 @@ self.addEventListener('fetch', (event) => {
 
   if (event.request.method !== 'GET') return;
 
-  const isCDN = CDN_URLS.some((cdn) => url.href.startsWith(cdn));
+  // Let the browser handle cross-origin CDN requests (Google Fonts, jsDelivr/Tailwind)
+  // directly so Safari/WebKit never blocks them under Service Worker connect-src/CORS rules.
+  if (url.origin !== self.location.origin) return;
+
   const isStatic = url.pathname.startsWith('/static/');
 
-  if (isStatic || isCDN) {
+  if (isStatic) {
     event.respondWith(
       caches.match(event.request).then((cached) =>
         cached || fetch(event.request).then((response) => {
