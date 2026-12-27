@@ -230,6 +230,54 @@ Database backups run via `scripts/backup-all-dbs.sh` / `manage.py backup_db`.
 
 ---
 
+## Observability & Grafana Loki Logging
+
+Vault emits single-line structured JSON logs to `stdout` in production (`DJANGO_DEBUG=False`) and readable text logs in local development (`DJANGO_DEBUG=True`), with universal secret/PII scrubbing (`SecretRedactionFilter`), `X-Request-ID` request correlation across Django, FastMCP, and parallel `DjangoSafeThreadPoolExecutor` workers, and automatic `200 OK` `/healthz` suppression.
+
+### Mode 1 (Recommended in Homelab k3s): Stdout Scraping via Grafana Alloy / Promtail
+Leave `LOKI_URL` unset. Container pods (`deployment/vault`, `vault-migrate-*`, and CronJobs in namespace `vault`) emit structured JSON to `stdout` (`DJANGO_LOG_FORMAT=json`) with flat LogQL-ready fields (`timestamp`, `level`, `logger`, `message`, `service`, `env`, `component`, `request_id`, `method`, `path`, `status`, `duration_ms`, `user_id`, `group_id`, `exc_type`, `traceback`):
+
+```river
+// Grafana Alloy (or equivalent Promtail pipeline_stages) snippet for namespace="vault"
+loki.process "vault_json" {
+  stage.json {
+    expressions = {
+      level     = "level",
+      component = "component",
+      service   = "service",
+    }
+  }
+  stage.labels {
+    values = {
+      level     = "",
+      component = "",
+      service   = "",
+    }
+  }
+  forward_to = [loki.write.homelab.receiver]
+}
+```
+
+Example Grafana LogQL queries:
+```logql
+# All 5xx HTTP errors across web & MCP
+{namespace="vault", service="vault"} | json | logger="vault.access" | status >= 500
+
+# Trace a single request end-to-end (Django + AI DAG worker threads + MCP)
+{namespace="vault", service="vault"} | json | request_id="a1b2c3d4e5f60718"
+
+# AI Gateway latency & provider failovers
+{namespace="vault", service="vault"} | json | logger="pftracker.ai_gateway.gateway" | fallback_used="true"
+```
+
+### Mode 2 (Optional): Direct Loki Push API
+For direct push without a cluster log scraper (or from standalone VMs / CronJobs), configure `LOKI_URL` (and optional `LOKI_TENANT_ID`, `LOKI_AUTH_TOKEN`, `LOKI_LABELS`) in `vault-env` / `.env`. The stdlib `LokiPushHandler` batches asynchronously in a bounded, fork-safe daemon thread with short HTTP timeouts (`2s`), exponential backoff, strict low-cardinality stream labels (`service`, `env`, `component`, `level`, plus static `LOKI_LABELS`), and `atexit`/shutdown draining so Loki outages never slow or crash Vault.
+
+### Local Development Readability
+When `DJANGO_DEBUG=True`, `DJANGO_LOG_FORMAT` defaults to `text` (`[timestamp] LEVEL logger [rid=... u=... g=...] message`). Override with `DJANGO_LOG_FORMAT=json` to inspect production JSON locally. Stdio MCP (`python manage.py run_mcp_server`) automatically routes console logs to `stderr` so JSON-RPC frames on `stdout` remain clean.
+
+---
+
 ## Project Structure
 
 ```text
@@ -240,6 +288,8 @@ finance/
 │   ├── concurrency.py       # DjangoSafeThreadPoolExecutor & safe async/thread DB workers
 │   ├── context_processors.py# Global household_config & role template context
 │   ├── db_optimizations.py  # SQLite WAL & concurrency PRAGMA signal hooks
+│   ├── logging_config.py    # Structured JSON/text logging, secret/PII redaction, X-Request-ID & Loki Push API
+│   ├── middleware.py        # RequestContextMiddleware, SlidingSessionMiddleware & AdminUnfoldCSPMiddleware
 │   ├── settings.py          # Django 6.0, Unfold admin, CSP, OAuth2 PKCE & AI settings
 │   ├── urls.py              # Root URL routing, .well-known OAuth metadata & /vault-manage/
 │   └── utils.py             # Indian FY helpers (fy_start_year, fy_label) & Decimal pct helpers

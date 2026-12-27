@@ -30,6 +30,7 @@ from starlette.routing import Mount
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_server.server import mcp
 from mcp_server.middleware import OAuthBearerMiddleware
+from pftracker.logging_config import RequestObservabilityMiddleware, flush_loki_handlers
 
 # 3. Setup MCP Apps (SSE + Streamable HTTP)
 transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
@@ -54,7 +55,10 @@ session_manager = mcp._lowlevel_server._session_manager
 @contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
     async with session_manager.run():
-        yield
+        try:
+            yield
+        finally:
+            flush_loki_handlers(timeout=2.0)
 
 
 class MCPRouterApp:
@@ -193,6 +197,7 @@ application = Starlette(
         Mount("/", app=django_app),
     ],
     middleware=[
+        Middleware(RequestObservabilityMiddleware),
         Middleware(NoBufferMiddleware),
     ],
     lifespan=lifespan
