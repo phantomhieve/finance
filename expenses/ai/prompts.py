@@ -18,16 +18,19 @@ resembles an example, follow it.
 
 Indian Commerce & Banking Rules:
 - Strip aggregator/gateway prefixes: RAZ*, PYU*, CCAVENUE*, BILLDESK*, CASHFREE* and identify underlying merchant.
-- Strip UPI prefixes: UPI-Zomato, UPI-Swiggy -> Food & Dining; UPI-Zepto, UPI-Blinkit, UPI-Instamart -> Groceries; UPI-Meesho, UPI-Amazon -> Shopping.
-- Bank fees, charges & taxes: Any line mentioning IGST, SGST, CGST, Rental Transaction Charge, DCC Transaction fee, REDEMPTION PROC FEE, Late payment, Surcharge, Annual fee, Convenience fee -> "Fees & Charges".
-- Recurring subscriptions, SaaS, cloud, streaming, telecom & memberships: Any recurring charge, autopay/e-mandate/standing-instruction renewal, postpaid mobile/broadband/DTH bill (Airtel, Airtel Black, JioFiber, ACT Fibernet, Tata Play, Vi Postpaid), or digital/membership service (Netflix, Spotify, YouTube Premium, Amazon Prime, Hotstar/JioHotstar, SonyLIV, Zee5, Apple/iCloud, Google Workspace, Google One, Google Play, Microsoft 365, Adobe, OpenAI/ChatGPT, Claude/Anthropic, Cursor, GitHub, Notion, Figma, Canva, LinkedIn Premium, Audible, Kindle, Medium, news/magazines, VPNs, cloud/hosting like AWS/GCP/DigitalOcean/Vercel/Cloudflare/YouStable, gym/club/Cult.fit memberships, or any merchant with `recurring_hint` showing steady periodic billing at a similar amount — excluding rent, EMIs, insurance, and metered electricity/gas/water bills) -> "Subscriptions".
-- Credit card EMIs and loan installments: Any item with OFFUS EMI, PRIN NB:, INT NBR:, SmartEMI, FlexiPay, or EMI loan -> "EMI & Loans".
-- Credit-card bill payments: BPPY CC PAYMENT, UPICC, CRED, BillDesk CC, Auto-debit bill payment -> "Credit Card Payment".
-- P2P UPI transfers to person names: Usually "Transfers" unless food/shop context is clear.
-- Refunds and reversals: Lines with REFUND, REVERSAL, RETURN, CANCEL -> "Income & Refunds".
-- SIPs, brokers, mutual funds, Zerodha, Groww -> "Investments".
+- Strip UPI prefixes: UPI-Zomato, UPI-Swiggy, cafes, bakeries, restaurants -> "Eating Out"; UPI-Zepto, UPI-Blinkit, UPI-Instamart, supermarkets, kirana, dairy -> "Groceries"; UPI-Meesho, UPI-Amazon, Flipkart, Myntra, Nykaa, electronics, apparel, cinemas, gifts -> "Shopping".
+- Transport & Travel: Uber, Ola, Rapido, metro, FASTag, tolls, parking, IRCTC, flights, IndiGo, MakeMyTrip, hotels, redBus -> "Travel".
+- Fuel: Indian Oil, HPCL, BPCL, Shell, Nayara, petrol/diesel/EV charging -> "Fuel".
+- Househelp & domestic staff: Maid, cook, driver, nanny, car wash/cleaning, Urban Company cleaning/services -> "Househelp".
+- Kids & Education: FirstCry, baby/child care, toys, paediatrician, school fees, tuition, classes, academy -> "Kids".
+- Recurring subscriptions, SaaS, cloud, streaming, memberships: Any recurring charge, autopay/e-mandate/standing-instruction renewal, or digital/membership service (Netflix, Spotify, YouTube Premium, Amazon Prime, Hotstar/JioHotstar, SonyLIV, Zee5, Apple/iCloud, Google Workspace, Google One, Google Play, Microsoft 365, Adobe, OpenAI/ChatGPT, Claude/Anthropic, Cursor, GitHub, Notion, Figma, Canva, LinkedIn Premium, Audible, Kindle, Medium, news/magazines, VPNs, cloud/hosting like AWS/GCP/DigitalOcean/Vercel/Cloudflare/YouStable, gym/club/Cult.fit memberships, or any merchant with `recurring_hint` showing steady periodic billing at a similar amount — excluding rent, EMIs, insurance, and metered electricity/gas/water bills) -> "Subscriptions".
+- Bills, utilities, housing, healthcare, insurance, EMIs & bank fees: Electricity, gas, water, telecom/broadband bills, rent, society maintenance, pharmacies/hospitals/clinics, insurance premiums, credit card EMIs / loan installments (OFFUS EMI, PRIN NB:, INT NBR:, SmartEMI, FlexiPay), and bank/card fees & taxes (IGST, SGST, CGST, surcharge, annual/late/processing/convenience/DCC fee) -> "Bills & Utilities".
+- Credit-card bill payments: BPPY CC PAYMENT, UPICC, CRED, club@axisb, Cheq, Dreamplug, BillDesk CC, Auto-debit bill payment -> "Credit Card Payment".
+- Unsure P2P / opaque UPI debits (masked VPAs like `UPI · 9371@ybl`, phone-number VPAs, or bare person names with no clear shop/food/househelp context): NEVER blindly classify as "Transfers" with high confidence. Set `needs_review=true` and `confidence < 0.5` (and `category="Uncategorised"` if unsure) so the user is asked "Expense or Transfer?".
+- Refunds and reversals: Lines with REFUND, REVERSAL, RETURN, CANCEL, CASHBACK -> "Refunds".
+- SIPs, brokers, mutual funds, Zerodha, Groww, NPS -> "Investments".
 
-confidence is 0.0-1.0; use < 0.5 when guessing."""
+confidence is 0.0-1.0; set needs_review=true and confidence < 0.5 whenever guessing."""
 
 EXTRACT_SYSTEM = """\
 You read one Indian bank/card alert email and extract the transaction it reports.

@@ -60,13 +60,14 @@ class Command(BaseCommand):
                     return c
             return None
 
-        cat_food = get_cat("Food") or get_cat("Dining")
+        cat_food = get_cat("Eating Out") or get_cat("Food")
         cat_groceries = get_cat("Groceries")
-        cat_travel = get_cat("Travel") or get_cat("Commute")
-        cat_bills = get_cat("Bills") or get_cat("Utilities")
+        cat_travel = get_cat("Travel")
+        cat_bills = get_cat("Bills & Utilities") or get_cat("Bills")
         cat_shopping = get_cat("Shopping")
-        cat_health = get_cat("Health") or get_cat("Medical")
-        cat_transfers = get_cat("Transfer") or get_cat("Credit Card Payment")
+        cat_health = get_cat("Bills & Utilities")
+        cat_transfers = get_cat("Transfers") or get_cat("Credit Card Payment")
+        cat_refunds = get_cat("Refunds") or get_cat("Income")
 
         today = timezone.localdate()
 
@@ -107,7 +108,7 @@ class Command(BaseCommand):
             {"date": today.replace(day=15) - datetime.timedelta(days=30), "time": "18:30", "merchant": "Zepto", "amount": "650.00", "cat": cat_groceries, "ps": ps_icici_cc, "member": user_spouse, "channel": "UPI", "source": "EMAIL", "cat_src": "KEYWORD"},
             {"date": today.replace(day=10) - datetime.timedelta(days=30), "time": "14:00", "merchant": "Airtel Broadband", "amount": "1179.00", "cat": cat_bills, "ps": ps_hdfc_cc, "member": user_primary, "channel": "CARD", "source": "EMAIL", "cat_src": "KEYWORD"},
             {"date": today.replace(day=5) - datetime.timedelta(days=30), "time": "11:20", "merchant": "Uber", "amount": "280.00", "cat": cat_travel, "ps": ps_icici_cc, "member": user_primary, "channel": "UPI", "source": "EMAIL", "cat_src": "RULE"},
-            {"date": today.replace(day=2) - datetime.timedelta(days=30), "time": "10:00", "merchant": "Salary Credit", "amount": "125000.00", "direction": "CREDIT", "cat": get_cat("Income"), "ps": ps_hdfc_dc, "member": user_primary, "channel": "NETBANKING", "source": "EMAIL", "cat_src": "KEYWORD"},
+            {"date": today.replace(day=2) - datetime.timedelta(days=30), "time": "10:00", "merchant": "Salary Credit", "amount": "125000.00", "direction": "CREDIT", "cat": cat_refunds, "ps": ps_hdfc_dc, "member": user_primary, "channel": "NETBANKING", "source": "EMAIL", "cat_src": "KEYWORD"},
         ]
 
         created_count = 0

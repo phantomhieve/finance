@@ -517,10 +517,61 @@ def parse_instrument(text: str | None) -> str:
     return 'OTHER'
 
 
+_EMAIL_ADDR_RE = re.compile(
+    r'\b[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.[a-z]{2,}\b',
+    re.I,
+)
+
+# Standalone boilerplate sentences/clauses that may appear anywhere (including headers or footers).
+_BOILERPLATE_CLAUSE_RE = re.compile(
+    r'(?:^|\n|\.\s+|!\s+)(?:'
+    r'please\s+note\s*[:\-]?\s*this\s+e-?mail\s+was\s+sent\s+from\b[^\n.]*\.?'
+    r'|this\s+(?:e-?mail|message)\s+(?:was\s+sent\s+from|is\s+(?:an?\s+)?(?:auto|system)[\s-]?generated)\b[^\n.]*\.?'
+    r'|this\s+is\s+(?:an?\s+)?(?:auto|system)[\s-]?generated\b[^\n.]*\.?'
+    r'|please\s+do\s+not\s+reply\b[^\n.]*\.?'
+    r'|do\s+not\s+reply\s+to\s+this\b[^\n.]*\.?'
+    r'|we\s+are\s+committed\s+to\s+protecting\b[^\n.]*\.?'
+    r'|keep\s+your\s+account\s+safe\b[^\n.]*\.?'
+    r')',
+    re.I,
+)
+
+# Trailing footer/disclaimer starters: cut everything from here onward once past opening text.
+_EMAIL_FOOTER_CUT_RE = re.compile(
+    r'(?:^|\n|\.\s+|!\s+)(?:'
+    r'if\s+you\s+(?:have\s+not|did\s+not|haven\'?t|didn\'?t)\s+(?:done|made|authori[sz]ed|initiated|performed|recogni[sz]e)'
+    r'|if\s+not\s+(?:done|made|authori[sz]ed|initiated)\s+by\s+you'
+    r'|not\s+you\?'
+    r'|to\s+report\s+(?:this|an?\s+)?(?:unauthori[sz]ed|fraud|suspicious|dispute)'
+    r'|report\s+(?:immediately|unauthori[sz]ed|fraud|this\s+transaction)'
+    r'|for\s+(?:any\s+)?(?:queries|assistance|help|clarification|support|disputes?)\b'
+    r'|disclaimer\s*[:\-]'
+    r'|(?:warm\s+|best\s+|kind\s+)?regards\s*[,:\n]'
+    r'|sincerely\s*[,:\n]'
+    r'|please\s+note\s*[:\-]?\s*this\s+e-?mail'
+    r'|this\s+(?:e-?mail|message)\s+was\s+sent\s+from'
+    r')',
+    re.I,
+)
+
+
+def _strip_email_footer(text: str | None) -> str:
+    """Remove bank/merchant email disclaimers, dispute footers, and no-reply boilerplate."""
+    if not text:
+        return ''
+    s = _BOILERPLATE_CLAUSE_RE.sub(' ', text)
+    for m in _EMAIL_FOOTER_CUT_RE.finditer(s):
+        if m.start() >= 25:
+            s = s[:m.start()]
+            break
+    return s.strip()
+
+
 def parse_channel(text: str | None, instrument: str) -> str:
     """Identify payment channel: UPI, ATM, IMPS, AUTO_DEBIT, NETBANKING, CARD, OTHER."""
-    t = (text or '').lower()
-    if re.search(r'\b(upi|vpa)\b|@[a-z]{2,}\b', t):
+    cleaned = _EMAIL_ADDR_RE.sub(' ', _strip_email_footer(text))
+    t = cleaned.lower()
+    if re.search(r'\b(upi|vpa)\b|@[a-z]{2,}(?!\.[a-z]{2,})\b', t):
         return 'UPI'
     if re.search(r'\b(atm|cash\s+wdl|cash\s+withdrawal|nfs\*cash)\b', t):
         return 'ATM'
@@ -560,15 +611,15 @@ _STOP = (
     r'|\s+sms\s+block\b|\s+toll\s*free\b|\n|$)'
 )
 
+# Reject email addresses (domain.tld) inside UPI VPA patterns: NPCI PSP handles never contain dots.
+_VPA_HANDLE = r'@[a-z0-9]{2,}(?!\.[a-z]{2,})\b'
+
 _MERCHANT_PATTERNS = [
     # UPI with real name in parentheses: "to VPA swiggy@icici (Swiggy)" / "to user@upi (Ramesh Kumar)"
-    re.compile(r'\b(?:to|by|from)\s+(?:vpa\s+)?\S+@[a-z0-9._\-]+\s*\(([^)]{2,60})\)', re.I),
+    re.compile(r'\b(?:to|by|from)\s+(?:vpa\s+)?\S+' + _VPA_HANDLE + r'\s*\(([^)]{2,60})\)', re.I),
     # HDFC UPI: "to VPA abc@okicici MERCHANT NAME on 05-10-25" / credits "by VPA x@okhdfc NAME on"
-    re.compile(r'\b(?:to|by|from)\s+vpa\s+(\S+@\S+?)\s+(.{2,60}?)' + _STOP, re.I),
-    re.compile(r'\b(?:to|by|from)\s+vpa\s+(\S+@[a-z]{2,})', re.I),
-    # "to abc@ybl on" / "to paytm.s1h22ek@pty SUBXTR RUZZ on"
-    re.compile(r'\bto\s+([a-z0-9._\-]+@[a-z]{2,})\s+([A-Z][A-Za-z0-9 &.\'\-]{1,60}?)' + _STOP, re.I),
-    re.compile(r'\bto\s+([a-z0-9._\-]+@[a-z]{2,})\b', re.I),
+    re.compile(r'\b(?:to|by|from)\s+vpa\s+(\S+' + _VPA_HANDLE + r')\s+(.{2,60}?)' + _STOP, re.I),
+    re.compile(r'\b(?:to|by|from)\s+vpa\s+(\S+' + _VPA_HANDLE + r')', re.I),
     # Axis summary: "Merchant Name: AMAZON"
     re.compile(r'merchant\s*(?:name)?\s*[:\-]\s*(.{2,60}?)' + _STOP, re.I),
     # ICICI: "on 05-Oct-25 on AMAZON. Avl Limit"; "on 05-Oct-25 at AMAZON"
@@ -585,6 +636,9 @@ _MERCHANT_PATTERNS = [
     re.compile(r'\binfo\s*[:\-]\s*(.{2,80}?)' + _STOP, re.I),
     # Axis: "UPI/P2M/123456/MERCHANT"
     re.compile(r'\b(?:UPI|IMPS|NEFT)/(?:P2[AM]/)?\d+/([^/\s]{2,40})', re.I),
+    # "to abc@ybl on" / "to paytm.s1h22ek@pty SUBXTR RUZZ on" (never matches email addresses)
+    re.compile(r'\bto\s+([a-z0-9.*_\-]+' + _VPA_HANDLE + r')\s+([A-Z][A-Za-z0-9 &.\'\-]{1,60}?)' + _STOP, re.I),
+    re.compile(r'\bto\s+([a-z0-9.*_\-]+' + _VPA_HANDLE + r')', re.I),
     # SBI / Kotak: "transfer to MERCHANT Ref No"
     re.compile(r'\btransfer(?:red)?\s+to\s+(.{2,60}?)' + _STOP, re.I),
     # Kotak: "Sent Rs.500 from Kotak Bank AC X1234 to MERCHANT on"
@@ -592,28 +646,61 @@ _MERCHANT_PATTERNS = [
     re.compile(r'\bto\s+([A-Z][A-Za-z0-9 &.\'\-]{2,60}?)' + _STOP),
     # Credits: "received from NAME", "from NAME on", "credited by NAME"
     re.compile(r'\bfrom\s+([A-Za-z][A-Za-z0-9 &.\'\-]{2,60}?)' + _STOP, re.I),
-    re.compile(r'\b(?:from|by)\s+([A-Za-z][A-Za-z0-9 &.\'\-]{2,60}?)' + _STOP, re.I),
+    re.compile(r'\bby\s+([A-Za-z][A-Za-z0-9 &.\'\-]{2,60}?)' + _STOP, re.I),
 ]
 
 _BAD_MERCHANT = re.compile(
     r'^(your\b|the\b|a/c|ac\b|account|card\b|credit\b|debit\b|bank\b|hdfc|icici|sbi\b|axis|kotak|customer'
     r'|xx|on\s|rs\b|inr\b|\d|every\s+step\b|all\s+times\b|any\s+time\b|your\s+end\b|the\s+earliest\b'
-    r'|no\s+extra\b|zero\s+cost\b|least\b|once\b|selected\b|participating\b)',
+    r'|no\s+extra\b|zero\s+cost\b|least\b|once\b|selected\b|participating\b'
+    r'|a\s+notification[\s-]*only\b|notification[\s-]*only\b|no[\s-]*reply\b|noreply\b|do\s+not\s+reply\b'
+    r'|this\s+(?:e-?mail|message|transaction|alert)\b|auto[\s-]*generated\b|system[\s-]*generated\b|unmonitored\b'
+    r'|cc\.?\s*disputes?\b|disputes?\b|customer\s*(?:care|service|support)\b|grievance\b|helpline\b|fraud\b'
+    r'|our\s+end\b|time\s+to\s+time\b|registered\s+(?:mobile|email|number)\b|clicking\s+here\b'
+    r'|calling\b|sms\b|branch\b|website\b|above\b|below\b|your\s+convenience\b|any\s+(?:queries|assistance|branch)\b'
+    r'|an?\s+(?:automated|unmonitored|authori[sz]ed)\b)',
+    re.I,
+)
+
+_BOILERPLATE_MERCHANT_SUBSTR_RE = re.compile(
+    r'(?:notification[\s-]*only|cannot\s+accept|incoming\s+e-?mail|do\s+not\s+reply|no[\s-]*reply|noreply'
+    r'|auto[\s-]*generated|system[\s-]*generated|unmonitored|cc\.?\s*disputes?|customer\s*(?:care|service|support)'
+    r'|report\s+unauthori[sz]ed|if\s+you\s+have\s+not|grievance\s+redressal)',
+    re.I,
+)
+_PROSE_CONNECTOR_RE = re.compile(
+    r'\b(?:that|cannot|please|which|should|would|could|accept|reply|incoming|address|message)\b',
     re.I,
 )
 
 
+def _is_boilerplate_merchant(candidate: str) -> bool:
+    if not candidate or len(candidate) < 2:
+        return True
+    if _BAD_MERCHANT.match(candidate):
+        return True
+    if _EMAIL_ADDR_RE.search(candidate):
+        return True
+    if _BOILERPLATE_MERCHANT_SUBSTR_RE.search(candidate):
+        return True
+    words = candidate.split()
+    if len(words) >= 6 and _PROSE_CONNECTOR_RE.search(candidate):
+        return True
+    return False
+
+
 def parse_merchant(text: str | None) -> tuple[str, str]:
-    """Extract raw merchant string and supporting context from alert text."""
+    """Extract raw merchant string and supporting context from alert text (ignoring footers/emails)."""
+    cleaned = _EMAIL_ADDR_RE.sub(' ', _strip_email_footer(text))
     for rx in _MERCHANT_PATTERNS:
-        for m in rx.finditer(text or ''):
+        for m in rx.finditer(cleaned):
             groups = [g for g in m.groups() if g]
             if not groups:
                 continue
             candidate = groups[-1].strip(' .,:-')
             if len(groups) >= 2 and len(candidate) < 3:
                 candidate = groups[0]
-            if len(candidate) < 2 or _BAD_MERCHANT.match(candidate):
+            if _is_boilerplate_merchant(candidate):
                 continue
             return candidate[:120], ' '.join(groups)[:255]
     return '', ''
@@ -671,7 +758,116 @@ _MERCHANT_NOISE = re.compile(
 )
 
 
-_MASKED_VPA_RE = re.compile(r'^(?:vpa\s+)?[*xX]+([a-z0-9._\-]{2,}@[a-z0-9._\-]{2,})$', re.I)
+_MASKED_VPA_RE = re.compile(r'^(?:vpa\s+|upi\s*[·\-]\s*)?[*xX]+([a-z0-9._\-]{2,}@[a-z0-9._\-]{2,})$', re.I)
+
+# Known credit card bill payment VPAs & payees (including bank-masked handles like *****club@axisb).
+_CRED_VPA_RE = re.compile(
+    r'(?:^|[\s*xX·\-])(?:cred\.?)?club@axisb\b'
+    r'|(?:^|[\s*xX·\-])cred(?:\.club|pay)?@[a-z0-9]{2,}\b',
+    re.I,
+)
+_CHEQ_VPA_RE = re.compile(r'(?:^|[\s*xX·\-])cheq(?:\.one|digital|pay)?@[a-z0-9]{2,}\b', re.I)
+_DIRECT_CC_VPA_RE = re.compile(
+    r'(?:^|[\s*xX·\-])(?:'
+    r'ccpay\.[a-z0-9._\-]+@[a-z0-9]{2,}'
+    r'|hdfc\.\d+@(?:hdfcbank|hdfc)'
+    r'|sbicard(?:\.\d+)?@[a-z0-9]{2,}'
+    r'|cc\.91\d+@axisbank'
+    r'|cc\.\d+@[a-z0-9]{2,}'
+    r'|aebc\d+@sc'
+    r'|onecard\.[a-z0-9._\-]+@[a-z0-9]{2,}'
+    r'|paytmcc[a-z0-9._\-]*@[a-z0-9]{2,}'
+    r'|(?:ccbill|creditcard|cardbill)[a-z0-9._\-]*@[a-z0-9]{2,}'
+    r'|[a-z0-9._\-]+\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,}'
+    r')\b',
+    re.I,
+)
+_CC_BILL_KEYS = frozenset({
+    'CRED', 'CLUBAXISB', 'CREDCLUB', 'CREDPAY', 'DREAMPLUG',
+    'CHEQ', 'CHEQDIGITAL', 'CHEQONE',
+    'CREDITCARDPAYMENT', 'CREDITCARD', 'CCPAYMENT', 'CCPMT', 'BPPY', 'UPICC', 'CCPAY', 'PAYTMCC',
+})
+_CC_BILL_TEXT_RE = re.compile(
+    r'\b(?:'
+    r'cred\s+club|cred\s+(?:cc|card|bill)|dreamplug|cheq\s*(?:digital|one|cc|card|bill)'
+    r'|bppy|upicc(?:[-\s]\d{2}[-\s]\d{2}[-\s]\d{4})?'
+    r'|credit\s*card\s*(?:bill|payment|pmt|autopay|auto[\s-]?debit)'
+    r'|cc\s*(?:bill|payment|pmt)|card\s*bill\s*pay(?:ment)?'
+    r'|(?:billdesk|bbps|billpay|bharat\s*bill\s*pay|paytm|amazon\s*pay|bharatpe|postpe|mobikwik|indmoney)'
+    r'.{0,40}?(?:credit\s*card|cc\s*(?:bill|payment|pmt)|card\s*bill|hdfc\s*cc|icici\s*cc|sbi\s*card|axis\s*cc|amex|onecard)'
+    r'|(?:credit\s*card|sbi\s*card|bob\s*card|onecard|american\s*express|amex|hdfc\s*cc|icici\s*cc|axis\s*cc)'
+    r'.{0,40}?(?:bill\s*pay|bbps|billdesk|payment|neft|imps)'
+    r'|(?:neft|imps).{0,40}?(?:sbi\s*card|bob\s*card|onecard|american\s*express|amex|credit\s*card)'
+    r')\b',
+    re.I,
+)
+_REFUND_ONLY_RE = re.compile(r'\b(?:refund|reversal|reversed|chargeback)\b', re.I)
+
+_MERCHANT_UPI_VPA_RE = re.compile(
+    r'(?:'
+    r'\bupi/p2m/'
+    r'|(?:^|[\s*xX·\-])(?:paytmqr|paytm\.s[a-z0-9]|bharatpe[.\d]|vyapar[.\d]|gpay-\d+|q\d+@(?:ybl|ibl|axl)'
+    r'|rzp[._\-a-z0-9]*@|razorpay|cashfree|cf\.[a-z0-9]+@|billdesk|payu|pinelabs|ezetap|mswipe'
+    r'|pos\.[a-z0-9]+@|merchant\.[a-z0-9]+@|[a-z0-9._\-]+\.merch@)'
+    r'|@okbiz(?:axis|icici|hdfcbank|sbi)\b'
+    r'|@(?:hdfcbankjd|icicimerchant|sbimerchant|axismerchant|mairtel)\b'
+    r')',
+    re.I,
+)
+_COMMERCIAL_SUFFIX_RE = re.compile(
+    r'\b(?:pvt|private|ltd|limited|llp|enterprises|traders|store|stores|mart|supermarket|hypermarket|kirana'
+    r'|pharmacy|pharma|chemist|medical|hospital|clinic|diagnostics|motors|travels|services|solutions|technologies'
+    r'|foods|restaurant|cafe|bakery|kitchen|dhaba|hotel|resort|cinema|telecom|broadband|retail|jewellers|opticals'
+    r'|books|stationery|electronics|hardware|agency|agencies|emporium|bazaar|bazar|collections|fashion|apparels'
+    r'|garments|footwear|salon|saloon|spa|gym|fitness|petrol|fuels|filling\s+station)\b',
+    re.I,
+)
+
+
+def is_cc_bill_payment(
+    merchant_raw: str | None,
+    merchant: str = '',
+    merchant_key: str = '',
+    raw_hint: str = '',
+) -> bool:
+    """Return True when the payee/VPA/narration unambiguously indicates a credit card bill payment."""
+    key = (merchant_key or '').strip().upper()
+    if key in _CC_BILL_KEYS:
+        return True
+    combined = f'{merchant_raw or ""} {merchant or ""} {raw_hint or ""}'.strip()
+    if not combined:
+        return False
+    if _CRED_VPA_RE.search(combined) or _CHEQ_VPA_RE.search(combined) or _DIRECT_CC_VPA_RE.search(combined):
+        return True
+    if _REFUND_ONLY_RE.search(combined):
+        return False
+    return bool(_CC_BILL_TEXT_RE.search(combined))
+
+
+def classify_upi_payee(
+    merchant_raw: str | None,
+    merchant: str = '',
+    merchant_key: str = '',
+    raw_hint: str = '',
+) -> str:
+    """Classify a UPI outflow payee into 'CC_BILL', 'MERCHANT', or 'AMBIGUOUS_UPI'."""
+    if is_cc_bill_payment(merchant_raw, merchant, merchant_key, raw_hint):
+        return 'CC_BILL'
+
+    key = (merchant_key or '').strip().upper()
+    combined = f'{merchant_raw or ""} {merchant or ""} {raw_hint or ""}'.strip()
+    cat = brand_category(key, f'{merchant or ""} {merchant_raw or ""}')
+    if cat == 'Credit Card Payment':
+        return 'CC_BILL'
+    if cat and cat != 'Transfers':
+        return 'MERCHANT'
+
+    if _MERCHANT_UPI_VPA_RE.search(combined):
+        return 'MERCHANT'
+    if _COMMERCIAL_SUFFIX_RE.search(f'{merchant or ""} {merchant_raw or ""}'):
+        return 'MERCHANT'
+
+    return 'AMBIGUOUS_UPI'
 
 
 def normalize_merchant(raw: str | None) -> tuple[str, str]:
@@ -679,6 +875,12 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     s = (raw or '').strip()
     if not s:
         return '', ''
+    if _CRED_VPA_RE.search(s):
+        return 'CRED', 'CRED'
+    if _CHEQ_VPA_RE.search(s):
+        return 'Cheq', 'CHEQ'
+    if _DIRECT_CC_VPA_RE.search(s):
+        return 'Credit Card Bill', 'CREDITCARDPAYMENT'
     masked_vpa = _MASKED_VPA_RE.match(s)
     if masked_vpa:
         handle = masked_vpa.group(1).lower()
@@ -764,7 +966,7 @@ def _match_keyword_rule(merchant_key: str, text: str = '') -> tuple[str, str, st
     words = _words(text)
     raw_text = text or ''
     if _FEES_CHARGES_RE.search(raw_text) and not _CREDIT_REVERSAL_RE.search(raw_text):
-        return ('FEE', 'Fees & Charges', 'request_quote')
+        return ('FEE', 'Bills & Utilities', 'request_quote')
     is_fee_like = bool(_EMI_FEE_OR_CREDIT_RE.search(raw_text))
     has_loan_word = bool(re.search(r'\b(?:EMI|LOAN)\b', raw_text, re.I))
     nach_item: tuple[str, str, str] | None = None
@@ -1085,6 +1287,7 @@ def parse_transaction(
     # 2. Merchant extraction & normalization
     utility_biller = detect_utility_biller(sender, subject)
     is_util_bill = is_utility_bill_email(sender, subject, text)
+    institution = detect_institution(sender, full)
     if is_util_bill and utility_biller:
         merchant_text, merchant_raw = utility_biller, utility_biller
     else:
@@ -1093,6 +1296,10 @@ def parse_transaction(
             merchant_text, merchant_raw = parse_merchant(subject or '')
         if not merchant_text and utility_biller:
             merchant_text, merchant_raw = utility_biller, utility_biller
+        if not merchant_text:
+            sender_brand = _detect_marketplace_brand(sender, subject, text, institution)
+            if sender_brand:
+                merchant_text, merchant_raw = sender_brand, sender_brand
     display, key = normalize_merchant(merchant_text)
 
     # 3. Instrument, channel & details
@@ -1121,7 +1328,7 @@ def parse_transaction(
         instrument=instrument,
         channel=parse_channel(full, instrument),
         last4=parse_last4(full),
-        institution=detect_institution(sender, full),
+        institution=institution,
         reference=parse_reference(text),
         is_emi=emi['is_emi'],
         emi_reference=emi['reference'],
@@ -1129,6 +1336,47 @@ def parse_transaction(
         emi_total_installments=emi['total_installments'],
         emi_component=emi['component'],
     )
+
+
+_MARKETPLACE_SENDERS: list[tuple[str, str]] = [
+    ('amazonpay', 'Amazon Pay'),
+    ('amazon.in', 'Amazon'),
+    ('amazon.com', 'Amazon'),
+    ('flipkart', 'Flipkart'),
+    ('swiggy', 'Swiggy'),
+    ('zomato', 'Zomato'),
+    ('myntra', 'Myntra'),
+    ('meesho', 'Meesho'),
+    ('bigbasket', 'BigBasket'),
+    ('blinkit', 'Blinkit'),
+    ('zepto', 'Zepto'),
+    ('makemytrip', 'MakeMyTrip'),
+    ('goibibo', 'Goibibo'),
+    ('cleartrip', 'Cleartrip'),
+    ('nykaa', 'Nykaa'),
+    ('ajio', 'Ajio'),
+    ('uber.com', 'Uber'),
+    ('bookmyshow', 'BookMyShow'),
+    ('tataneu', 'Tata Neu'),
+]
+
+
+def _detect_marketplace_brand(
+    sender: str | None,
+    subject: str | None,
+    body: str | None,
+    institution: str = '',
+) -> str:
+    """Fallback merchant brand for direct marketplace/wallet emails (e.g. Amazon Pay refund alerts)."""
+    if institution in ('Amazon Pay', 'Tata Neu'):
+        return institution
+    sender_l = (sender or '').lower()
+    for needle, label in _MARKETPLACE_SENDERS:
+        if needle in sender_l:
+            if label == 'Amazon' and 'amazon pay' in f'{subject or ""} {body or ""}'.lower():
+                return 'Amazon Pay'
+            return label
+    return ''
 
 
 def _labelled_amount(text: str, label: str) -> Decimal | None:
@@ -1186,10 +1434,36 @@ _LINE_RE = re.compile(
     r'(?:\s*\(?\s*(Cr\.?|CR\.?|C|Dr\.?|DR\.?|D|\+)\s*\)?)?'
     r'(?:\s+[lI])?\s*$'
 )
-_TRAILING_REWARD_PTS = re.compile(r'\s*[+-]\s*\d{1,5}$')
+_TRAILING_REWARD_PTS = re.compile(r'\s+[+-]\s*\d{1,5}$')
 _SKIP_LINE = re.compile(
     r'(opening\s+balance|closing\s+balance|total\s+(?:amount\s+)?dues?|minimum\s+(?:amount\s+)?dues?|'
     r'credit\s+limit|available\s+limit|previous\s+balance|reward\s+points)',
+    re.I,
+)
+
+
+_STMT_PAYMENT_CREDIT_RE = re.compile(
+    r'(?:\b(?:'
+    r'payment\s+received|thank\s+you(?:\s+for\s+(?:the\s+)?payment)?'
+    r'|bppy|bbps\s+(?:cc\s+)?(?:payment|cr|credit)|cred(?:\s+club|\s+payment|\.club@)|cheq(?:\s+payment|\s+digital|@)'
+    r'|infinity\s+payment|upicc(?:[-\s]\d{2}[-\s]\d{2}[-\s]\d{2,4})?'
+    r'|(?:neft|imps|upi|inb|ib|online|instant|net\s?banking|mobile\s+banking|cheque|chq|billdesk|cc|credit\s+card)\s+payment'
+    r'|(?:cc|credit\s+card|card\s+bill|hdfc|icici|sbi|axis|kotak|amex|idfc|rbl|au|hsbc)\s+(?:autopay|auto[\s-]?debit|standing\s+instruction)'
+    r'|(?:autopay|auto[\s-]?debit|standing\s+instruction)\s+(?:payment|cr|credit|received|thank\s+you|bill|cc|card)'
+    r'|tele\s+transfer\s+cr'
+    r')\b'
+    r'|^(?:autopay|auto[\s-]?debit|standing\s+instruction)(?:\s+(?:payment|cr|credit|received|thank\s+you|ref|#|\d).*)?$)',
+    re.I,
+)
+_STMT_EXPLICIT_CC_PAY_RE = re.compile(
+    r'\b(?:payment\s+received|thank\s+you(?:\s+for\s+(?:the\s+)?payment)?|bppy|upicc|bbps'
+    r'|cc\s+(?:payment|pmt)|credit\s+card\s+(?:bill\s+)?pay|cred(?:\s+club|\s+payment|\.club@)'
+    r'|cheq(?:\s+payment|\s+digital|@)|dreamplug|infinity\s+payment|billdesk)\b',
+    re.I,
+)
+_STMT_REFUND_CREDIT_RE = re.compile(r'\b(?:refund|reversal|cashback\s+credit)\b', re.I)
+_STMT_FEE_GUARD_RE = re.compile(
+    r'\b(?:late\s+payment|fee|charges?|igst|cgst|sgst|ugst|gst|surcharge|interest|penalty)\b',
     re.I,
 )
 
@@ -1209,12 +1483,25 @@ def parse_statement_lines(text: str | None) -> list[ParsedLine]:
             continue
         desc = _TRAILING_REWARD_PTS.sub('', re.sub(r'\s+', ' ', m.group(2)).strip()).strip()
         suffix = (m.group(5) or '').upper()
+        explicit_debit = suffix.startswith('D')
+        inferred_credit = False
+        if not explicit_debit and not _STMT_FEE_GUARD_RE.search(desc):
+            if _STMT_REFUND_CREDIT_RE.search(desc):
+                inferred_credit = True
+            elif _STMT_PAYMENT_CREDIT_RE.search(desc):
+                if _STMT_EXPLICIT_CC_PAY_RE.search(desc):
+                    inferred_credit = True
+                else:
+                    _, desc_key = normalize_merchant(desc)
+                    desc_bcat = brand_category(desc_key, desc)
+                    if not (desc_bcat and desc_bcat not in ('Credit Card Payment', 'Transfers')):
+                        inferred_credit = True
         is_credit = (
             amount < 0
             or bool(m.group(3))
             or suffix.startswith('C')
             or suffix == '+'
-            or bool(re.search(r'payment\s+received|thank\s+you\s+for\s+(?:the\s+)?payment|refund|reversal', desc, re.I))
+            or inferred_credit
         )
         lines.append(ParsedLine(txn_date=d, description=desc[:255], amount=abs(amount), is_credit=is_credit))
     return lines

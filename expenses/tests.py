@@ -188,10 +188,10 @@ class CategorisationTests(ExpenseTestCase):
     def test_learning_does_not_override_user_choices(self):
         first = self.email_expense()
         second = self.email_expense(message_id='m2')
-        learn_category(second, self.cats['Health'], self.user, apply_to_similar=False)
+        learn_category(second, self.cats['Kids'], self.user, apply_to_similar=False)
         learn_category(first, self.cats['Shopping'], self.user, apply_to_similar=True)
         second.refresh_from_db()
-        self.assertEqual(second.category.name, 'Health')
+        self.assertEqual(second.category.name, 'Kids')
 
     def test_manual_category_change_on_ai_expense_does_not_mutate_other_ai_expenses(self):
         """When multiple expenses are categorized by AI, manually editing one expense
@@ -200,27 +200,27 @@ class CategorisationTests(ExpenseTestCase):
         e2 = self.email_expense(message_id='ai2')
         e3 = self.email_expense(message_id='ai3')
         for e in (e1, e2, e3):
-            e.category = self.cats['Food & Dining']
+            e.category = self.cats['Eating Out']
             e.category_source = 'AI'
             e.save()
 
-        health = self.cats['Health']
+        kids = self.cats['Kids']
         # Default behavior: apply_to_similar=False
-        refiled = learn_category(e1, health, self.user)
+        refiled = learn_category(e1, kids, self.user)
         self.assertEqual(refiled, 0)
 
         e1.refresh_from_db()
         e2.refresh_from_db()
         e3.refresh_from_db()
 
-        # e1 updated to Health (USER)
-        self.assertEqual(e1.category, health)
+        # e1 updated to Kids (USER)
+        self.assertEqual(e1.category, kids)
         self.assertEqual(e1.category_source, 'USER')
 
-        # e2 and e3 remain Food & Dining (AI)
-        self.assertEqual(e2.category, self.cats['Food & Dining'])
+        # e2 and e3 remain Eating Out (AI)
+        self.assertEqual(e2.category, self.cats['Eating Out'])
         self.assertEqual(e2.category_source, 'AI')
-        self.assertEqual(e3.category, self.cats['Food & Dining'])
+        self.assertEqual(e3.category, self.cats['Eating Out'])
         self.assertEqual(e3.category_source, 'AI')
 
     def test_expense_edit_view_defaults_remember_to_false(self):
@@ -229,7 +229,7 @@ class CategorisationTests(ExpenseTestCase):
         e1 = self.email_expense(message_id='edit1')
         e2 = self.email_expense(message_id='edit2')
         for e in (e1, e2):
-            e.category = self.cats['Food & Dining']
+            e.category = self.cats['Eating Out']
             e.category_source = 'AI'
             e.save()
 
@@ -248,11 +248,11 @@ class CategorisationTests(ExpenseTestCase):
 
         self.assertEqual(e1.category, self.cats['Shopping'])
         self.assertEqual(e1.category_source, 'USER')
-        self.assertEqual(e2.category, self.cats['Food & Dining'])
+        self.assertEqual(e2.category, self.cats['Eating Out'])
         self.assertEqual(e2.category_source, 'AI')
 
     def test_transfers_are_not_spend(self):
-        self.add('1000', 'Swiggy', datetime.date(2026, 3, 2), 'Food & Dining')
+        self.add('1000', 'Swiggy', datetime.date(2026, 3, 2), 'Eating Out')
         self.add('50000', 'Zerodha', datetime.date(2026, 3, 3), 'Investments')
         self.add('20000', 'CRED', datetime.date(2026, 3, 4), 'Credit Card Payment')
         s = month_summary(self.group, 2026, 3)
@@ -262,21 +262,21 @@ class CategorisationTests(ExpenseTestCase):
 
 class TrendTests(ExpenseTestCase):
     def test_month_in_progress_compares_to_same_day_last_month(self):
-        self.add('1000', 'Swiggy', datetime.date(2026, 2, 3), 'Food & Dining')
+        self.add('1000', 'Swiggy', datetime.date(2026, 2, 3), 'Eating Out')
         self.add('9000', 'Croma', datetime.date(2026, 2, 20), 'Shopping')
-        self.add('1500', 'Zomato', datetime.date(2026, 3, 2), 'Food & Dining')
+        self.add('1500', 'Zomato', datetime.date(2026, 3, 2), 'Eating Out')
         s = month_summary(self.group, 2026, 3, today=datetime.date(2026, 3, 5))
         self.assertEqual(s['pace']['prev_to_date'], Decimal('1000'))
         self.assertEqual(s['pace']['delta'], Decimal('500'))
         self.assertEqual(s['pace']['projected'], Decimal('10500'))
-        food = next(c for c in s['categories'] if c['name'] == 'Food & Dining')
+        food = next(c for c in s['categories'] if c['name'] == 'Eating Out')
         self.assertEqual(food['delta'], Decimal('500'))
         self.assertIsNone(month_summary(self.group, 2026, 3, today=datetime.date(2026, 4, 2))['pace'])
 
     def test_day_to_day_figures_ignore_rent(self):
-        self.add('30000', 'House Rent', datetime.date(2026, 3, 1), 'Rent & Housing')
+        self.add('30000', 'House Rent', datetime.date(2026, 3, 1), 'Bills & Utilities')
         for day in (2, 3):
-            self.add('400', 'Zomato', datetime.date(2026, 3, day), 'Food & Dining')
+            self.add('400', 'Zomato', datetime.date(2026, 3, day), 'Eating Out')
         s = month_summary(self.group, 2026, 3, today=datetime.date(2026, 4, 1))
         self.assertEqual(s['biggest'].merchant, 'Zomato')
         self.assertEqual(s['frequent']['merchant'], 'Zomato')
@@ -407,12 +407,12 @@ class AnomalyTests(ExpenseTestCase):
 
     def test_large_for_category(self):
         for day in range(1, 7):
-            self.add('400', f'Cafe {day}', datetime.date(2026, 2, day), 'Food & Dining')
-        big = self.add('6000', 'Cafe X', datetime.date(2026, 3, 1), 'Food & Dining')
-        self.assertTrue(any('usual Food & Dining' in r for r in evaluate(big)))
+            self.add('400', f'Cafe {day}', datetime.date(2026, 2, day), 'Eating Out')
+        big = self.add('6000', 'Cafe X', datetime.date(2026, 3, 1), 'Eating Out')
+        self.assertTrue(any('usual Eating Out' in r for r in evaluate(big)))
 
     def test_foreign_and_review_is_sticky(self):
-        e = self.add('20', 'Steam', datetime.date(2026, 3, 1), 'Entertainment', currency='USD')
+        e = self.add('20', 'Steam', datetime.date(2026, 3, 1), 'Shopping', currency='USD')
         apply_flags(e)
         self.assertTrue(e.is_flagged)
         e.flag_reviewed = True
@@ -784,7 +784,7 @@ class ViewTests(ExpenseTestCase):
         self.assertEqual(self.client.get(reverse('expenses_home')).status_code, 200)
         resp = self.client.post(reverse('expense_edit', args=[self.expense.pk]), {
             'amount': '1249', 'direction': 'DEBIT', 'txn_date': '2026-03-04', 'merchant': 'Swiggy Instamart',
-            'category': self.cats['Food & Dining'].pk, 'remember': 'on',
+            'category': self.cats['Eating Out'].pk, 'remember': 'on',
         })
         self.assertEqual(resp.status_code, 302)
         self.expense.refresh_from_db()
@@ -961,7 +961,7 @@ class SecurityTests(ExpenseTestCase):
 class EmailTests(ExpenseTestCase):
     def test_summary_counts_only_mail_transactions(self):
         self.email_expense()
-        self.add('5000', 'Cash to maid', datetime.date(2026, 3, 3), 'Household & Services', source='MANUAL')
+        self.add('5000', 'Cash to maid', datetime.date(2026, 3, 3), 'Househelp', source='MANUAL')
         ctx = build_summary_context(self.group, 2026, 3, with_ai=False)
         self.assertEqual(ctx['summary']['total'], Decimal('1249.00'))
         html = render_to_string('emails/expense_summary.html', ctx)
@@ -1008,11 +1008,11 @@ class ExpensesAITests(SimpleTestCase):
 
         cat_prompt = build_categorise_prompt(
             [{'id': 1, 'merchant': 'Uber', 'amount': 250.0}],
-            ['Transport', 'Food & Dining'],
-            [('Uber', 'Transport')],
+            ['Travel', 'Eating Out'],
+            [('Uber', 'Travel')],
         )
         self.assertIn('Allowed categories:', cat_prompt)
-        self.assertIn('Transport', cat_prompt)
+        self.assertIn('Travel', cat_prompt)
         self.assertIn('Uber', cat_prompt)
 
         ext_prompt = build_extract_prompt('Alert', 'A/c 12345678 debited by Rs 500')
@@ -1035,7 +1035,7 @@ class ExpensesAITests(SimpleTestCase):
         )
         res = categorise(
             [{'id': 42, 'merchant': 'Blinkit', 'amount': 400.0}],
-            ['Groceries', 'Transport'],
+            ['Groceries', 'Travel'],
             [],
         )
         self.assertEqual(res, {42: ('Groceries', 0.95)})
@@ -1083,16 +1083,16 @@ class ExpensesAITests(SimpleTestCase):
         mock_gen.return_value = CategoryBatch(
             results=[
                 CategoryChoice(id=1, category='groceries ', confidence=0.94),  # case/space mismatch healed
-                CategoryChoice(id=31, category='Transport', confidence=0.91),
+                CategoryChoice(id=31, category='Travel', confidence=0.91),
             ]
         )
-        out = categorise(items, ['Groceries', 'Transport'], [])
+        out = categorise(items, ['Groceries', 'Travel'], [])
         self.assertEqual(mock_gen.call_count, 1)
         self.assertEqual(len(out), 50)
         for i in range(1, 31):
             self.assertEqual(out[i], ('Groceries', 0.94))
         for i in range(31, 51):
-            self.assertEqual(out[i], ('Transport', 0.91))
+            self.assertEqual(out[i], ('Travel', 0.91))
 
     @mock.patch('expenses.ai.runner.chunk_statement_text', return_value=['CHUNK_ONE', 'CHUNK_TWO', 'CHUNK_THREE'])
     @mock.patch('expenses.ai.runner.gateway.generate_structured')
@@ -1131,8 +1131,12 @@ class BrandKnowledgeTests(TestCase):
         swiggy = lookup_brand('SWIGGY')
         self.assertIsNotNone(swiggy)
         self.assertEqual(swiggy[0], 'Swiggy')
-        self.assertEqual(swiggy[1], 'Food & Dining')
+        self.assertEqual(swiggy[1], 'Eating Out')
         self.assertEqual(swiggy[2], 'delivery_dining')
+        self.assertEqual(lookup_brand('CLUBAXISB')[1], 'Credit Card Payment')
+        self.assertEqual(lookup_brand('FIRSTCRY')[1], 'Kids')
+        self.assertEqual(lookup_brand('IKEA')[1], 'Shopping')
+        self.assertEqual(lookup_brand('CULTFIT')[1], 'Subscriptions')
 
     def test_ai_expansion(self):
         from .knowledge import lookup_brand, record_ai_brand
@@ -1140,7 +1144,7 @@ class BrandKnowledgeTests(TestCase):
         entry = record_ai_brand(
             merchant_key='CHAIPOINT',
             display_name='Chai Point',
-            category_name='Food & Dining',
+            category_name='Eating Out',
             icon='coffee',
             confidence=0.9,
         )
@@ -1150,7 +1154,7 @@ class BrandKnowledgeTests(TestCase):
         looked_up = lookup_brand('CHAIPOINT')
         self.assertIsNotNone(looked_up)
         self.assertEqual(looked_up[0], 'Chai Point')
-        self.assertEqual(looked_up[1], 'Food & Dining')
+        self.assertEqual(looked_up[1], 'Eating Out')
         self.assertEqual(looked_up[2], 'coffee')
 
     def test_category_template_and_proxy(self):
@@ -1159,22 +1163,24 @@ class BrandKnowledgeTests(TestCase):
         from .models import CategoryTemplate
 
         templates = get_category_templates()
-        self.assertGreaterEqual(len(templates), 20)
-        self.assertGreaterEqual(len(DEFAULT_CATEGORIES), 20)
-        self.assertEqual(CategoryTemplate.objects.count(), len(templates))
+        self.assertEqual(len(templates), 13)
+        self.assertEqual(len(DEFAULT_CATEGORIES), 13)
+        self.assertEqual(CategoryTemplate.objects.count(), 13)
 
-        icon = get_category_icon('Food & Dining')
-        self.assertEqual(icon, 'restaurant')
-        hue = get_category_hue('Food & Dining')
-        self.assertEqual(hue, 20)
+        self.assertEqual(get_category_icon('Eating Out'), 'restaurant')
+        self.assertEqual(get_category_hue('Eating Out'), 20)
+        self.assertEqual(get_category_icon('Househelp'), 'cleaning_services')
+        self.assertEqual(get_category_icon('Refunds'), 'replay')
 
     def test_keyword_knowledge_and_resolution(self):
         from .models import KeywordKnowledge
         from .parsing import brand_category, brand_icon
 
-        self.assertTrue(KeywordKnowledge.objects.filter(keyword='ATM').exists())
-        self.assertEqual(brand_category('UNKNOWNXYZ', 'Payment for ATM cash'), 'Cash Withdrawal')
-        self.assertEqual(brand_icon('UNKNOWNXYZ', 'Payment for ATM cash'), 'local_atm')
+        self.assertFalse(KeywordKnowledge.objects.filter(keyword='ATM').exists())
+        self.assertIsNone(brand_category('UNKNOWNXYZ', 'Payment for ATM cash'))
+        self.assertTrue(KeywordKnowledge.objects.filter(keyword='MAID').exists())
+        self.assertEqual(brand_category('UNKNOWNXYZ', 'Payment to Maid'), 'Househelp')
+        self.assertEqual(brand_icon('UNKNOWNXYZ', 'Payment to Maid'), 'cleaning_services')
 
     def test_ensure_default_categories_populates_group(self):
         from tracker.models import AccountGroup
@@ -2026,7 +2032,7 @@ class EmiFalsePositiveTests(ExpenseTestCase):
         self.assertEqual(p1.emi_component, '')
         e1 = self.email_expense(hdfc_promo, message_id='emi_promo_1')
         self.assertFalse(e1.is_emi)
-        self.assertNotEqual(e1.category.name if e1.category else '', 'EMI & Loans')
+        self.assertEqual(e1.category.name if e1.category else '', 'Shopping')
 
         sbi_promo = (
             'onlinesbicard@sbicard.com',
@@ -2072,9 +2078,9 @@ class EmiFalsePositiveTests(ExpenseTestCase):
         # Credit reversal / conversion credit must never be tagged EMI
         self.assertFalse(parse_emi_details('OFFUS EMI CONVERSION CREDIT', direction='CREDIT')['is_emi'])
 
-        # Fees mentioning EMI should resolve to Fees & Charges, not EMI & Loans
-        self.assertEqual(brand_category('EMIPROCESSINGFEE', 'EMI PROCESSING FEE'), 'Fees & Charges')
-        # Mutual fund / NACH SIP and generic NACH should not force EMI & Loans
+        # Fees mentioning EMI should resolve to Bills & Utilities (not tagged as EMI)
+        self.assertEqual(brand_category('EMIPROCESSINGFEE', 'EMI PROCESSING FEE'), 'Bills & Utilities')
+        # Mutual fund / NACH SIP and generic NACH should not force Bills & Utilities
         self.assertEqual(brand_category('NACHMUTUALFUNDSIP', 'NACH-MUTUAL FUND SIP'), 'Investments')
         self.assertIsNone(brand_category('NACHTATAPOWER', 'NACH-TATA POWER'))
 
@@ -2093,7 +2099,7 @@ class EmiFalsePositiveTests(ExpenseTestCase):
         reconcile(st)
         fee_exp = Expense.objects.get(group=self.group, amount=Decimal('299.00'))
         self.assertFalse(fee_exp.is_emi)
-        self.assertEqual(fee_exp.category.name, 'Fees & Charges')
+        self.assertEqual(fee_exp.category.name, 'Bills & Utilities')
         credit_exp = Expense.objects.get(group=self.group, amount=Decimal('15000.00'))
         self.assertFalse(credit_exp.is_emi)
 
@@ -2182,17 +2188,22 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
             'direction': 'DEBIT',
             'txn_date': '2026-10-14',
             'merchant': merchant_name,
-            'category': self.cats['Food & Dining'].pk,
+            'category': self.cats['Eating Out'].pk,
         })
         self.assertEqual(resp.status_code, 302)
         exp.refresh_from_db()
-        self.assertEqual(exp.category, self.cats['Food & Dining'])
+        self.assertEqual(exp.category, self.cats['Eating Out'])
         self.assertEqual(exp.category_source, 'USER')
-        # Contradicted AI rule must be removed even when remember=False
+        # Contradicted AI rule must be promoted to USER rule even when remember=False
         self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key=key, source='AI').exists())
+        self.assertTrue(
+            MerchantRule.objects.filter(
+                group=self.group, merchant_key=key, source='USER', category=self.cats['Eating Out'], is_conflicted=False,
+            ).exists()
+        )
         # Few-shot examples include the user's manual decision
         examples = _user_examples(self.group)
-        self.assertIn([merchant_name, 'Food & Dining'], examples)
+        self.assertIn([merchant_name, 'Eating Out'], examples)
 
         # Create an uncategorized expense to verify cron still processes pending rows, while skipping manual one
         pending = Expense.objects.create(
@@ -2204,18 +2215,19 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
 
         exp.refresh_from_db()
         pending.refresh_from_db()
-        self.assertEqual(exp.category, self.cats['Food & Dining'])
+        self.assertEqual(exp.category, self.cats['Eating Out'])
         self.assertEqual(exp.category_source, 'USER')
         self.assertEqual(pending.category, self.cats['Shopping'])
         self.assertEqual(pending.category_source, 'AI')
 
-        # Future transaction from same merchant does not apply the deleted stale AI rule
+        # Future transaction from same merchant applies the new USER override instead of the stale AI rule
         future_exp = Expense(
             group=self.group, amount=Decimal('400.00'), direction='DEBIT',
             txn_date=datetime.date(2026, 10, 15), merchant=merchant_name, merchant_key=key, source='EMAIL',
         )
         categorise_expense(future_exp, self.cats)
-        self.assertNotEqual(future_exp.category, self.cats['Shopping'])
+        self.assertEqual(future_exp.category, self.cats['Eating Out'])
+        self.assertEqual(future_exp.category_source, 'RULE')
 
     def test_admin_save_marks_category_user_and_cron_skips_cleared_and_existing_categories(self):
         from django.contrib.admin.sites import AdminSite
@@ -2233,7 +2245,7 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
             txn_date=datetime.date(2026, 10, 14), merchant='Admin Edited Store', merchant_key='ADMINEDITEDSTORE',
             source='EMAIL', category=self.cats['Shopping'], category_source='NONE',
         )
-        admin_exp.category = self.cats['Health']
+        admin_exp.category = self.cats['Bills & Utilities']
         form_mock = mock.MagicMock(changed_data=['category'])
         exp_admin.save_model(req, admin_exp, form_mock, change=True)
         admin_exp.refresh_from_db()
@@ -2241,7 +2253,7 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
 
         # 2. Existing KEYWORD category and NONE category (already categorized) and user-cleared category
         kw_exp = self.add('1500', 'Swiggy Instamart', datetime.date(2026, 10, 14), 'Groceries', category_source='KEYWORD')
-        legacy_exp = self.add('1200', 'Legacy Store', datetime.date(2026, 10, 14), 'Health', category_source='NONE')
+        legacy_exp = self.add('1200', 'Legacy Store', datetime.date(2026, 10, 14), 'Bills & Utilities', category_source='NONE')
 
         # Explicitly clear category via UI -> stays Uncategorised with category_source='USER'
         to_clear = self.add('500', 'Ambiguous Store', datetime.date(2026, 10, 14), 'Shopping', category_source='AI')
@@ -2257,12 +2269,12 @@ class ManualCategoryPriorityTests(ExpenseTestCase):
         self.assertIsNone(to_clear.category)
         self.assertEqual(to_clear.category_source, 'USER')
 
-        self._run_ai_categorize_day(return_cat='Transport')
+        self._run_ai_categorize_day(return_cat='Travel')
 
         for item, expected_cat, expected_src in (
-            (admin_exp, self.cats['Health'], 'USER'),
+            (admin_exp, self.cats['Bills & Utilities'], 'USER'),
             (kw_exp, self.cats['Groceries'], 'KEYWORD'),
-            (legacy_exp, self.cats['Health'], 'NONE'),
+            (legacy_exp, self.cats['Bills & Utilities'], 'NONE'),
             (to_clear, None, 'USER'),
         ):
             item.refresh_from_db()
@@ -2293,10 +2305,10 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertEqual(lines[7].txn_date, datetime.date(2026, 11, 17))
         self.assertTrue(lines[9].is_credit)
 
-        # Charges & GST taxes categorize deterministically as Fees & Charges
+        # Charges & GST taxes categorize deterministically as Bills & Utilities
         for desc in ('IGST-CI@18%', 'FUEL SURCHARGE', 'FINANCE CHARGE', 'FOREX MARKUP FEE', 'ANNUAL MEMBERSHIP FEE'):
             _, key = normalize_merchant(desc)
-            self.assertEqual(brand_category(key, desc), 'Fees & Charges', desc)
+            self.assertEqual(brand_category(key, desc), 'Bills & Utilities', desc)
 
     def test_icici_amortization_and_rule3_emi_track_in_emi_schedules(self):
         from .emi import emi_projection, emi_schedules
@@ -2349,7 +2361,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
 
         gst_exp = Expense.objects.get(group=self.group, amount=Decimal('55.80'))
         self.assertFalse(gst_exp.is_emi)
-        self.assertEqual(gst_exp.category.name, 'Fees & Charges')
+        self.assertEqual(gst_exp.category.name, 'Bills & Utilities')
 
     def test_failed_statement_preserves_pdf_blob_does_not_block_reupload_and_recovers(self):
         from .statements import find_duplicate, read_pdf, retry_failed_statements
@@ -2454,15 +2466,15 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
             mock.patch('expenses.management.commands.ai_categorize_day.timezone.localdate', return_value=today),
             mock.patch('expenses.ai.ai_available', return_value=True),
             mock.patch('expenses.ai.categorise', side_effect=lambda items, cats, examples: {
-                it['id']: ('Food & Dining', 0.92) for it in items
+                it['id']: ('Eating Out', 0.92) for it in items
             }),
         ):
             call_command('ai_categorize_day', stdout=mock.MagicMock())
 
         older.refresh_from_db()
         yesterday.refresh_from_db()
-        self.assertEqual((older.category.name, older.category_source), ('Food & Dining', 'AI'))
-        self.assertEqual((yesterday.category.name, yesterday.category_source), ('Food & Dining', 'AI'))
+        self.assertEqual((older.category.name, older.category_source), ('Eating Out', 'AI'))
+        self.assertEqual((yesterday.category.name, yesterday.category_source), ('Eating Out', 'AI'))
 
     def test_link_propagates_emi_metadata_to_matched_alert(self):
         card = PaymentSource.objects.create(group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='8066')
@@ -2541,7 +2553,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         from .anomaly import ai_audit_expenses
 
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
-        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Eating Out')
         inv_exp = Expense.objects.create(
             group=self.group, amount=Decimal('50000.00'), direction='DEBIT',
             txn_date=datetime.date(2026, 11, 10), merchant='Zerodha', category=inv_cat,
@@ -2614,7 +2626,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertNotContains(resp, 'Loan ••3895')
 
     def test_custom_date_range_filter_and_rbac_security(self):
-        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Eating Out')
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
         Expense.objects.create(
             group=self.group, amount=Decimal('400.00'), direction='DEBIT',
@@ -2704,7 +2716,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
 
         def fake_cat(items, allowed, examples):
             captured_items.extend(items)
-            return {nov_sub.pk: ('Subscriptions', 0.95), one_off.pk: ('Food & Dining', 0.85)}
+            return {nov_sub.pk: ('Subscriptions', 0.95), one_off.pk: ('Eating Out', 0.85)}
 
         with mock.patch('expenses.categories.ai.ai_available', return_value=True), \
              mock.patch('expenses.categories.ai.categorise', side_effect=fake_cat):
@@ -2788,7 +2800,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         from .models import MerchantRule
         from tracker.models import AccountGroup
 
-        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Eating Out')
         sub_cat = ExpenseCategory.objects.get(group=self.group, name='Subscriptions')
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
 
@@ -2864,7 +2876,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
     def test_bulk_actions_and_sort_modes(self):
         from tracker.models import AccountGroup
 
-        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Eating Out')
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
 
         e_manual = Expense.objects.create(
@@ -3023,7 +3035,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         self.assertEqual(target_src.statement_password, 'secret-pdf-password')
 
         # 3. Rule inline edit + apply_past + RBAC
-        food_cat = ExpenseCategory.objects.get(group=self.group, name='Food & Dining')
+        food_cat = ExpenseCategory.objects.get(group=self.group, name='Eating Out')
         travel_cat = ExpenseCategory.objects.get(group=self.group, name='Travel')
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
         rule = MerchantRule.objects.create(
@@ -3140,7 +3152,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         from django.utils import timezone
         from .models import ManualSubscription
 
-        household_cat = ExpenseCategory.objects.get(group=self.group, name='Household & Services')
+        household_cat = ExpenseCategory.objects.get(group=self.group, name='Househelp')
         inv_cat = ExpenseCategory.objects.get(group=self.group, name='Investments')
         self.client.force_login(self.user)
 
@@ -3214,8 +3226,8 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         from .parsing import ParsedTransaction
         from .subscriptions import auto_log_due_subscriptions, pending_subscriptions_for_month
 
-        household_cat = ExpenseCategory.objects.get(group=self.group, name='Household & Services')
-        rent_cat = ExpenseCategory.objects.get(group=self.group, name='Rent & Housing')
+        household_cat = ExpenseCategory.objects.get(group=self.group, name='Househelp')
+        rent_cat = ExpenseCategory.objects.get(group=self.group, name='Bills & Utilities')
         transfers_cat = ExpenseCategory.objects.get(group=self.group, name='Transfers')
         today = timezone.localdate()
         first_of_month = today.replace(day=1)
@@ -3382,7 +3394,7 @@ class ExpensesSecurityAndPerfRegressionTests(TestCase):
             txn_date=datetime.date(2026, 12, 1), merchant='Private Clinic SecretName',
             merchant_key='PRIVATECLINICSECRETNAME',
         )
-        learn_category(exp, self.cats['Food & Dining'], self.user, apply_to_similar=False)
+        learn_category(exp, self.cats['Eating Out'], self.user, apply_to_similar=False)
         self.assertFalse(BrandKnowledge.objects.filter(merchant_key='PRIVATECLINICSECRETNAME').exists())
 
         exp2 = Expense.objects.create(
@@ -3398,7 +3410,7 @@ class ExpensesSecurityAndPerfRegressionTests(TestCase):
 
     def test_non_portfolio_user_cannot_relink_investments_via_subscription_or_emi(self):
         inv_cat = self.cats['Investments']
-        food_cat = self.cats['Food & Dining']
+        food_cat = self.cats['Eating Out']
         inv_exp = Expense.objects.create(
             group=self.group, amount=Decimal('5000.00'), direction='DEBIT',
             txn_date=datetime.date(2026, 12, 3), merchant='Zerodha SIP',
@@ -3525,7 +3537,7 @@ class ExpensesSecurityAndPerfRegressionTests(TestCase):
                 group=self.group, amount=Decimal('300.00') + i * 10, direction='DEBIT',
                 txn_date=today.replace(day=max(1, (i % 15) + 1)),
                 merchant=f'Shop {i % 3}', merchant_key=f'SHOP{i % 3}',
-                category=self.cats['Food & Dining'], payment_source=card, member=self.user,
+                category=self.cats['Eating Out'], payment_source=card, member=self.user,
             )
         st = CardStatement.objects.create(
             group=self.group, payment_source=card, status='PARSED',
@@ -3591,6 +3603,422 @@ class ExpensesSecurityAndPerfRegressionTests(TestCase):
         self.assertIsInstance(extracted, str)
         mocked_cfg.assert_called_once_with(zlib_maximum_output_length=20 * 1024 * 1024)
         self.assertEqual(getattr(pypdf_filters, 'ZLIB_MAX_OUTPUT_LENGTH', None), orig_legacy)
+
+
+class RuleOverrideAndConflictTests(ExpenseTestCase):
+    """Tests for 1st-override USER priority, same-txn re-edit, 2nd-txn conflict pause, and credit isolation."""
+
+    def test_first_override_beats_ai_rule_and_brand_knowledge_on_future_txns(self):
+        from .categories import categorise_expense, learn_category_detailed
+
+        # 1. Existing AI rule -> user edits txn1 once to Kids (apply_to_similar=False)
+        MerchantRule.objects.create(
+            group=self.group, merchant_key='FRESHCORNER', merchant_label='Fresh Corner',
+            category=self.cats['Groceries'], source='AI',
+        )
+        txn1 = self.add('450', 'Fresh Corner', datetime.date(2026, 12, 1), 'Groceries', category_source='AI')
+        txn2_past = self.add('300', 'Fresh Corner', datetime.date(2026, 12, 2), 'Groceries', category_source='AI')
+
+        res = learn_category_detailed(txn1, self.cats['Kids'], self.user, apply_to_similar=False)
+        self.assertEqual(res.refiled, 0)
+        self.assertEqual(res.rule_status, 'learned')
+        self.assertEqual(res.conflict_categories, [])
+
+        # Past AI transaction stays untouched when apply_to_similar=False
+        txn2_past.refresh_from_db()
+        self.assertEqual(txn2_past.category, self.cats['Groceries'])
+
+        # Rule promoted to active USER rule -> future txn3 gets Kids
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='FRESHCORNER')
+        self.assertEqual(rule.source, 'USER')
+        self.assertEqual(rule.category, self.cats['Kids'])
+        self.assertFalse(rule.is_conflicted)
+        self.assertEqual(rule.last_expense_id, txn1.pk)
+
+        txn3 = Expense(
+            group=self.group, amount=Decimal('600.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Fresh Corner', merchant_key='FRESHCORNER',
+        )
+        categorise_expense(txn3, self.cats)
+        self.assertEqual(txn3.category, self.cats['Kids'])
+        self.assertEqual(txn3.category_source, 'RULE')
+
+        # 2. BrandKnowledge merchant (SWIGGY -> Eating Out): 1st user override to Groceries wins on future txns
+        sw1 = self.add('550', 'Swiggy', datetime.date(2026, 12, 3), 'Eating Out', category_source='KEYWORD')
+        sw_res = learn_category_detailed(sw1, self.cats['Groceries'], self.user, apply_to_similar=False)
+        self.assertEqual(sw_res.rule_status, 'learned')
+
+        sw2 = Expense(
+            group=self.group, amount=Decimal('720.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 6), merchant='Swiggy', merchant_key='SWIGGY',
+        )
+        categorise_expense(sw2, self.cats)
+        self.assertEqual(sw2.category, self.cats['Groceries'])
+        self.assertEqual(sw2.category_source, 'RULE')
+
+    def test_same_transaction_reedit_updates_without_false_conflict(self):
+        from .categories import categorise_expense, learn_category_detailed
+
+        txn1 = self.add('999', 'MultiMart', datetime.date(2026, 12, 1), None, category_source='NONE')
+        r1 = learn_category_detailed(txn1, self.cats['Shopping'], self.user, apply_to_similar=False)
+        self.assertEqual(r1.rule_status, 'learned')
+
+        # User immediately fixes typo on the SAME txn1 -> Kids (NOT a conflict!)
+        r2 = learn_category_detailed(txn1, self.cats['Kids'], self.user, apply_to_similar=False)
+        self.assertEqual(r2.rule_status, 'updated')
+        self.assertEqual(r2.conflict_categories, [])
+
+        rule = MerchantRule.objects.get(group=self.group, merchant_key=txn1.merchant_key)
+        self.assertFalse(rule.is_conflicted)
+        self.assertEqual(rule.category, self.cats['Kids'])
+
+        txn2 = Expense(
+            group=self.group, amount=Decimal('450.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 4), merchant='MultiMart', merchant_key=txn1.merchant_key,
+        )
+        categorise_expense(txn2, self.cats)
+        self.assertEqual(txn2.category, self.cats['Kids'])
+        self.assertEqual(txn2.review_reason, '')
+
+    def test_second_different_txn_override_marks_conflicted_and_blocks_blind_autocat(self):
+        from .categories import _user_examples, categorise_expense, categorise_expenses_with_ai, learn_category_detailed
+
+        # Use AMAZON (present in BrandKnowledge!) to verify conflict circuit-breaks BOTH BrandKnowledge & AI
+        txn1 = self.add('1500', 'Amazon', datetime.date(2026, 12, 1), 'Shopping', category_source='KEYWORD')
+        r1 = learn_category_detailed(txn1, self.cats['Groceries'], self.user, apply_to_similar=False)
+        self.assertEqual(r1.rule_status, 'learned')
+
+        txn2 = self.add('2200', 'Amazon', datetime.date(2026, 12, 2), 'Groceries', category_source='RULE')
+        r2 = learn_category_detailed(txn2, self.cats['Kids'], self.user, apply_to_similar=False)
+        self.assertEqual(r2.rule_status, 'conflicted')
+        self.assertEqual(r2.conflict_categories, ['Groceries', 'Kids'])
+
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='AMAZON')
+        self.assertTrue(rule.is_conflicted)
+        self.assertEqual(rule.conflict_categories, ['Groceries', 'Kids'])
+
+        # Future txn3 must NOT fall through to BrandKnowledge (Shopping) or auto-assign Kids
+        txn3 = Expense.objects.create(
+            group=self.group, amount=Decimal('890.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Amazon', merchant_key='AMAZON',
+        )
+        categorise_expense(txn3, self.cats)
+        self.assertIsNone(txn3.category)
+        self.assertEqual(txn3.category_source, 'NONE')
+        self.assertEqual(txn3.review_reason, 'RULE_CONFLICT')
+        self.assertTrue(txn3.needs_review)
+        self.assertTrue(txn3.needs_triage)
+        txn3.save(update_fields=['category', 'category_source', 'review_reason'])
+
+        # AI batch categorizer must SKIP conflicted txn3 and not call AI or overwrite it
+        with (
+            mock.patch('expenses.categories.ai.ai_available', return_value=True),
+            mock.patch('expenses.categories.ai.categorise', return_value={txn3.pk: ('Shopping', 0.99)}) as mocked_ai,
+        ):
+            updated = categorise_expenses_with_ai(self.group, [txn3])
+        self.assertEqual(updated, 0)
+        mocked_ai.assert_not_called()
+        txn3.refresh_from_db()
+        self.assertIsNone(txn3.category)
+        self.assertEqual(txn3.review_reason, 'RULE_CONFLICT')
+
+        # Conflicted merchant excluded from few-shot examples
+        examples = _user_examples(self.group)
+        self.assertFalse(any(m.upper() == 'AMAZON' for m, _ in examples))
+
+        # Explicit apply_to_similar=True resets conflict state
+        r3 = learn_category_detailed(txn3, self.cats['Shopping'], self.user, apply_to_similar=True)
+        self.assertEqual(r3.rule_status, 'learned')
+        rule.refresh_from_db()
+        self.assertFalse(rule.is_conflicted)
+        self.assertEqual(rule.conflict_categories, [])
+        self.assertEqual(rule.category, self.cats['Shopping'])
+        txn3.refresh_from_db()
+        self.assertEqual(txn3.review_reason, '')
+
+    def test_credit_refund_neither_hijacked_by_nor_conflicts_debit_rule(self):
+        from .categories import categorise_expense, learn_category_detailed
+
+        debit = self.add('1200', 'Amazon', datetime.date(2026, 12, 1), None, category_source='NONE')
+        learn_category_detailed(debit, self.cats['Shopping'], self.user, apply_to_similar=False)
+
+        # Incoming CREDIT refund for Amazon must get Refunds, NOT Shopping
+        refund = Expense(
+            group=self.group, amount=Decimal('1200.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 3), merchant='Amazon',
+            merchant_raw='Amazon Refund', merchant_key='AMAZON',
+        )
+        categorise_expense(refund, self.cats)
+        self.assertEqual(refund.category, self.cats['Refunds'])
+        refund.save()
+
+        # User confirming Refunds on the CREDIT row must NOT conflict the DEBIT Shopping rule
+        res = learn_category_detailed(refund, self.cats['Refunds'], self.user, apply_to_similar=False)
+        self.assertEqual(res.rule_status, 'unchanged')
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='AMAZON')
+        self.assertFalse(rule.is_conflicted)
+        self.assertEqual(rule.category, self.cats['Shopping'])
+
+    def test_bank_credit_containing_credited_not_misfiled_as_cc_payment(self):
+        from .categories import categorise_expense
+
+        bank = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='HDFC Bank', last4='4689',
+        )
+        for subject, merchant in (
+            ('Salary Credited to your account', 'Acme Corp'),
+            ('Alert: NEFT Credit received', 'NEFT Credit'),
+        ):
+            credit = Expense(
+                group=self.group, amount=Decimal('50000.00'), direction='CREDIT',
+                txn_date=datetime.date(2026, 12, 5), merchant=merchant,
+                merchant_raw=merchant, email_subject=subject, payment_source=bank,
+            )
+            categorise_expense(credit, self.cats)
+            self.assertEqual(credit.category, self.cats['Refunds'], subject)
+
+        # Explicit CRED payment credit still resolves to Credit Card Payment
+        cred_credit = Expense(
+            group=self.group, amount=Decimal('25000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 6), merchant='CRED',
+            merchant_raw='VPA *****club@axisb', email_subject='Payment received via CRED',
+        )
+        categorise_expense(cred_credit, self.cats)
+        self.assertEqual(cred_credit.category, self.cats['Credit Card Payment'])
+
+    def test_non_portfolio_user_cannot_learn_or_conflict_investments_rule(self):
+        from .categories import learn_category_detailed
+
+        spouse = User.objects.create_user(
+            username='spouse_rule_guard', password='pw', group=self.group, user_type='ACCOUNT_HOLDER',
+        )
+        MerchantRule.objects.create(
+            group=self.group, merchant_key='SECRETBROKER', merchant_label='Secret Broker',
+            category=self.cats['Investments'], source='USER',
+        )
+        exp = self.add('1000', 'Secret Broker', datetime.date(2026, 12, 4), 'Shopping', category_source='NONE')
+        res = learn_category_detailed(exp, self.cats['Shopping'], spouse, apply_to_similar=False)
+        self.assertEqual(res.rule_status, 'skipped')
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='SECRETBROKER')
+        self.assertEqual(rule.category, self.cats['Investments'])
+        self.assertFalse(rule.is_conflicted)
+
+
+class AmbiguousUpiTriageTests(ExpenseTestCase):
+    """Tests ensuring unsure UPI outflows ask 'Expense or Transfer?' instead of silently hiding as Transfers."""
+
+    def test_opaque_masked_upi_vpa_flagged_and_skipped_by_ai(self):
+        from .categories import (
+            categorise_expenses_with_ai,
+            is_ambiguous_upi_debit,
+            mark_ambiguous_upi_pending,
+        )
+
+        upi_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('10.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='UPI · 9371@ybl', merchant_raw='VPA ******9371@ybl',
+            merchant_key='9371YBL', channel='UPI', source='EMAIL',
+            category=None, category_source='NONE',
+        )
+        self.assertTrue(is_ambiguous_upi_debit(upi_exp))
+
+        marked = mark_ambiguous_upi_pending(self.group)
+        self.assertEqual(marked, 1)
+        upi_exp.refresh_from_db()
+        self.assertEqual(upi_exp.review_reason, 'UPI_AMBIGUOUS')
+        self.assertTrue(upi_exp.is_upi_ambiguous)
+        self.assertTrue(upi_exp.needs_review)
+        self.assertIsNone(upi_exp.category)
+        # Counts as spend safely until user explicitly marks Transfer
+        self.assertTrue(upi_exp.is_spend)
+
+        # AI categorizer must NOT send opaque VPA to Gemini or assign Transfers
+        with (
+            mock.patch('expenses.categories.ai.ai_available', return_value=True),
+            mock.patch('expenses.categories.ai.categorise', return_value={upi_exp.pk: ('Transfers', 0.95)}) as mocked_ai,
+        ):
+            updated = categorise_expenses_with_ai(self.group, [upi_exp])
+        self.assertEqual(updated, 0)
+        mocked_ai.assert_not_called()
+        self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key='9371YBL').exists())
+
+    def test_ai_transfers_or_low_confidence_on_unpaired_upi_sets_upi_ambiguous_not_transfers(self):
+        from .categories import categorise_expenses_with_ai
+
+        person_upi = Expense.objects.create(
+            group=self.group, amount=Decimal('250.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='Rajesh Sharma', merchant_raw='Rajesh Sharma',
+            merchant_key='RAJESHSHARMA', channel='UPI', source='EMAIL',
+            category=None, category_source='NONE',
+        )
+        with (
+            mock.patch('expenses.categories.ai.ai_available', return_value=True),
+            mock.patch('expenses.categories.ai.categorise', return_value={person_upi.pk: ('Transfers', 0.9)}),
+        ):
+            updated = categorise_expenses_with_ai(self.group, [person_upi])
+
+        self.assertEqual(updated, 0)
+        person_upi.refresh_from_db()
+        self.assertIsNone(person_upi.category)
+        self.assertEqual(person_upi.category_source, 'NONE')
+        self.assertEqual(person_upi.review_reason, 'UPI_AMBIGUOUS')
+        self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key='RAJESHSHARMA').exists())
+
+    def test_ai_runner_needs_review_caps_confidence_and_supports_uncategorised(self):
+        from .ai import CategoryBatch, CategoryChoice, categorise
+
+        with (
+            mock.patch('expenses.ai.runner.ai_available', return_value=True),
+            mock.patch(
+                'expenses.ai.runner.gateway.generate_structured',
+                return_value=CategoryBatch(
+                    results=[
+                        CategoryChoice(id=10, category='Uncategorised', confidence=0.8, needs_review=True),
+                        CategoryChoice(id=11, category='Transfers', confidence=0.9, needs_review=True),
+                    ]
+                ),
+            ),
+        ):
+            res = categorise(
+                [
+                    {'id': 10, 'merchant': 'Mystery Person', 'direction': 'DEBIT', 'channel': 'UPI'},
+                    {'id': 11, 'merchant': 'Another Person', 'direction': 'DEBIT', 'channel': 'UPI'},
+                ],
+                ['Groceries', 'Transfers'],
+                [],
+            )
+        self.assertEqual(res[10], ('Uncategorised', 0.45))
+        self.assertEqual(res[11], ('Transfers', 0.45))
+
+    def test_anomaly_audit_does_not_wipe_review_reason_and_triage_clears_it(self):
+        from .anomaly import ai_detect_anomalies_for_expenses
+        from .categories import learn_category_detailed
+
+        upi_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('10.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='UPI · 9371@ybl', merchant_raw='VPA ******9371@ybl',
+            merchant_key='9371YBL', channel='UPI', source='EMAIL',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        with (
+            mock.patch('expenses.anomaly.ai.ai_available', return_value=True),
+            mock.patch('expenses.anomaly.ai.detect_anomalies', return_value={}),
+        ):
+            ai_detect_anomalies_for_expenses([upi_exp], group=self.group)
+
+        upi_exp.refresh_from_db()
+        self.assertEqual(upi_exp.review_reason, 'UPI_AMBIGUOUS')
+        self.assertTrue(upi_exp.needs_review)
+
+        # User resolves as Transfer (learn_rule=False leaves no rule; clears review_reason)
+        res = learn_category_detailed(upi_exp, self.cats['Transfers'], self.user, learn_rule=False)
+        self.assertEqual(res.rule_status, 'unchanged')
+        upi_exp.refresh_from_db()
+        self.assertEqual(upi_exp.category, self.cats['Transfers'])
+        self.assertEqual(upi_exp.review_reason, '')
+        self.assertFalse(upi_exp.needs_review)
+
+
+class StreamlinedCategoryMigrationTests(TestCase):
+    """Verify 0014 lossless 25->13 remapping, collision handling, custom category preservation, and AI rule cleanup."""
+
+    def test_0014_forward_migration_is_lossless_and_collision_safe(self):
+        import importlib
+        from django.apps import apps as django_apps
+        from tracker.models import AccountGroup
+        from .models import BrandKnowledge, CategoryTemplate, KeywordKnowledge, ManualSubscription
+
+        mig = importlib.import_module('expenses.migrations.0014_expenses_overhaul')
+
+        grp = AccountGroup.objects.create(name='Migration Audit Group')
+        # Seed legacy categories alongside a pre-existing 'Eating Out' (collision test) and custom 'Pets'
+        legacy_food = ExpenseCategory.objects.create(group=grp, name='Food & Dining', kind='SPEND')
+        existing_eat = ExpenseCategory.objects.create(group=grp, name='Eating Out', kind='SPEND')
+        legacy_house = ExpenseCategory.objects.create(group=grp, name='Household & Services', kind='SPEND')
+        legacy_rent = ExpenseCategory.objects.create(group=grp, name='Rent & Housing', kind='SPEND')
+        legacy_trans = ExpenseCategory.objects.create(group=grp, name='Transport', kind='SPEND')
+        legacy_edu = ExpenseCategory.objects.create(group=grp, name='Education', kind='SPEND')
+        legacy_other = ExpenseCategory.objects.create(group=grp, name='Other', kind='SPEND')
+        legacy_inc = ExpenseCategory.objects.create(group=grp, name='Income & Refunds', kind='INCOME')
+        legacy_travel = ExpenseCategory.objects.create(group=grp, name='Travel', kind='SPEND')
+        legacy_transfers = ExpenseCategory.objects.create(group=grp, name='Transfers', kind='TRANSFER')
+        custom_pets = ExpenseCategory.objects.create(group=grp, name='Pets', kind='SPEND')
+
+        e_food = Expense.objects.create(group=grp, amount=Decimal('500'), txn_date=datetime.date(2026, 12, 1), merchant='Zomato', category=legacy_food)
+        e_eat = Expense.objects.create(group=grp, amount=Decimal('300'), txn_date=datetime.date(2026, 12, 1), merchant='Cafe', category=existing_eat)
+        e_house = Expense.objects.create(group=grp, amount=Decimal('4000'), txn_date=datetime.date(2026, 12, 1), merchant='Maid', category=legacy_house)
+        e_trans = Expense.objects.create(group=grp, amount=Decimal('200'), txn_date=datetime.date(2026, 12, 1), merchant='Uber', category=legacy_trans)
+        e_edu = Expense.objects.create(group=grp, amount=Decimal('9000'), txn_date=datetime.date(2026, 12, 1), merchant='School', category=legacy_edu)
+        e_other = Expense.objects.create(group=grp, amount=Decimal('700'), txn_date=datetime.date(2026, 12, 1), merchant='Misc', category=legacy_other)
+        e_inc = Expense.objects.create(group=grp, amount=Decimal('205'), direction='CREDIT', txn_date=datetime.date(2026, 12, 1), merchant='Amazon', category=legacy_inc)
+        e_pets = Expense.objects.create(group=grp, amount=Decimal('1100'), txn_date=datetime.date(2026, 12, 1), merchant='Vet', category=custom_pets)
+
+        msub_maid = ManualSubscription.objects.create(group=grp, name='Maid', amount=Decimal('4000'), category=legacy_house)
+        msub_rent = ManualSubscription.objects.create(group=grp, name='Maintenance', amount=Decimal('5500'), category=legacy_rent)
+
+        r_food = MerchantRule.objects.create(group=grp, merchant_key='MYCAFE', merchant_label='My Cafe', category=legacy_food, source='USER')
+        r_other = MerchantRule.objects.create(group=grp, merchant_key='MISCSTORE', merchant_label='Misc Store', category=legacy_other, source='AI')
+        r_poison_cc = MerchantRule.objects.create(group=grp, merchant_key='CLUBAXISB', merchant_label='UPI · club@axisb', category=legacy_travel, source='AI')
+        r_poison_upi = MerchantRule.objects.create(group=grp, merchant_key='9371YBL', merchant_label='UPI · 9371@ybl', category=legacy_transfers, source='AI')
+        r_user_upi = MerchantRule.objects.create(group=grp, merchant_key='MOMOKAXIS', merchant_label='UPI · mom@okaxis', category=legacy_transfers, source='USER')
+
+        # Also test stale BrandKnowledge/KeywordKnowledge rows
+        BrandKnowledge.objects.update_or_create(
+            merchant_key='IKEA', defaults={'display_name': 'IKEA', 'category_name': 'Household & Services', 'icon': 'chair', 'source': 'SEED'},
+        )
+        KeywordKnowledge.objects.update_or_create(
+            keyword='ATM', defaults={'category_name': 'Cash Withdrawal', 'icon': 'local_atm', 'sort_order': 30},
+        )
+
+        mig.migrate_categories_and_rules_forward(django_apps, None)
+
+        # Canonical 13 CategoryTemplate rows
+        self.assertEqual(CategoryTemplate.objects.count(), 13)
+        # Group has 13 canonical + 1 preserved custom 'Pets' = 14
+        grp_cat_names = set(ExpenseCategory.objects.filter(group=grp).values_list('name', flat=True))
+        self.assertEqual(len(grp_cat_names), 14)
+        self.assertIn('Pets', grp_cat_names)
+        self.assertNotIn('Food & Dining', grp_cat_names)
+        self.assertNotIn('Other', grp_cat_names)
+        self.assertNotIn('Income & Refunds', grp_cat_names)
+
+        # Every expense remapped losslessly
+        for exp_obj, expected_name in (
+            (e_food, 'Eating Out'),
+            (e_eat, 'Eating Out'),
+            (e_house, 'Househelp'),
+            (e_trans, 'Travel'),
+            (e_edu, 'Kids'),
+            (e_other, 'Shopping'),
+            (e_inc, 'Refunds'),
+            (e_pets, 'Pets'),
+        ):
+            exp_obj.refresh_from_db()
+            self.assertEqual(exp_obj.category.name, expected_name)
+
+        msub_maid.refresh_from_db()
+        msub_rent.refresh_from_db()
+        self.assertEqual(msub_maid.category.name, 'Househelp')
+        self.assertEqual(msub_rent.category.name, 'Bills & Utilities')
+
+        # Rules: USER food rule remapped, 'Other' rule deleted, poisoned AI rules deleted, USER UPI rule preserved
+        r_food.refresh_from_db()
+        self.assertEqual(r_food.category.name, 'Eating Out')
+        self.assertFalse(MerchantRule.objects.filter(pk=r_other.pk).exists())
+        self.assertFalse(MerchantRule.objects.filter(pk=r_poison_cc.pk).exists())
+        self.assertFalse(MerchantRule.objects.filter(pk=r_poison_upi.pk).exists())
+        self.assertTrue(MerchantRule.objects.filter(pk=r_user_upi.pk).exists())
+
+        # BrandKnowledge & KeywordKnowledge updated cleanly
+        self.assertEqual(BrandKnowledge.objects.get(merchant_key='IKEA').category_name, 'Shopping')
+        self.assertEqual(BrandKnowledge.objects.get(merchant_key='CLUBAXISB').category_name, 'Credit Card Payment')
+        self.assertEqual(BrandKnowledge.objects.get(merchant_key='FIRSTCRY').category_name, 'Kids')
+        self.assertFalse(KeywordKnowledge.objects.filter(keyword='ATM').exists())
+        self.assertEqual(KeywordKnowledge.objects.get(keyword='MAID').category_name, 'Househelp')
+
 
 
 

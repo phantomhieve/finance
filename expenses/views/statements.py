@@ -1,6 +1,7 @@
 """Credit card statement register, PDF upload/unlock, reconciliation, dismissal, and line resolution views."""
 from __future__ import annotations
 
+import datetime
 from decimal import Decimal
 import hashlib
 import sys
@@ -17,7 +18,7 @@ from pftracker.utils import safe_redirect
 from .. import crypto
 from ..forms import StatementUploadForm
 from ..models import CardStatement, PaymentSource, StatementLine
-from ..services import INVESTMENT_CATEGORY, ai_categorise_pending, reconcile_refunds
+from ..services import INVESTMENT_CATEGORY, ai_categorise_pending, reconcile_refunds, settle_internal_movements
 from ..statements import (
     auto_track_statement_payments,
     read_pdf as _default_read_pdf,
@@ -34,6 +35,14 @@ from ._common import (
     _require_expenses,
     _unlock_lockout_remaining,
 )
+
+
+def _statement_settle_since(statement: CardStatement) -> datetime.date:
+    fallback = timezone.localdate() - datetime.timedelta(days=45)
+    anchor = statement.period_start or statement.statement_date
+    if anchor:
+        return min(fallback, anchor - datetime.timedelta(days=10))
+    return fallback
 
 
 def _read_pdf(statement, data, password=''):
@@ -158,8 +167,10 @@ def statement_upload(request):
         if statement.status == 'PARSED':
             if statement.added_count:
                 reconcile_refunds(group)
-                ai_categorise_pending(group)
+            settle_internal_movements(group, _statement_settle_since(statement))
             auto_track_statement_payments(group)
+            if statement.added_count:
+                ai_categorise_pending(group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -192,8 +203,10 @@ def statement_unlock(request, pk):
         if statement.status == 'PARSED':
             if statement.added_count:
                 reconcile_refunds(statement.group)
-                ai_categorise_pending(statement.group)
+            settle_internal_movements(statement.group, _statement_settle_since(statement))
             auto_track_statement_payments(statement.group)
+            if statement.added_count:
+                ai_categorise_pending(statement.group)
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -245,8 +258,10 @@ def statement_reconcile(request, pk):
             if target.status == 'PARSED':
                 if target.added_count:
                     reconcile_refunds(target.group)
-                    ai_categorise_pending(target.group)
+                settle_internal_movements(target.group, _statement_settle_since(target))
                 auto_track_statement_payments(target.group)
+                if target.added_count:
+                    ai_categorise_pending(target.group)
             _statement_message(request, target)
             return redirect('expenses_statement_detail', pk=target.pk)
     if target.status != 'PARSED':
@@ -255,8 +270,10 @@ def statement_reconcile(request, pk):
     matched, added = reconcile(target)
     if added:
         reconcile_refunds(target.group)
-        ai_categorise_pending(target.group)
+    settle_internal_movements(target.group, _statement_settle_since(target))
     auto_track_statement_payments(target.group)
+    if added:
+        ai_categorise_pending(target.group)
     msg = f'Re-checked: {matched} matched, {added} newly added.'
     if target.review_count:
         msg += f' {target.review_count} lines need your confirmation.'

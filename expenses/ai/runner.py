@@ -160,11 +160,17 @@ def categorise(
             continue
 
         for r in parsed.results:
-            resolved_cat = r.category if r.category in allowed else allowed_ci.get((r.category or "").strip().lower())
+            raw_cat = (r.category or "").strip()
+            resolved_cat = raw_cat if raw_cat in allowed else allowed_ci.get(raw_cat.lower())
+            confidence = max(0.0, min(1.0, float(r.confidence)))
+            if getattr(r, "needs_review", False):
+                confidence = min(confidence, 0.45)
             if resolved_cat:
-                confidence = max(0.0, min(1.0, float(r.confidence)))
                 for member_id in rep_id_to_member_ids.get(r.id, [r.id]):
                     out[member_id] = (resolved_cat, confidence)
+            elif getattr(r, "needs_review", False) or raw_cat.lower() in ("uncategorised", "uncategorized"):
+                for member_id in rep_id_to_member_ids.get(r.id, [r.id]):
+                    out[member_id] = ("Uncategorised", min(confidence, 0.45))
 
     return out
 

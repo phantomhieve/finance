@@ -1,14 +1,17 @@
-"""Expense category definitions, automated rule resolution, and machine learning mappings."""
+"""Expense category definitions, automated rule resolution, conflict detection, and UPI ambiguity triage."""
 from __future__ import annotations
 
+import datetime
 import logging
 import re
 from collections import defaultdict
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from . import ai
@@ -20,6 +23,51 @@ if TYPE_CHECKING:
     from tracker.models import AccountGroup, User
 
 logger = logging.getLogger(__name__)
+
+# Core system/accounting categories that must not be deleted/renamed by users.
+SYSTEM_CATEGORIES: frozenset[str] = frozenset({
+    'Credit Card Payment',
+    'Transfers',
+    'Investments',
+})
+
+_GENERIC_MERCHANT_KEYS: frozenset[str] = frozenset({'', 'UNKNOWN', 'UNKNOWNMERCHANT', 'UNKNOWNPAYEE'})
+
+_CC_BILL_CREDIT_KEYWORDS = (
+    'credit card bill', 'credit card payment', 'card payment',
+    'bill payment', 'payment received', 'auto-debit', 'autopay', 'vpa club@axisb',
+)
+_REFUND_CREDIT_KEYWORDS = ('refund', 'reversal', 'cashback', 'return', 'reversed')
+
+# Fallback UPI payee detectors used if parsing.classify_upi_payee / is_cc_bill_payment is unavailable.
+_FALLBACK_CC_BILL_RE = re.compile(
+    r'\b(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
+    r'bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
+    r'cc\.\d+@axisbank|aebc\d+@sc)\b',
+    re.I,
+)
+_FALLBACK_COMMERCIAL_UPI_RE = re.compile(
+    r'(?:^|\b)(?:paytmqr|paytm\.s|bharatpe|vyapar|q\d+@(?:ybl|ibl|axl)|'
+    r'[a-z0-9._\-]+@okbiz[a-z0-9]*|gpay-\d+@okbiz|rzp|razorpay|cashfree|cf\.|'
+    r'billdesk|payu|pinelabs|pos\.|upi/p2m/)',
+    re.I,
+)
+_FALLBACK_PERSONAL_VPA_RE = re.compile(
+    r'(?:^upi\s*·\s*|\b\d{4,}@[a-z0-9._\-]+|'
+    r'@[a-z0-9._\-]*(?:ybl|ibl|axl|okhdfcbank|okaxis|okicici|oksbi|upi|'
+    r'pthdfc|ptsbi|ptaxis|ptyes|apl|airtel|jio)\b|upi/p2[pa]/)',
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class LearnResult:
+    """Outcome of a user category assignment on an Expense and its MerchantRule."""
+
+    refiled: int = 0
+    rule_status: str = 'unchanged'  # 'learned' | 'updated' | 'conflicted' | 'unchanged' | 'skipped'
+    conflict_categories: list[str] = field(default_factory=list)
+
 
 def get_default_categories() -> list[tuple[str, str, str, int]]:
     """Return default category specifications loaded from CategoryTemplate in database."""
@@ -48,7 +96,7 @@ DEFAULT_CATEGORIES = _DefaultCategoriesProxy()
 def _seeded_cache_key(group: AccountGroup) -> str:
     created = getattr(group, 'created_at', None)
     stamp = created.isoformat() if created is not None else ''
-    return f'exp_cats_seeded:{group.pk}:{stamp}'
+    return f'exp_cats_seeded_v2:{group.pk}:{stamp}'
 
 
 def ensure_default_categories(group: AccountGroup) -> None:
@@ -84,61 +132,207 @@ def categories_by_name(group: AccountGroup) -> dict[str, ExpenseCategory]:
 
 
 def _rule_for(group: AccountGroup, merchant_key: str) -> MerchantRule | None:
-    if not merchant_key:
+    if not merchant_key or merchant_key in _GENERIC_MERCHANT_KEYS:
         return None
     return MerchantRule.objects.select_related('category').filter(group=group, merchant_key=merchant_key).first()
 
 
-def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None = None) -> None:
-    """Assign a category without AI: learned rule → built-in brand/keyword → income default.
+def _is_cc_bill_payment(expense: Expense) -> bool:
+    from . import parsing
 
-    Leaves category None (source NONE) when nothing matches so the AI batch can pick it up.
+    fn = getattr(parsing, 'is_cc_bill_payment', None)
+    if callable(fn):
+        return bool(
+            fn(
+                expense.merchant_raw or '',
+                merchant=expense.merchant or '',
+                merchant_key=expense.merchant_key or '',
+                raw_hint=expense.email_subject or '',
+            )
+        )
+    combined = f'{expense.merchant or ""} {expense.merchant_raw or ""} {expense.email_subject or ""}'
+    return bool(_FALLBACK_CC_BILL_RE.search(combined))
+
+
+def _classify_upi_payee(expense: Expense) -> str:
+    """Return 'CC_BILL' | 'MERCHANT' | 'AMBIGUOUS_UPI' via parsing.classify_upi_payee (or fallback)."""
+    from . import parsing
+
+    fn = getattr(parsing, 'classify_upi_payee', None)
+    if callable(fn):
+        return fn(
+            expense.merchant_raw or '',
+            merchant=expense.merchant or '',
+            merchant_key=expense.merchant_key or '',
+            raw_hint=expense.email_subject or '',
+        )
+    combined = f'{expense.merchant or ""} {expense.merchant_raw or ""} {expense.email_subject or ""}'
+    if _FALLBACK_CC_BILL_RE.search(combined):
+        return 'CC_BILL'
+    if brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}'):
+        return 'MERCHANT'
+    if _FALLBACK_COMMERCIAL_UPI_RE.search(combined):
+        return 'MERCHANT'
+    if _FALLBACK_PERSONAL_VPA_RE.search(combined) or '@' in (expense.merchant or ''):
+        return 'AMBIGUOUS_UPI'
+    return 'MERCHANT'
+
+
+def is_ambiguous_upi_debit(
+    expense: Expense,
+    *,
+    active_rule_keys: set[str] | None = None,
+) -> bool:
+    """Return True when an unsettled UPI DEBIT is an opaque/P2P VPA that should ask 'Expense or Transfer?'."""
+    if expense.is_deleted or expense.direction != 'DEBIT' or expense.channel != 'UPI':
+        return False
+    if expense.category_id is not None or expense.category_source in ('USER', 'MATCH', 'RULE'):
+        return False
+    if expense.manual_subscription_id is not None or expense.paired_expense_id is not None:
+        return False
+
+    mkey = expense.merchant_key or ''
+    if mkey and mkey not in _GENERIC_MERCHANT_KEYS:
+        if active_rule_keys is not None:
+            if mkey in active_rule_keys:
+                return False
+        else:
+            rule = _rule_for(expense.group, mkey)
+            if rule and not rule.is_conflicted:
+                return False
+
+    if brand_category(mkey, f'{expense.merchant} {expense.merchant_raw}'):
+        return False
+
+    return _classify_upi_payee(expense) == 'AMBIGUOUS_UPI'
+
+
+def mark_ambiguous_upi_pending(
+    group: AccountGroup,
+    since_date: datetime.date | None = None,
+) -> int:
+    """Flag unsettled, uncategorised ambiguous UPI debits for 1-tap 'Expense or Transfer?' triage."""
+    qs = Expense.objects.filter(
+        group=group,
+        is_deleted=False,
+        direction='DEBIT',
+        channel='UPI',
+        category__isnull=True,
+        category_source='NONE',
+        review_reason='',
+        manual_subscription__isnull=True,
+        paired_expense__isnull=True,
+    )
+    if since_date is not None:
+        qs = qs.filter(txn_date__gte=since_date)
+    candidates = list(qs)
+    if not candidates:
+        return 0
+
+    rules = list(MerchantRule.objects.filter(group=group).values_list('merchant_key', 'is_conflicted'))
+    active_rule_keys = {k for k, conflicted in rules if not conflicted}
+    conflicted_keys = {k for k, conflicted in rules if conflicted}
+
+    now = timezone.now()
+    to_update: list[Expense] = []
+    marked_upi = 0
+    for e in candidates:
+        if e.merchant_key and e.merchant_key in conflicted_keys:
+            e.review_reason = 'RULE_CONFLICT'
+            e.updated_at = now
+            to_update.append(e)
+        elif is_ambiguous_upi_debit(e, active_rule_keys=active_rule_keys):
+            e.review_reason = 'UPI_AMBIGUOUS'
+            e.updated_at = now
+            to_update.append(e)
+            marked_upi += 1
+
+    if to_update:
+        Expense.objects.bulk_update(to_update, ['review_reason', 'updated_at'])
+    return marked_upi
+
+
+def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None = None) -> None:
+    """Assign a category without AI: learned rule → built-in brand/keyword → credit default.
+
+    - MerchantRule lookup applies to DEBIT rows so DEBIT spend rules never hijack CREDIT refunds.
+    - Conflicted rules act as a circuit breaker: stop immediately (no BrandKnowledge/Keyword fallback)
+      and set ``review_reason='RULE_CONFLICT'`` so the user is asked.
+    - Leaves category None (source NONE) when nothing matches so settlement / UPI triage / AI can handle it.
     """
     cats = cats or categories_by_name(expense.group)
-    rule = _rule_for(expense.group, expense.merchant_key)
-    if rule:
-        expense.category = rule.category
-        expense.category_source = 'RULE' if rule.source == 'USER' else 'AI'
-        expense.category_confidence = 1.0 if rule.source == 'USER' else None
-        MerchantRule.objects.filter(pk=rule.pk).update(hits=rule.hits + 1)
+
+    if expense.direction == 'DEBIT':
+        rule = _rule_for(expense.group, expense.merchant_key)
+        if rule:
+            if rule.is_conflicted:
+                expense.category = None
+                expense.category_source = 'NONE'
+                expense.category_confidence = None
+                expense.review_reason = 'RULE_CONFLICT'
+                return
+            expense.category = rule.category
+            expense.category_source = 'RULE' if rule.source == 'USER' else 'AI'
+            expense.category_confidence = 1.0 if rule.source == 'USER' else None
+            expense.review_reason = ''
+            MerchantRule.objects.filter(pk=rule.pk).update(hits=F('hits') + 1)
+            return
+
+        name = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
+        if not name and _is_cc_bill_payment(expense):
+            name = 'Credit Card Payment'
+
+        if name and name in cats:
+            expense.category = cats[name]
+            expense.category_source = 'KEYWORD'
+            expense.category_confidence = 0.7
+            expense.review_reason = ''
         return
 
-    name = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
-    if not name and expense.channel == 'ATM':
-        name = 'Cash Withdrawal'
-    if not name and expense.direction == 'CREDIT':
-        combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
-        is_refund_kw = any(kw in combined for kw in ('refund', 'reversal', 'cashback', 'return', 'reversed'))
-        if expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD' and not is_refund_kw:
-            name = 'Credit Card Payment'
-            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-                expense.merchant = 'Credit Card Bill Payment'
-        elif any(kw in combined for kw in ('credit card bill', 'card payment', 'bill payment', 'payment received', 'auto-debit', 'autopay', 'vpa club@axisb', 'cred')):
-            name = 'Credit Card Payment'
-            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-                expense.merchant = 'Credit Card Bill Payment'
+    # CREDIT direction: never apply a DEBIT spend rule; distinguish refunds vs card bill payments cleanly.
+    combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
+    is_refund_kw = any(kw in combined for kw in _REFUND_CREDIT_KEYWORDS)
+    name: str | None = None
+    if is_refund_kw:
+        name = 'Refunds'
+    elif expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD':
+        name = 'Credit Card Payment'
+        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+            expense.merchant = 'Credit Card Bill Payment'
+    elif _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS):
+        name = 'Credit Card Payment'
+        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+            expense.merchant = 'Credit Card Bill Payment'
+    else:
+        brand_hit = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
+        if brand_hit and brand_hit in cats and cats[brand_hit].kind == 'TRANSFER':
+            name = brand_hit
         else:
-            name = 'Income & Refunds'
+            name = 'Refunds'
 
     if name and name in cats:
         expense.category = cats[name]
         expense.category_source = 'KEYWORD'
         expense.category_confidence = 0.7
+        expense.review_reason = ''
 
 
 def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
-    """Collect recent user-confirmed merchant → category examples for few-shot AI categorization."""
+    """Collect recent non-conflicted user-confirmed merchant → category examples for few-shot AI."""
     examples: list[list[str]] = []
     seen_keys: set[str] = set()
+    conflicted_keys = set(
+        MerchantRule.objects.filter(group=group, is_conflicted=True).values_list('merchant_key', flat=True)
+    )
 
     rules = (
-        MerchantRule.objects.filter(group=group, source='USER')
+        MerchantRule.objects.filter(group=group, source='USER', is_conflicted=False)
         .select_related('category')
         .order_by('-updated_at')[:limit]
     )
     for r in rules:
         key = r.merchant_key or (r.merchant_label or '').strip().upper()
-        if not key or key in seen_keys:
+        if not key or key in seen_keys or key in conflicted_keys:
             continue
         seen_keys.add(key)
         examples.append([r.merchant_label or r.merchant_key, r.category.name])
@@ -148,6 +342,7 @@ def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
             Expense.objects.filter(
                 group=group,
                 is_deleted=False,
+                direction='DEBIT',
                 category_source='USER',
                 category__isnull=False,
             )
@@ -157,7 +352,7 @@ def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
         )
         for e in manual_rows:
             key = e.merchant_key or e.merchant.strip().upper()
-            if not key or key in seen_keys:
+            if not key or key in seen_keys or key in conflicted_keys:
                 continue
             seen_keys.add(key)
             examples.append([e.merchant, e.category.name])
@@ -174,7 +369,7 @@ _RECURRING_SIGNAL_RE = re.compile(
 )
 
 
-def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys: set[str]) -> dict[int, str]:
+def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys: set[str] | frozenset[str]) -> dict[int, str]:
     """Build compact recurrence hints for AI categorisation from prior months & mandate signals."""
     real_keys = {e.merchant_key for e in eligible if e.merchant_key and e.merchant_key not in generic_keys}
     history_by_key: dict[str, list[tuple[tuple[int, int], Decimal]]] = defaultdict(list)
@@ -215,23 +410,53 @@ def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys:
 
 
 def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> int:
-    """Categorise truly uncategorised expenses via AI; never overwrite manual/existing categories."""
-    eligible = [
+    """Categorise truly uncategorised expenses via AI; never overwrite manual/existing categories,
+    never blindly auto-categorise conflicted merchants or opaque/ambiguous UPI debits."""
+    raw_eligible = [
         e for e in pending
         if not e.is_deleted and e.category_id is None and e.category_source == 'NONE'
     ]
+    if not raw_eligible:
+        return 0
+
+    rules_meta = list(MerchantRule.objects.filter(group=group).values_list('merchant_key', 'is_conflicted'))
+    conflicted_keys = {k for k, is_conf in rules_meta if is_conf}
+    active_rule_keys = {k for k, is_conf in rules_meta if not is_conf}
+
+    now = timezone.now()
+    triage_updates: list[Expense] = []
+    eligible: list[Expense] = []
+
+    for e in raw_eligible:
+        if e.direction == 'DEBIT' and e.merchant_key and e.merchant_key in conflicted_keys:
+            if e.review_reason != 'RULE_CONFLICT':
+                e.review_reason = 'RULE_CONFLICT'
+                e.updated_at = now
+                triage_updates.append(e)
+            continue
+        if e.review_reason == 'UPI_AMBIGUOUS':
+            continue
+        if is_ambiguous_upi_debit(e, active_rule_keys=active_rule_keys):
+            e.review_reason = 'UPI_AMBIGUOUS'
+            e.updated_at = now
+            triage_updates.append(e)
+            continue
+        eligible.append(e)
+
+    if triage_updates:
+        Expense.objects.bulk_update(triage_updates, ['review_reason', 'updated_at'])
+
     if not eligible or not ai.ai_available():
         return 0
 
     cats = categories_by_name(group)
     examples = _user_examples(group)
-    _GENERIC_KEYS = {'UNKNOWN', 'UNKNOWNMERCHANT'}
-    recurrence_hints = _recurring_hints(group, eligible, _GENERIC_KEYS)
+    recurrence_hints = _recurring_hints(group, eligible, _GENERIC_MERCHANT_KEYS)
     by_key: dict[tuple[str, str], list[Expense]] = {}
     items: list[dict[str, Any]] = []
 
     for e in eligible:
-        has_real_key = bool(e.merchant_key and e.merchant_key not in _GENERIC_KEYS)
+        has_real_key = bool(e.merchant_key and e.merchant_key not in _GENERIC_MERCHANT_KEYS)
         bucket_key = (e.merchant_key, e.direction) if has_real_key else (f'#{e.pk}', e.direction)
         if bucket_key in by_key:
             by_key[bucket_key].append(e)
@@ -253,19 +478,53 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
     eligible_by_id = {e.pk: e for e in eligible}
     now = timezone.now()
     updated = 0
+
     for item in items:
         answer = answers.get(item['id'])
         if not answer:
             continue
-        name, confidence = answer
-        if name not in cats:
-            continue
+        if len(answer) >= 3:
+            name, confidence, ai_needs_review = answer[0], float(answer[1]), bool(answer[2])
+        else:
+            name, confidence = answer[0], float(answer[1])
+            ai_needs_review = False
+
         lead = eligible_by_id[item['id']]
-        has_real_key = bool(lead.merchant_key and lead.merchant_key not in _GENERIC_KEYS)
+        has_real_key = bool(lead.merchant_key and lead.merchant_key not in _GENERIC_MERCHANT_KEYS)
         bucket_key = (lead.merchant_key, lead.direction) if has_real_key else (f'#{lead.pk}', lead.direction)
         group_rows = by_key[bucket_key]
-        target_cat = cats[name]
         row_pks = [e.pk for e in group_rows]
+
+        # Never silently assign Transfers or low-confidence guesses on unpaired UPI debits: ask the user instead!
+        if lead.direction == 'DEBIT' and lead.channel == 'UPI' and (
+            name in ('Transfers', 'Uncategorised', 'Uncategorized', '')
+            or ai_needs_review
+            or confidence < 0.65
+        ):
+            Expense.objects.filter(
+                pk__in=row_pks,
+                is_deleted=False,
+                category__isnull=True,
+                category_source='NONE',
+            ).update(review_reason='UPI_AMBIGUOUS', updated_at=now)
+            for e in group_rows:
+                e.review_reason = 'UPI_AMBIGUOUS'
+            continue
+
+        if name not in cats:
+            if ai_needs_review or name in ('Uncategorised', 'Uncategorized'):
+                Expense.objects.filter(
+                    pk__in=row_pks,
+                    is_deleted=False,
+                    category__isnull=True,
+                    category_source='NONE',
+                ).update(review_reason='LOW_CONFIDENCE', updated_at=now)
+                for e in group_rows:
+                    e.review_reason = 'LOW_CONFIDENCE'
+            continue
+
+        target_cat = cats[name]
+        row_review_reason = 'LOW_CONFIDENCE' if (ai_needs_review or confidence < 0.55) else ''
         changed = Expense.objects.filter(
             pk__in=row_pks,
             is_deleted=False,
@@ -275,6 +534,7 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             category=target_cat,
             category_source='AI',
             category_confidence=confidence,
+            review_reason=row_review_reason,
             updated_at=now,
         )
         if changed:
@@ -282,13 +542,23 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
                 e.category = target_cat
                 e.category_source = 'AI'
                 e.category_confidence = confidence
+                e.review_reason = row_review_reason
             updated += changed
 
-        if has_real_key and confidence >= 0.6:
+        # Only cache high-confidence AI rules for DEBIT SPEND categories on non-conflicted real merchants.
+        if (
+            has_real_key
+            and lead.direction == 'DEBIT'
+            and target_cat.kind == 'SPEND'
+            and confidence >= 0.75
+            and not ai_needs_review
+            and lead.merchant_key not in conflicted_keys
+        ):
             has_conflicting_user_choice = (
                 Expense.objects.filter(
                     group=group,
                     is_deleted=False,
+                    direction='DEBIT',
                     merchant_key=lead.merchant_key,
                     category_source='USER',
                 )
@@ -305,62 +575,221 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
 
 
 def ai_categorise_pending(group: AccountGroup, limit: int = 200) -> int:
-    """Ask Gemini to categorise uncategorised rows; cache confident answers as AI rules."""
+    """Ask Gemini to categorise uncategorised rows; cache confident SPEND answers as AI rules."""
     pending = list(
-        Expense.objects.filter(group=group, is_deleted=False, category__isnull=True, category_source='NONE')
+        Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            category__isnull=True,
+            category_source='NONE',
+            review_reason='',
+        )
         .order_by('-txn_date')[:limit]
     )
     return categorise_expenses_with_ai(group, pending)
 
 
 @transaction.atomic
-def learn_category(expense: Expense, category: ExpenseCategory, user: User, apply_to_similar: bool = False) -> int:
-    """User picked a category: remember it for this merchant and re-file past non-user rows."""
+def learn_category_detailed(
+    expense: Expense,
+    category: ExpenseCategory,
+    user: User | None,
+    apply_to_similar: bool = False,
+    learn_rule: bool = True,
+) -> LearnResult:
+    """Apply a user's category choice and update the household MerchantRule state machine.
+
+    Rules:
+    - Always clears ``expense.review_reason`` and marks ``category_source='USER'``.
+    - Scopes MerchantRule creation/conflict tracking to ``DEBIT`` rows with non-INCOME categories
+      so refunds never corrupt debit merchant rules.
+    - 1st user override (no rule or AI rule, no conflicting user history): creates/promotes an active
+      ``USER`` rule so category A wins over AI & BrandKnowledge/KeywordKnowledge on future transactions.
+    - Re-editing the *same* transaction (``rule.last_expense_id == expense.pk`` with no other conflicting
+      USER-categorised debit): updates the active rule cleanly without false conflict.
+    - 2nd user override on a *different* transaction to ``B != A`` (when ``apply_to_similar=False``):
+      marks the rule ``is_conflicted=True`` and records ``conflict_categories``, disabling blind
+      auto-categorisation so future transactions ask the user.
+    - Explicit ``apply_to_similar=True`` resets conflict state and re-files past non-USER/MATCH rows.
+    """
     hides_investments = bool(user and not getattr(user, 'can_view_portfolio', False))
     if hides_investments and category.name == INVESTMENT_CATEGORY:
-        return 0
+        return LearnResult(refiled=0, rule_status='skipped')
     if hides_investments and expense.category_id and expense.category.name == INVESTMENT_CATEGORY:
-        return 0
+        return LearnResult(refiled=0, rule_status='skipped')
 
     expense.category = category
     expense.category_source = 'USER'
     expense.category_confidence = 1.0
-    expense.save(update_fields=['category', 'category_source', 'category_confidence', 'updated_at'])
-    if not expense.merchant_key:
-        return 0
+    expense.review_reason = ''
+    expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
 
-    if not apply_to_similar:
-        stale_ai_rules = MerchantRule.objects.filter(
+    if not learn_rule:
+        return LearnResult(refiled=0, rule_status='unchanged')
+
+    mkey = expense.merchant_key or ''
+    if not mkey or mkey in _GENERIC_MERCHANT_KEYS:
+        return LearnResult(refiled=0, rule_status='unchanged')
+
+    # Never let CREDIT refunds / INCOME entries create or conflict DEBIT merchant rules.
+    if expense.direction != 'DEBIT' or category.kind == 'INCOME':
+        return LearnResult(refiled=0, rule_status='unchanged')
+
+    existing_rule = (
+        MerchantRule.objects.filter(group=expense.group, merchant_key=mkey)
+        .select_related('category')
+        .first()
+    )
+    if hides_investments and existing_rule and (
+        existing_rule.category.name == INVESTMENT_CATEGORY
+        or INVESTMENT_CATEGORY in (existing_rule.conflict_categories or [])
+    ):
+        return LearnResult(refiled=0, rule_status='skipped')
+
+    label = (expense.merchant or mkey)[:120]
+
+    # Explicit retroactive override ("Also re-file past transactions"): resets any conflict state.
+    if apply_to_similar:
+        was_existing = existing_rule is not None and existing_rule.source == 'USER' and not existing_rule.is_conflicted
+        MerchantRule.objects.update_or_create(
             group=expense.group,
-            merchant_key=expense.merchant_key,
-            source='AI',
-        ).exclude(category=category)
-        if hides_investments:
-            stale_ai_rules = stale_ai_rules.exclude(category__name=INVESTMENT_CATEGORY)
-        stale_ai_rules.delete()
-        return 0
+            merchant_key=mkey,
+            defaults={
+                'category': category,
+                'source': 'USER',
+                'is_conflicted': False,
+                'conflict_categories': [],
+                'last_expense': expense,
+                'created_by': user,
+                'merchant_label': label,
+            },
+        )
+        similar_qs = (
+            Expense.objects.filter(
+                group=expense.group,
+                is_deleted=False,
+                direction='DEBIT',
+                merchant_key=mkey,
+            )
+            .exclude(pk=expense.pk)
+            .exclude(category_source__in=('USER', 'MATCH'))
+        )
+        if hides_investments or category.name != INVESTMENT_CATEGORY:
+            similar_qs = similar_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        refiled = similar_qs.update(
+            category=category,
+            category_source='RULE',
+            category_confidence=1.0,
+            review_reason='',
+            updated_at=timezone.now(),
+        )
+        status = 'updated' if was_existing else 'learned'
+        return LearnResult(refiled=refiled, rule_status=status)
 
-    existing_rule = MerchantRule.objects.filter(
-        group=expense.group, merchant_key=expense.merchant_key,
-    ).select_related('category').first()
-    if hides_investments and existing_rule and existing_rule.category.name == INVESTMENT_CATEGORY:
-        return 0
-
-    MerchantRule.objects.update_or_create(
-        group=expense.group,
-        merchant_key=expense.merchant_key,
-        defaults={
-            'category': category,
-            'source': 'USER',
-            'created_by': user,
-            'merchant_label': expense.merchant or expense.merchant_key,
-        },
-    )
-    similar_qs = (
-        Expense.objects.filter(group=expense.group, merchant_key=expense.merchant_key)
+    # Normal single-transaction user override (apply_to_similar=False): never mutates past expenses.
+    other_user_qs = (
+        Expense.objects.filter(
+            group=expense.group,
+            is_deleted=False,
+            direction='DEBIT',
+            merchant_key=mkey,
+            category_source='USER',
+            category__isnull=False,
+        )
         .exclude(pk=expense.pk)
-        .exclude(category_source__in=('USER', 'MATCH'))
+        .exclude(category=category)
     )
-    if hides_investments or category.name != INVESTMENT_CATEGORY:
-        similar_qs = similar_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    return similar_qs.update(category=category, category_source='RULE', category_confidence=1.0)
+    if hides_investments:
+        other_user_qs = other_user_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    other_user_cats = sorted(set(other_user_qs.values_list('category__name', flat=True)))
+
+    if existing_rule is None or existing_rule.source == 'AI':
+        if other_user_cats:
+            conflicts = sorted(set(other_user_cats) | {category.name})[:6]
+            MerchantRule.objects.update_or_create(
+                group=expense.group,
+                merchant_key=mkey,
+                defaults={
+                    'category': category,
+                    'source': 'USER',
+                    'is_conflicted': True,
+                    'conflict_categories': conflicts,
+                    'last_expense': expense,
+                    'created_by': user,
+                    'merchant_label': label,
+                },
+            )
+            return LearnResult(refiled=0, rule_status='conflicted', conflict_categories=conflicts)
+
+        MerchantRule.objects.update_or_create(
+            group=expense.group,
+            merchant_key=mkey,
+            defaults={
+                'category': category,
+                'source': 'USER',
+                'is_conflicted': False,
+                'conflict_categories': [],
+                'last_expense': expense,
+                'created_by': user,
+                'merchant_label': label,
+            },
+        )
+        return LearnResult(refiled=0, rule_status='learned')
+
+    # Existing USER rule:
+    if existing_rule.is_conflicted:
+        merged = sorted(set(existing_rule.conflict_categories or []) | {existing_rule.category.name, category.name} | set(other_user_cats))[:6]
+        existing_rule.category = category
+        existing_rule.conflict_categories = merged
+        existing_rule.last_expense = expense
+        existing_rule.merchant_label = label
+        existing_rule.save(update_fields=['category', 'conflict_categories', 'last_expense', 'merchant_label', 'updated_at'])
+        return LearnResult(refiled=0, rule_status='conflicted', conflict_categories=merged)
+
+    if existing_rule.category_id == category.pk:
+        existing_rule.last_expense = expense
+        existing_rule.merchant_label = label
+        existing_rule.save(update_fields=['last_expense', 'merchant_label', 'updated_at'])
+        return LearnResult(refiled=0, rule_status='unchanged')
+
+    # Existing active USER rule disagrees with new category (B != A):
+    # If the user is simply correcting the SAME transaction before any other USER txn disagreed, update cleanly.
+    if existing_rule.last_expense_id == expense.pk and not other_user_cats:
+        existing_rule.category = category
+        existing_rule.merchant_label = label
+        existing_rule.created_by = user
+        existing_rule.save(update_fields=['category', 'merchant_label', 'created_by', 'updated_at'])
+        return LearnResult(refiled=0, rule_status='updated')
+
+    # Different transaction categorized as B != A -> proven multi-category merchant: disable auto-rule!
+    conflicts = sorted(
+        set(existing_rule.conflict_categories or [])
+        | {existing_rule.category.name, category.name}
+        | set(other_user_cats)
+    )[:6]
+    existing_rule.category = category
+    existing_rule.is_conflicted = True
+    existing_rule.conflict_categories = conflicts
+    existing_rule.last_expense = expense
+    existing_rule.merchant_label = label
+    existing_rule.save(
+        update_fields=['category', 'is_conflicted', 'conflict_categories', 'last_expense', 'merchant_label', 'updated_at']
+    )
+    return LearnResult(refiled=0, rule_status='conflicted', conflict_categories=conflicts)
+
+
+def learn_category(
+    expense: Expense,
+    category: ExpenseCategory,
+    user: User | None,
+    apply_to_similar: bool = False,
+    learn_rule: bool = True,
+) -> int:
+    """Backwards-compatible wrapper returning the number of past transactions re-filed."""
+    return learn_category_detailed(
+        expense,
+        category,
+        user,
+        apply_to_similar=apply_to_similar,
+        learn_rule=learn_rule,
+    ).refiled

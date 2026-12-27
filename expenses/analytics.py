@@ -20,11 +20,18 @@ if TYPE_CHECKING:
 
 ZERO = Decimal('0')
 RISER_FLOOR = Decimal('500')
-# Fixed monthly costs are left out of "day-to-day" figures so rent doesn't drown everything else.
-FIXED_CATEGORIES = ('Rent & Housing', 'EMI & Loans', 'Insurance')
+# Fixed monthly costs are left out of "day-to-day" figures so bills/subscriptions/househelp/EMIs don't distort daily burn.
+FIXED_CATEGORIES = ('Bills & Utilities', 'Subscriptions', 'Househelp')
 # Investment debits reveal the portfolio, so they are only shown to people who can see it.
 INVESTMENT_CATEGORY = 'Investments'
 STACK_CATEGORIES = 5
+
+_CARD_ISSUER_MERCHANTS = (
+    'Credit Card Bill Payment', 'Unknown merchant', 'Unknown',
+    'HDFC Bank', 'ICICI Bank', 'SBI Card', 'SBI', 'Axis Bank', 'Kotak Bank',
+    'American Express', 'IDFC First Bank', 'IndusInd Bank', 'Yes Bank',
+    'AU Bank', 'RBL Bank', 'HSBC', 'Standard Chartered', 'OneCard', 'BOB Card', 'Federal Bank',
+)
 
 
 def spend_q() -> Q:
@@ -36,9 +43,12 @@ def credit_refunds_q() -> Q:
     """Filter Q for incoming CREDIT transactions that qualify as refunds (excludes transfers and card bill payments)."""
     return (
         Q(direction='CREDIT')
+        & Q(paired_expense__isnull=True)
         & ~Q(category__kind='TRANSFER')
         & ~Q(category__name__in=('Credit Card Payment', 'Transfers'))
-        & ~Q(payment_source__kind='CREDIT_CARD', merchant__in=('Credit Card Bill Payment', 'Unknown merchant', 'Unknown'))
+        & ~Q(payment_source__kind='CREDIT_CARD', merchant__in=_CARD_ISSUER_MERCHANTS)
+        & ~Q(payment_source__kind='CREDIT_CARD', merchant_raw__icontains='credit card payment')
+        & ~Q(payment_source__kind='CREDIT_CARD', email_subject__icontains='payment received')
     )
 
 
@@ -277,12 +287,12 @@ def _period_summary(
         .order_by('-total')[:8]
     )
     risers = [c for c in categories if c['delta'] >= RISER_FLOOR]
-    flexible = spend_qs.exclude(category__name__in=FIXED_CATEGORIES)
+    flexible = spend_qs.exclude(category__name__in=FIXED_CATEGORIES).exclude(is_emi=True)
     frequent = (flexible.exclude(merchant='').values('merchant').annotate(total=Sum('amount'), count=Count('id'))
                 .filter(count__gte=2).order_by('-count', '-total').first())
 
     flexible_q = (
-        Q(currency='INR', direction='DEBIT')
+        Q(currency='INR', direction='DEBIT', is_emi=False)
         & (Q(category__isnull=True) | (Q(category__kind='SPEND') & ~Q(category__name__in=FIXED_CATEGORIES)))
     )
     summary_aggs = month_all.aggregate(
@@ -1005,7 +1015,7 @@ def fy_summary(
         stack.append({'label': 'Everything else', 'hue': None, 'values': rest})
 
     # Annual highlight insights (day-to-day burn, biggest buy, most visited, top riser)
-    flexible = qs.exclude(category__name__in=FIXED_CATEGORIES)
+    flexible = qs.exclude(category__name__in=FIXED_CATEGORIES).exclude(is_emi=True)
     elapsed_days = max(1, (min(end, today) - start).days + 1) if today >= start else 1
     per_day = (_sum(flexible) / Decimal(str(elapsed_days))) if total > ZERO else ZERO
     biggest = (

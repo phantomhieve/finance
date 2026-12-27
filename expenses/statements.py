@@ -845,23 +845,51 @@ def resolve_line(line, action):
 
 
 _PAYMENT_DESC = re.compile(
-    r'\b(payment\s+received|thank\s+you(?:\s+for\s+the\s+payment)?|bbps\s+payment|'
-    r'autopay|auto\s+debit|autodebit|neft\s+payment|imps\s+payment|upi\s+payment|'
+    r'\b(payment\s+received|thank\s+you(?:\s+for\s+the\s+payment)?|bbps\s+(?:cc\s+)?(?:payment|cr|credit|transfer)|bbps|'
+    r'(?:cc|credit\s+card|card\s+bill|hdfc|icici|sbi|axis|kotak|amex|idfc|rbl|au|hsbc)\s+(?:autopay|auto[\s-]?debit|autodebit|standing\s+instruction)|'
+    r'(?:autopay|auto[\s-]?debit|autodebit|standing\s+instruction)\s+(?:payment|cr|credit|received|thank\s+you|bill|cc|card)|'
+    r'neft\s+payment|imps\s+payment|upi\s+payment|'
+    r'inb\s+payment|ib\s+payment|online\s+payment|instant\s+pay(?:ment)?|mobile\s+banking\s+payment|'
+    r'infinity\s+payment|tele\s+transfer\s+cr|(?:imps|neft|upi)\s+cr|'
     r'net\s?banking\s+payment|cheque\s+payment|chq\s+payment|billdesk|cred\s+payment|'
-    r'bppy\s+(?:cc\s+)?payment|bppy|billpay|upicc-\d{2}-\d{2}-\d{4}|cc\s+payment|'
-    r'credit\s+card\s+payment|cred\s+club|standing\s+instruction)\b|'
+    r'cred\.club|club@axisb|dreamplug|cheq(?:\s+payment|\s+digital|@)|'
+    r'paytm\s+(?:cc\s+)?payment|amazon\s+pay\s+(?:cc\s+)?payment|bharatpe\s+(?:cc\s+)?payment|'
+    r'bppy\s+(?:cc\s+)?payment|bppy|billpay|upicc-\d{2}-\d{2}-\d{4}|cc\s+payment|cc\s+pmt|'
+    r'credit\s+card\s+(?:bill\s+)?pay(?:ment)?|cred\s+club)\b|'
+    r'^(?:autopay|auto[\s-]?debit|autodebit|standing\s+instruction)(?:\s+(?:payment|cr|credit|received|thank\s+you|ref|#|\d).*)?$|'
     r'payment\s*-\s*|'
     r'payment\s+ref|'
     r'cr\s*-\s*payment',
     re.I,
 )
+_EXPLICIT_PAYMENT_DESC = re.compile(
+    r'\b(?:payment\s+received|thank\s+you(?:\s+for\s+the\s+payment)?|bppy|upicc|bbps|'
+    r'cc\s+(?:payment|pmt)|credit\s+card\s+(?:bill\s+)?pay|cred(?:\s+club|\s+payment|\.club@)|'
+    r'cheq(?:\s+payment|\s+digital|@)|dreamplug|infinity\s+payment|billdesk)\b',
+    re.I,
+)
+_NON_PAYMENT_CREDIT_GUARD = re.compile(
+    r'\b(?:refund|reversal|reversed|chargeback|cashback|reward|credit\s+adj'
+    r'|late\s+payment|fee|charges?|surcharge|igst|cgst|sgst|gst|penalty)\b',
+    re.I,
+)
 
 
 def _is_payment(description):
-    d = description.lower()
-    if 'refund' in d or 'reversal' in d or 'chargeback' in d or 'cashback' in d or 'reward' in d or 'credit adj' in d:
+    from .parsing import brand_category
+
+    d = (description or '').strip()
+    d_l = d.lower()
+    if _NON_PAYMENT_CREDIT_GUARD.search(d_l):
         return False
-    return bool(_PAYMENT_DESC.search(d))
+    if not _PAYMENT_DESC.search(d_l):
+        return False
+    if not _EXPLICIT_PAYMENT_DESC.search(d_l):
+        _, desc_key = normalize_merchant(d)
+        bcat = brand_category(desc_key, d)
+        if bcat and bcat not in ('Credit Card Payment', 'Transfers'):
+            return False
+    return True
 
 
 def ingest_statement_email(group, account, message_id, sender, subject, body, pdfs, fetch_pdf):
@@ -961,7 +989,13 @@ def auto_track_statement_payments(group, since_days=60):
     Handles:
     - Full payments: automatically marks statement as paid (is_paid=True).
     - Multi-part / partial payments: tracks paid_amount and remaining due.
+    - Excludes merchant refunds on the card from payment totals.
+    - Heals twin bank/UPI debits across both exact and CC cashback/reward deltas, persisting ``paired_expense``.
+    - Preserves ``record_card_payment`` tracking when no ``Expense`` credit rows exist yet.
     """
+    from .ingestion import CC_FEE_MAX, SETTLE_WINDOW_DAYS, cc_cashback_cap, is_card_refund_credit
+    from .parsing import brand_category, is_cc_bill_payment
+
     cutoff = datetime.date.today() - datetime.timedelta(days=since_days)
     statements = list(
         CardStatement.objects.defer('pdf_blob').filter(
@@ -992,8 +1026,8 @@ def auto_track_statement_payments(group, since_days=60):
         )
         end_date = max(today_date, (st.due_date + datetime.timedelta(days=45)) if st.due_date else today_date)
 
-        # Look for credit transactions on this credit card (payment receipts)
-        card_credits = list(
+        # Look for credit transactions on this credit card (excluding merchant refunds)
+        raw_card_credits = list(
             Expense.objects.filter(
                 group=group,
                 payment_source_id__in=family_ids,
@@ -1001,42 +1035,100 @@ def auto_track_statement_payments(group, since_days=60):
                 txn_date__gte=start_date,
                 txn_date__lte=end_date,
                 is_deleted=False,
-            ).exclude(refund_of__isnull=False).select_related('category')
+            ).exclude(refund_of__isnull=False).select_related('category', 'payment_source', 'paired_expense')
         )
+        card_credits = [c for c in raw_card_credits if not is_card_refund_credit(c)]
+
+        already_paired_debit_ids = {
+            c.paired_expense_id for c in card_credits if c.paired_expense_id and not c.paired_expense.is_deleted
+        }
 
         for c in card_credits:
             updates_c = []
             if not c.merchant or c.merchant in ('Unknown merchant', 'Unknown'):
                 c.merchant = 'Credit Card Bill Payment'
                 updates_c.append('merchant')
-            if c.category and c.category.name == 'Transfers' and c.category_source != 'USER' and cc_payment_cat:
+            if (
+                cc_payment_cat
+                and c.category_source != 'USER'
+                and (c.category is None or c.category.name == 'Transfers')
+            ):
                 c.category = cc_payment_cat
                 updates_c.append('category')
+
+            # Heal already-paired debit if needed, or find & link twin debit (exact or CC cashback delta)
+            twin_debit = c.paired_expense if (c.paired_expense_id and not c.paired_expense.is_deleted) else None
+            if twin_debit is None:
+                debit_pool = list(
+                    Expense.objects.filter(
+                        group=group,
+                        direction='DEBIT',
+                        currency=c.currency,
+                        txn_date__gte=c.txn_date - datetime.timedelta(days=SETTLE_WINDOW_DAYS),
+                        txn_date__lte=c.txn_date + datetime.timedelta(days=SETTLE_WINDOW_DAYS),
+                        is_deleted=False,
+                    )
+                    .exclude(payment_source__kind='CREDIT_CARD')
+                    .exclude(pk__in=already_paired_debit_ids)
+                    .select_related('category', 'payment_source')
+                )
+                scored_twins = []
+                for d in debit_pool:
+                    if d.category_source == 'USER' and d.category_id and d.category.kind != 'TRANSFER':
+                        continue
+                    strong_cc = (
+                        is_cc_bill_payment(d.merchant_raw, d.merchant, d.merchant_key, d.email_subject)
+                        or (bool(d.category_id) and d.category.name == 'Credit Card Payment')
+                    )
+                    bcat = brand_category(d.merchant_key, f'{d.merchant} {d.merchant_raw}')
+                    is_retail = bool(bcat and bcat not in ('Credit Card Payment', 'Transfers')) and not strong_cc
+                    gap = abs((d.txn_date - c.txn_date).days)
+                    diff = c.amount - d.amount
+                    if abs(diff) <= Decimal('1.00'):
+                        if is_retail and not (d.category_id is None or d.category.kind == 'TRANSFER'):
+                            continue
+                        scored_twins.append((0 if strong_cc else 1, abs(diff), gap, d.pk, d))
+                    elif diff > Decimal('0.00'):
+                        if is_retail:
+                            continue
+                        cap = cc_cashback_cap(c.amount) if strong_cc else min(
+                            Decimal('250.00'), (c.amount * Decimal('0.03')).quantize(Decimal('0.01'))
+                        )
+                        min_ratio = Decimal('0.80') if strong_cc else Decimal('0.90')
+                        if (strong_cc or gap <= 2) and diff <= cap and d.amount >= c.amount * min_ratio:
+                            scored_twins.append((2 if strong_cc else 3, diff, gap, d.pk, d))
+                    elif strong_cc and Decimal('0.00') < (-diff) <= CC_FEE_MAX:
+                        scored_twins.append((2, -diff, gap, d.pk, d))
+                if scored_twins:
+                    scored_twins.sort(key=lambda item: item[:4])
+                    twin_debit = scored_twins[0][4]
+                    c.paired_expense = twin_debit
+                    updates_c.append('paired_expense')
+                    already_paired_debit_ids.add(twin_debit.pk)
+
             if updates_c:
                 c.save(update_fields=updates_c)
 
-            # Heal twin debit if filed under Transfers or uncategorised (never override USER choice)
-            twin_debit = (
-                Expense.objects.filter(
-                    group=group,
-                    direction='DEBIT',
-                    amount=c.amount,
-                    txn_date__gte=c.txn_date - datetime.timedelta(days=4),
-                    txn_date__lte=c.txn_date + datetime.timedelta(days=4),
-                    is_deleted=False,
-                )
-                .exclude(category_source='USER')
-                .filter(Q(category__name='Transfers') | Q(category__isnull=True))
-                .select_related('category')
-                .first()
-            )
             if twin_debit and cc_payment_cat:
-                twin_debit.category = cc_payment_cat
-                twin_debit.save(update_fields=['category'])
+                d_updates = []
+                if twin_debit.category_source != 'USER' and twin_debit.category_id != cc_payment_cat.pk:
+                    twin_debit.category = cc_payment_cat
+                    twin_debit.category_source = 'MATCH'
+                    twin_debit.category_confidence = 1.0
+                    d_updates.extend(['category', 'category_source', 'category_confidence'])
+                if twin_debit.review_reason:
+                    twin_debit.review_reason = ''
+                    d_updates.append('review_reason')
+                if twin_debit.is_flagged and not twin_debit.flag_reviewed:
+                    twin_debit.is_flagged = False
+                    twin_debit.flag_reasons = []
+                    d_updates.extend(['is_flagged', 'flag_reasons'])
+                if d_updates:
+                    twin_debit.save(update_fields=d_updates)
 
         total_paid = sum((c.amount for c in card_credits), Decimal('0.00'))
 
-        # Also check for debits explicitly referencing this card's last4 under Credit Card Payment
+        # Also count unpaired debits explicitly referencing this card's last4 under Credit Card Payment / Transfers
         if card.last4:
             debit_payments = list(
                 Expense.objects.filter(
@@ -1047,12 +1139,17 @@ def auto_track_statement_payments(group, since_days=60):
                     txn_date__gte=start_date,
                     txn_date__lte=end_date,
                     is_deleted=False,
-                )
+                ).exclude(pk__in=already_paired_debit_ids)
             )
             for d in debit_payments:
-                if not any(abs(c.amount - d.amount) <= Decimal('1.00') for c in card_credits):
+                if not any(
+                    abs(c.amount - d.amount) <= Decimal('1.00')
+                    or (Decimal('0.00') < (c.amount - d.amount) <= cc_cashback_cap(c.amount))
+                    for c in card_credits
+                ):
                     total_paid += d.amount
 
+        # Preserve record_card_payment() values when no Expense payment rows exist yet.
         if total_paid > Decimal('0.00'):
             target_paid = total_paid >= (st.total_due - Decimal('1.00'))
             latest_date = max((c.txn_date for c in card_credits), default=None)

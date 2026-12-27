@@ -241,6 +241,12 @@ class Expense(models.Model):
         ('CASH', 'Cash'),
         ('OTHER', 'Other'),
     )
+    REVIEW_REASON_CHOICES = (
+        ('', 'None'),
+        ('UPI_AMBIGUOUS', 'Expense or Transfer?'),
+        ('RULE_CONFLICT', 'Multiple categories'),
+        ('LOW_CONFIDENCE', 'Uncertain category'),
+    )
 
     group = models.ForeignKey('tracker.AccountGroup', on_delete=models.CASCADE, related_name='expenses')
     amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -283,6 +289,16 @@ class Expense(models.Model):
     refund_date = models.DateField(null=True, blank=True)
     refund_of = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='refund_entries')
 
+    # Dual-leg transfer / CC payment pairing (set on Leg 2 CREDIT pointing to Leg 1 DEBIT)
+    paired_expense = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='paired_from',
+    )
+
+    # Categorisation / UPI triage prompt (kept separate from fraud/anomaly flags)
+    review_reason = models.CharField(
+        max_length=24, choices=REVIEW_REASON_CHOICES, blank=True, default='',
+    )
+
     # Credit Card EMI Tracking
     is_emi = models.BooleanField(default=False, db_index=True)
     emi_reference = models.CharField(max_length=64, blank=True)
@@ -308,6 +324,7 @@ class Expense(models.Model):
             models.Index(fields=['group', 'is_deleted', 'txn_date'], name='exp_grp_del_date_idx'),
             models.Index(fields=['group', 'is_deleted', 'direction', 'txn_date'], name='exp_grp_del_dir_date_idx'),
             models.Index(fields=['group', 'is_deleted', 'is_flagged'], name='exp_grp_del_flag_idx'),
+            models.Index(fields=['group', 'is_deleted', 'review_reason'], name='exp_grp_del_rev_idx'),
             models.Index(fields=['group', 'is_emi', 'emi_reference'], name='exp_grp_emi_ref_idx'),
         ]
         constraints = [
@@ -343,8 +360,16 @@ class Expense(models.Model):
         return self.category is None or self.category.kind == 'SPEND'
 
     @property
+    def needs_triage(self):
+        return bool(self.review_reason)
+
+    @property
+    def is_upi_ambiguous(self):
+        return self.review_reason == 'UPI_AMBIGUOUS'
+
+    @property
     def needs_review(self):
-        return self.is_flagged and not self.flag_reviewed
+        return (self.is_flagged and not self.flag_reviewed) or bool(self.review_reason)
 
     @property
     def icon(self):
@@ -405,6 +430,11 @@ class MerchantRule(models.Model):
     merchant_label = models.CharField(max_length=120, blank=True)
     category = models.ForeignKey(ExpenseCategory, on_delete=models.CASCADE, related_name='rules')
     source = models.CharField(max_length=4, choices=SOURCE_CHOICES, default='USER')
+    is_conflicted = models.BooleanField(default=False)
+    conflict_categories = models.JSONField(default=list, blank=True)
+    last_expense = models.ForeignKey(
+        'expenses.Expense', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
     hits = models.PositiveIntegerField(default=0)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     updated_at = models.DateTimeField(auto_now=True)

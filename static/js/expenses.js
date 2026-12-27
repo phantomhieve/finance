@@ -10,6 +10,7 @@ var Expenses = (function () {
   var quickCategories = readJson('expense-categories-data') || [];
   var current = null;
   var quickCatTargetId = null;
+  var quickCatMode = 'normal';
   var selectMode = false;
   var lastCheckedIndex = -1;
   var _toastTimer = null;
@@ -20,23 +21,26 @@ var Expenses = (function () {
     return input ? input.value : '';
   }
 
-  function showToast(msg, isError) {
+  function showToast(msg, level) {
     var el = $('expLiveToast');
     var txt = $('expLiveToastText');
     var icon = $('expLiveToastIcon');
     if (!el || !txt) return;
+    var isError = level === true || level === 'error';
+    var isWarn = level === 'warning';
     txt.textContent = msg;
     if (icon) {
-      icon.textContent = isError ? 'error' : 'check_circle';
-      icon.className = 'material-symbols-outlined text-base shrink-0 ' + (isError ? 'text-error' : 'text-emerald-400');
+      icon.textContent = isError ? 'error' : (isWarn ? 'warning' : 'check_circle');
+      icon.className = 'material-symbols-outlined text-base shrink-0 ' + (isError ? 'text-error' : (isWarn ? 'text-amber-400' : 'text-emerald-400'));
     }
-    el.classList.toggle('border-error/40', !!isError);
-    el.classList.toggle('border-emerald-500/35', !isError);
+    el.classList.toggle('border-error/40', isError);
+    el.classList.toggle('border-amber-500/40', isWarn);
+    el.classList.toggle('border-emerald-500/35', !isError && !isWarn);
     el.classList.remove('hidden');
     clearTimeout(_toastTimer);
     _toastTimer = setTimeout(function () {
       el.classList.add('hidden');
-    }, 3200);
+    }, isWarn ? 4200 : 3200);
   }
 
   function $(id) { return document.getElementById(id); }
@@ -94,6 +98,7 @@ var Expenses = (function () {
         reasons.appendChild(li);
       });
       toggle('expFlagBox', current.flagged, 'flex');
+      toggle('expTriageBox', !!current.is_upi_ambiguous, 'flex');
 
       if (current.is_refunded || current.direction === 'CREDIT') {
         if (current.is_refunded) {
@@ -148,6 +153,7 @@ var Expenses = (function () {
       toggle('expEmiFields', false);
       setText('expEmiPendingNote', '');
       toggle('expFlagBox', false, 'flex');
+      toggle('expTriageBox', false, 'flex');
       toggle('expRefundBox', false);
       toggle('expEmiBox', false);
       toggle('expMeta', false);
@@ -555,7 +561,44 @@ var Expenses = (function () {
     }
   }
 
-  /* ── Inline Quick Category Picker ──────────────────────────────── */
+  /* ── Inline Quick Category Picker & UPI Triage ────────────────── */
+
+  function buildQuickCatBtn(cat, activeCatId) {
+    var isActive = String(cat.id) === activeCatId;
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'flex items-center gap-2.5 px-2.5 py-2 min-h-11 lg:min-h-9 rounded-xl border text-left transition-colors cursor-pointer ' +
+      (isActive
+        ? 'bg-primary/15 border-primary/40 text-base-content font-bold'
+        : 'bg-base-200/50 border-[var(--v-hairline)] text-base-content/90 hover:bg-[var(--v-hover)] hover:border-primary/30');
+    btn.addEventListener('click', function () { applyQuickCat(cat.id); });
+
+    var avatar = document.createElement('span');
+    avatar.className = 'jw-type-avatar shrink-0';
+    avatar.style.setProperty('--h', String(cat.hue || 230));
+    avatar.style.width = '1.85rem';
+    avatar.style.height = '1.85rem';
+    avatar.style.borderRadius = '0.5rem';
+    var iconSpan = document.createElement('span');
+    iconSpan.className = 'icon-filled material-symbols-outlined text-sm';
+    iconSpan.textContent = cat.icon || 'category';
+    avatar.appendChild(iconSpan);
+
+    var label = document.createElement('span');
+    label.className = 'text-xs truncate flex-1';
+    label.textContent = cat.name;
+
+    btn.appendChild(avatar);
+    btn.appendChild(label);
+
+    if (isActive) {
+      var check = document.createElement('span');
+      check.className = 'material-symbols-outlined text-base text-primary shrink-0';
+      check.textContent = 'check';
+      btn.appendChild(check);
+    }
+    return btn;
+  }
 
   function renderQuickCatList(filterText) {
     var container = $('quickCatList');
@@ -563,49 +606,38 @@ var Expenses = (function () {
     var q = (filterText || '').trim().toLowerCase();
     var item = quickCatTargetId ? data[String(quickCatTargetId)] : null;
     var activeCatId = item ? String(item.category || '') : '';
+    var isTriageExpense = quickCatMode === 'triage_expense';
     container.replaceChildren();
-    var shown = 0;
 
+    var coreCats = [];
+    var systemCats = [];
     quickCategories.forEach(function (cat) {
+      if (isTriageExpense && cat.kind !== 'SPEND') return;
       if (q && cat.name.toLowerCase().indexOf(q) === -1) return;
-      shown++;
-      var isActive = String(cat.id) === activeCatId;
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'flex items-center gap-2.5 px-2.5 py-2 min-h-11 lg:min-h-9 rounded-xl border text-left transition-colors cursor-pointer ' +
-        (isActive
-          ? 'bg-primary/15 border-primary/40 text-base-content font-bold'
-          : 'bg-base-200/50 border-[var(--v-hairline)] text-base-content/90 hover:bg-[var(--v-hover)] hover:border-primary/30');
-      btn.addEventListener('click', function () { applyQuickCat(cat.id); });
-
-      var avatar = document.createElement('span');
-      avatar.className = 'jw-type-avatar shrink-0';
-      avatar.style.setProperty('--h', String(cat.hue || 230));
-      avatar.style.width = '1.85rem';
-      avatar.style.height = '1.85rem';
-      avatar.style.borderRadius = '0.5rem';
-      var iconSpan = document.createElement('span');
-      iconSpan.className = 'icon-filled material-symbols-outlined text-sm';
-      iconSpan.textContent = cat.icon || 'category';
-      avatar.appendChild(iconSpan);
-
-      var label = document.createElement('span');
-      label.className = 'text-xs truncate flex-1';
-      label.textContent = cat.name;
-
-      btn.appendChild(avatar);
-      btn.appendChild(label);
-
-      if (isActive) {
-        var check = document.createElement('span');
-        check.className = 'material-symbols-outlined text-base text-primary shrink-0';
-        check.textContent = 'check';
-        btn.appendChild(check);
+      if (cat.is_system || cat.kind === 'TRANSFER') {
+        systemCats.push(cat);
+      } else {
+        coreCats.push(cat);
       }
-      container.appendChild(btn);
     });
 
-    if (!shown) {
+    coreCats.forEach(function (cat) {
+      container.appendChild(buildQuickCatBtn(cat, activeCatId));
+    });
+
+    if (systemCats.length && !isTriageExpense) {
+      if (coreCats.length) {
+        var divider = document.createElement('div');
+        divider.className = 'col-span-full border-t border-[var(--v-hairline)] pt-2 mt-1 text-xs font-medium text-base-content/55 px-1';
+        divider.textContent = 'Transfers & Non-spend';
+        container.appendChild(divider);
+      }
+      systemCats.forEach(function (cat) {
+        container.appendChild(buildQuickCatBtn(cat, activeCatId));
+      });
+    }
+
+    if (!coreCats.length && !(systemCats.length && !isTriageExpense)) {
       var empty = document.createElement('p');
       empty.className = 'col-span-full text-xs text-base-content/55 text-center py-6';
       empty.textContent = 'No matching categories';
@@ -613,23 +645,34 @@ var Expenses = (function () {
     }
   }
 
-  function openQuickCat(id, evt) {
+  function openQuickCat(id, evt, opts) {
     if (evt) evt.stopPropagation();
     var item = data[String(id)];
     if (!item) {
       open(id);
       return;
     }
+    opts = opts || {};
+    quickCatMode = opts.triageMode ? 'triage_expense' : 'normal';
     quickCatTargetId = parseInt(id, 10);
     setText('quickCatTitle', item.merchant || 'Categorise expense');
-    setText('quickCatSub', '₹' + String(item.amount).replace(/\.00$/, '') + ' · ' + (item.txn_date || ''));
+    setText(
+      'quickCatSub',
+      opts.triageMode
+        ? ('Pick expense category · ₹' + String(item.amount).replace(/\.00$/, ''))
+        : ('₹' + String(item.amount).replace(/\.00$/, '') + ' · ' + (item.txn_date || ''))
+    );
+    setText(
+      'quickCatRememberPrefix',
+      opts.triageMode ? 'Remember this choice for' : 'Also re-file past transactions for'
+    );
     setText('quickCatMerchantLbl', item.merchant || 'this merchant');
     var rem = $('quickCatRemember');
-    if (rem) rem.checked = false;
+    if (rem) rem.checked = !!opts.remember;
     var search = $('quickCatSearch');
     if (search) search.value = '';
     var clearBtn = $('quickCatClearBtn');
-    if (clearBtn) clearBtn.classList.toggle('hidden', !item.category);
+    if (clearBtn) clearBtn.classList.toggle('hidden', opts.triageMode || !item.category);
     renderQuickCatList('');
     openModal('quickCatModal');
     if (search && window.innerWidth >= 1024) {
@@ -643,15 +686,24 @@ var Expenses = (function () {
     if (id) open(id);
   }
 
-  function updateRowCategoryUI(expId, cat, catSource) {
+  function updateRowCategoryUI(expId, cat, catSource, opts) {
     var safeId = parseInt(expId, 10);
     if (isNaN(safeId) || safeId <= 0) return;
     var row = document.querySelector('.exp-ledger-row[data-exp-id="' + safeId + '"]');
     if (!row) return;
+    opts = opts || {};
     var item = data[String(safeId)];
+    var strip = row.querySelector('[data-exp-triage-strip]');
+    var wasTriage = !!(item && item.needs_triage) || !!strip;
+    var wasUpiAmbiguous = !!(item && item.is_upi_ambiguous) || !!strip;
     if (item) {
       item.category = cat ? String(cat.id) : '';
       item.category_source = catSource || 'Manual';
+      if (opts.clearTriage) {
+        item.review_reason = '';
+        item.is_upi_ambiguous = false;
+        item.needs_triage = false;
+      }
     }
     var btn = row.querySelector('.exp-quick-cat-btn');
     var nameEl = row.querySelector('[data-exp-cat-name]');
@@ -663,22 +715,81 @@ var Expenses = (function () {
     }
     if (btn) {
       if (cat) {
-        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 min-h-8 lg:min-h-6 rounded-lg text-xs font-medium transition-colors cursor-pointer bg-base-200/80 border border-[var(--v-hairline-strong)] text-base-content/85 hover:border-primary/40 hover:text-base-content';
+        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 !min-h-11 lg:!min-h-6 rounded-lg text-xs font-medium transition-colors cursor-pointer bg-base-200/80 border border-[var(--v-hairline-strong)] text-base-content/85 hover:border-primary/40 hover:text-base-content';
       } else {
-        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 min-h-8 lg:min-h-6 rounded-lg text-xs font-semibold transition-colors cursor-pointer bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20';
+        btn.className = 'exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 !min-h-11 lg:!min-h-6 rounded-lg text-xs font-semibold transition-colors cursor-pointer bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20';
       }
     }
 
     var avatar = row.querySelector('[data-exp-avatar]');
     var iconEl = row.querySelector('[data-exp-avatar-icon]');
     if (avatar && iconEl && item) {
-      var isTransfer = cat && (cat.name === 'Credit Card Payment' || cat.kind === 'TRANSFER');
+      var isCcPay = cat && cat.name === 'Credit Card Payment';
+      var isTransfer = cat && cat.kind === 'TRANSFER';
       var isCredit = item.direction === 'CREDIT';
-      var hue = isTransfer ? 260 : (isCredit ? 160 : (cat ? cat.hue : 40));
-      var icon = isTransfer ? 'credit_score' : (isCredit ? 'replay' : (cat ? (cat.icon || 'category') : 'receipt_long'));
+      var hue = cat ? cat.hue : (isCredit ? 160 : 40);
+      var icon = isCcPay
+        ? 'credit_score'
+        : (isTransfer ? (cat.icon || 'swap_horiz') : (isCredit ? 'replay' : (cat ? (cat.icon || 'category') : 'receipt_long')));
       avatar.style.setProperty('--h', String(hue));
       iconEl.textContent = icon;
     }
+
+    if (opts.clearTriage) {
+      if (strip) strip.remove();
+      if (!opts.stillNeedsReview) {
+        var badge = row.querySelector('[data-exp-review-badge]');
+        if (badge) badge.remove();
+        row.classList.remove('bg-amber-500/5');
+      }
+      if (wasTriage) {
+        var pillCnt = $('expTriagePillCount');
+        if (pillCnt) {
+          var nextPill = Math.max(0, (parseInt(pillCnt.textContent, 10) || 0) - 1);
+          if (nextPill > 0) {
+            pillCnt.textContent = String(nextPill);
+          } else {
+            var pillLink = pillCnt.closest('a');
+            if (pillLink && !pillLink.classList.contains('is-active')) {
+              pillLink.remove();
+            } else {
+              pillCnt.textContent = '0';
+            }
+          }
+        }
+      }
+      if (wasUpiAmbiguous) {
+        var bannerCnt = $('expUpiTriageBannerCount');
+        var banner = $('expUpiTriageBanner');
+        if (bannerCnt) {
+          var nextBanner = Math.max(0, (parseInt(bannerCnt.textContent, 10) || 0) - 1);
+          if (nextBanner > 0) {
+            bannerCnt.textContent = String(nextBanner);
+          } else if (banner) {
+            banner.remove();
+          }
+        }
+      }
+    }
+  }
+
+  function formatRuleFeedback(baseMsg, res) {
+    if (res.rule_status === 'conflicted') {
+      var cats = (res.conflict_categories && res.conflict_categories.length)
+        ? (' (' + res.conflict_categories.slice(0, 3).join(' / ') + ')')
+        : '';
+      return {
+        msg: 'Mixed categories for ' + (res.merchant || 'merchant') + cats + ' — future txns will ask you',
+        level: 'warning',
+      };
+    }
+    var msg = baseMsg;
+    if (res.learned_count > 0) {
+      msg += ' (+' + res.learned_count + ' similar updated)';
+    } else if (res.rule_status === 'learned') {
+      msg += ' (remembered)';
+    }
+    return { msg: msg, level: false };
   }
 
   function applyQuickCat(catId) {
@@ -686,6 +797,13 @@ var Expenses = (function () {
     if (isNaN(expId) || expId <= 0) return;
     var rem = $('quickCatRemember');
     var remember = !!(rem && rem.checked && catId);
+
+    if (quickCatMode === 'triage_expense') {
+      closeModal('quickCatModal');
+      submitTriage(expId, 'expense', catId, null, remember);
+      return;
+    }
+
     var fd = new FormData();
     var parsedCat = catId ? parseInt(catId, 10) : NaN;
     fd.append('category', (!isNaN(parsedCat) && parsedCat > 0) ? String(parsedCat) : '');
@@ -716,20 +834,20 @@ var Expenses = (function () {
           : null;
         var prevKind = prevCatObj ? prevCatObj.kind : 'SPEND';
         var nextKind = res.category ? res.category.kind : 'SPEND';
-        var spendChanged = (prevKind === 'SPEND') !== (nextKind === 'SPEND');
-        updateRowCategoryUI(expId, res.category, res.category_source);
+        var kindChanged = prevKind !== nextKind;
+        updateRowCategoryUI(expId, res.category, res.category_source, {
+          clearTriage: !res.review_reason,
+          stillNeedsReview: !!res.needs_review,
+        });
         if (res.category) {
-          var msg = 'Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name;
-          if (res.learned_count > 0) {
-            msg += ' (+' + res.learned_count + ' similar updated)';
-          }
-          showToast(msg, false);
-          if (res.learned_count > 0 || spendChanged) {
+          var fb = formatRuleFeedback('Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name, res);
+          showToast(fb.msg, fb.level);
+          if (res.learned_count > 0 || kindChanged) {
             setTimeout(function () { window.location.reload(); }, 800);
           }
         } else {
           showToast('Cleared category on ' + (res.merchant || 'expense'), false);
-          if (spendChanged) {
+          if (kindChanged) {
             setTimeout(function () { window.location.reload(); }, 800);
           }
         }
@@ -737,6 +855,80 @@ var Expenses = (function () {
       .catch(function () {
         showToast('Could not save category. Please try again.', true);
       });
+  }
+
+  function startUpiExpenseTriage(id, evt) {
+    if (evt) evt.stopPropagation();
+    var row = document.querySelector('.exp-ledger-row[data-exp-id="' + parseInt(id, 10) + '"]');
+    var remCb = row ? row.querySelector('[data-triage-remember]') : null;
+    openQuickCat(id, evt, { triageMode: true, remember: !!(remCb && remCb.checked) });
+  }
+
+  function submitTriage(id, decision, catId, evt, rememberOverride) {
+    if (evt) evt.stopPropagation();
+    var expId = parseInt(id, 10);
+    if (isNaN(expId) || expId <= 0) return;
+
+    var row = document.querySelector('.exp-ledger-row[data-exp-id="' + expId + '"]');
+    var remCb = row ? row.querySelector('[data-triage-remember]') : null;
+    var remember = (typeof rememberOverride === 'boolean') ? rememberOverride : !!(remCb && remCb.checked);
+    var csrf = getCsrfToken();
+
+    var fd = new FormData();
+    fd.append('decision', decision);
+    if (catId) fd.append('category', String(parseInt(catId, 10)));
+    if (remember) fd.append('remember', '1');
+    if (csrf) fd.append('csrfmiddlewaretoken', csrf);
+
+    var strip = row ? row.querySelector('[data-exp-triage-strip]') : null;
+    if (strip) {
+      strip.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+    }
+
+    fetch('/expenses/' + expId + '/triage/', {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json',
+        'X-CSRFToken': csrf,
+      },
+      body: fd,
+    })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('Triage failed');
+        return resp.json();
+      })
+      .then(function (res) {
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Could not save choice');
+        updateRowCategoryUI(expId, res.category, res.category_source, {
+          clearTriage: true,
+          stillNeedsReview: !!res.needs_review,
+        });
+        var base = decision === 'transfer'
+          ? ('Marked ' + (res.merchant || 'payment') + ' as Transfer (excluded from spend)')
+          : (res.category
+            ? ('Marked ' + (res.merchant || 'payment') + ' as ' + res.category.name)
+            : ('Marked ' + (res.merchant || 'payment') + ' as Expense'));
+        var fb = formatRuleFeedback(base, res);
+        showToast(fb.msg, fb.level);
+        if (res.spend_changed || res.learned_count > 0) {
+          setTimeout(function () { window.location.reload(); }, 700);
+        }
+      })
+      .catch(function () {
+        if (strip) {
+          strip.querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+        }
+        showToast('Could not save your choice. Please try again.', true);
+      });
+  }
+
+  function submitModalTriage(decision) {
+    if (!current || !current.id) return;
+    var rem = $('expRemember');
+    var remember = !!(rem && rem.checked);
+    closeModal('expenseModal');
+    submitTriage(current.id, decision, '', null, remember);
   }
 
   /* ── Bulk Selection & Actions ──────────────────────────────────── */
@@ -992,6 +1184,9 @@ var Expenses = (function () {
     openQuickCat: openQuickCat,
     openFullFromQuickCat: openFullFromQuickCat,
     applyQuickCat: applyQuickCat,
+    startUpiExpenseTriage: startUpiExpenseTriage,
+    submitTriage: submitTriage,
+    submitModalTriage: submitModalTriage,
     toggleSelectMode: toggleSelectMode,
     toggleSelectAll: toggleSelectAll,
     submitBulk: submitBulk,

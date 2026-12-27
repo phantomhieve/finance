@@ -193,8 +193,11 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
         recovered = retry_locked_statements(account.group) + retry_failed_statements(account.group)
         if recovered:
             reconcile_refunds(account.group)
-            ai_categorise_pending(account.group)
+            settle_internal_movements(account.group, since.date())
             auto_track_statement_payments(account.group)
+            from .categories import mark_ambiguous_upi_pending
+            mark_ambiguous_upi_pending(account.group, since_date=since.date())
+            ai_categorise_pending(account.group)
 
     account.last_sync_new = result.transactions
     account.last_error = ''
@@ -205,7 +208,7 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
 
 
 def _post_ingest(group, since_date, new_expense_ids=()):
-    """Shared tail of every ingest: unlock/retry PDFs, categorise, settle transfers, flag anomalies."""
+    """Shared tail of every ingest: unlock/retry PDFs, reconcile, settle transfers, triage UPI, categorise, flag anomalies."""
     if isinstance(since_date, datetime.datetime):
         since_date = since_date.date()
     retry_locked_statements(group)
@@ -213,9 +216,11 @@ def _post_ingest(group, since_date, new_expense_ids=()):
     reconcile_refunds(group)
     from .subscriptions import reconcile_manual_subscriptions
     reconcile_manual_subscriptions(group, since=since_date)
-    ai_categorise_pending(group)
     settled = settle_internal_movements(group, since_date)
     auto_track_statement_payments(group)
+    from .categories import mark_ambiguous_upi_pending
+    mark_ambiguous_upi_pending(group, since_date=since_date)
+    ai_categorise_pending(group)
     affected = list(
         Expense.objects.filter(pk__in=set(new_expense_ids) | set(settled))
         .select_related('category', 'payment_source')
