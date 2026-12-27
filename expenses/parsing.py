@@ -870,6 +870,82 @@ def classify_upi_payee(
     return 'AMBIGUOUS_UPI'
 
 
+# Multi-purpose retail/commerce keys where wide-amount or cadence-only subscription inference must NEVER apply.
+NON_SUBSCRIPTION_RETAIL_KEYS: frozenset[str] = frozenset({
+    'AMAZON', 'AMAZONPAY', 'FLIPKART', 'MYNTRA', 'AJIO', 'NYKAA', 'MEESHO',
+    'TATACLIQ', 'CROMA', 'RELIANCEDIGITAL', 'IKEA', 'FIRSTCRY',
+    'SWIGGY', 'SWIGGYINSTAMART', 'INSTAMART', 'ZOMATO',
+    'BLINKIT', 'GROFERS', 'ZEPTO', 'BIGBASKET', 'BBNOW', 'DMART', 'AVENUESUPERMART', 'JIOMART',
+    'UBER', 'OLACABS', 'ANITECHNOLOGIES', 'RAPIDO', 'NAMMAYATRI',
+    'MAKEMYTRIP', 'GOIBIBO', 'CLEARTRIP', 'IRCTC', 'INDIGO', 'AIRINDIA', 'AIRBNB', 'OYO', 'REDBUS',
+    'BOOKMYSHOW', 'PVR', 'INOX', 'DISTRICT',
+    'GOOGLE', 'GOOGLESTORE', 'GOOGLEINDIA', 'GOOGLEPAY',
+    'APPLE', 'APPLESTORE', 'APPLEINDIA', 'APPLERETAIL',
+})
+
+# Fold variant brand tokens onto a single canonical (display_name, merchant_key) so plan upgrades
+# (e.g. Google AI Pro -> Google AI Ultra, Gemini Pro -> Gemini Ultra, ChatGPT Plus -> OpenAI)
+# share one stable merchant_key, one MerchantRule, and one subscription row.
+_CANONICAL_BRAND_ALIAS: dict[str, tuple[str, str]] = {
+    'GOOGLEGEMINI': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIADVANCED': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIPRO': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIULTRA': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIPLUS': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIAI': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GEMINIPLAN': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GOOGLEAI': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GOOGLEAIPRO': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GOOGLEAIULTRA': ('Google Gemini', 'GOOGLEGEMINI'),
+    'GOOGLEAIPLUS': ('Google Gemini', 'GOOGLEGEMINI'),
+    'CHATGPT': ('OpenAI', 'OPENAI'),
+    'ANTHROPIC': ('Claude', 'CLAUDE'),
+    'GITHUBCOPILOT': ('GitHub', 'GITHUB'),
+    'OFFICE365': ('Microsoft 365', 'MICROSOFT365'),
+    'APPLECOMBILL': ('Apple', 'APPLECOM'),
+}
+
+_DUP_BRAND_PREFIX_RE = re.compile(
+    r'\b(google|apple|amazon|openai|claude|microsoft)\s+\1\b',
+    re.I,
+)
+_GEMINI_SUB_CUES = frozenset({
+    'GOOGLE', 'AI', 'PLAN', 'PRO', 'ULTRA', 'PLUS', 'ADVANCED', 'LIVE',
+    'SUBSCRIPTION', 'SUB', 'MEMBERSHIP', 'PREMIUM', 'MONTHLY', 'ANNUAL',
+    'YEARLY', 'RENEWAL', 'AUTOPAY', 'BILLING', 'WORKSPACE', 'ONE',
+})
+_GEMINI_RETAIL_EXCLUSIONS = frozenset({
+    'HOSPITAL', 'CLINIC', 'PHARMA', 'PHARMACY', 'CHEMIST', 'MEDICAL', 'MEDICALS',
+    'LAB', 'LABS', 'DIAGNOSTICS', 'DENTAL', 'HEALTHCARE',
+    'BAKERY', 'RESTAURANT', 'CAFE', 'FOODS', 'KITCHEN', 'DHABA', 'SWEETS',
+    'HOTEL', 'RESORT', 'BAR', 'CATERERS',
+    'SUPERMARKET', 'HYPERMARKET', 'SUPERMART', 'KIRANA', 'MART', 'STORE', 'STORES',
+    'RETAIL', 'PROVISIONS', 'GROCERY', 'GROCERIES', 'DAIRY', 'FRESH',
+    'ELECTRONICS', 'APPLIANCES', 'HARDWARE', 'MOBILES', 'COMPUTERS', 'ELECTRICALS',
+    'TRAVELS', 'MOTORS', 'AUTOMOBILES', 'SERVICE', 'PETROL', 'FUEL', 'FUELS',
+    'JEWELLER', 'JEWELLERS', 'JEWELLERY', 'OPTICALS', 'WATCHES',
+    'OIL', 'OILS', 'EDIBLE', 'TRADERS', 'ENTERPRISES', 'AGENCIES', 'AGENCY',
+    'CINEMA', 'CINEMAS', 'THEATRE', 'MULTIPLEX', 'PRINTERS', 'STUDIO', 'STUDIOS',
+    'TEXTILE', 'TEXTILES', 'GARMENTS', 'FASHION', 'APPAREL', 'SILKS', 'FOOTWEAR',
+    'SALON', 'SALOON', 'SPA', 'SCHOOL', 'COLLEGE', 'ACADEMY', 'INSTITUTE',
+    'CIRCLE', 'TOWER', 'TOWERS', 'APARTMENT', 'APARTMENTS', 'PLAZA', 'MALL',
+    'PHARMACEUTICALS', 'CONSTRUCTIONS', 'BUILDERS', 'LOGISTICS', 'CARGO',
+})
+
+
+def _is_google_gemini_descriptor(key: str, words: set[str]) -> bool:
+    """Return True when a bare/qualified Gemini descriptor refers to Google Gemini AI, never Indian retail."""
+    if not key or 'GEMINI' not in words:
+        return False
+    if words & _GEMINI_RETAIL_EXCLUSIONS:
+        return False
+    if key == 'GEMINI':
+        return True
+    if words & _GEMINI_SUB_CUES:
+        return True
+    return False
+
+
 def normalize_merchant(raw: str | None) -> tuple[str, str]:
     """Return (display_name, merchant_key). The key is stable across alert formats for learning."""
     s = (raw or '').strip()
@@ -889,10 +965,14 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     if '@' in s and ' ' not in s.strip():
         s = _VPA_NOISE.sub('', s.split('@')[0])
         s = re.sub(r'[._\-]+', ' ', s)
+    # Preserve pre-noise key for ".com" / numeric product descriptors (e.g. APPLE.COM/BILL,
+    # MEDIUM.COM, MICROSOFT 365, OFFICE 365) before stripping 3+ digit runs and standalone "com".
+    raw_key = re.sub(r'[^A-Z0-9]', '', s.upper())[:60]
     s = re.sub(r'\b\d{3,}\b', ' ', s)
     s = re.sub(r'[*#/|_]+', ' ', s)
     cleaned = re.sub(r'\s+', ' ', _MERCHANT_NOISE.sub(' ', s)).strip(' .,-')
     cleaned = re.sub(r'^(?:from|to|by|at)\s+', '', cleaned, flags=re.I)
+    cleaned = _DUP_BRAND_PREFIX_RE.sub(r'\1', cleaned)
     key = re.sub(r'[^A-Z0-9]', '', (cleaned or s).upper())[:60]
 
     from .knowledge import get_brand_tokens, lookup_brand
@@ -900,15 +980,32 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     # 1. Direct match in BrandKnowledge (cached DB catalog)
     match = lookup_brand(key)
     if match:
+        if key in _CANONICAL_BRAND_ALIAS:
+            return _CANONICAL_BRAND_ALIAS[key]
         return match[0], key
+    if raw_key and raw_key != key and ('COM' in raw_key or '365' in raw_key):
+        raw_match = lookup_brand(raw_key)
+        if raw_match:
+            if raw_key in _CANONICAL_BRAND_ALIAS:
+                return _CANONICAL_BRAND_ALIAS[raw_key]
+            return raw_match[0], raw_key
 
-    # 2. Substring token match against known brands in database
+    # 2. Substring token match against known brands in database (longest-first)
     words = _words(cleaned or s)
     for token in get_brand_tokens():
-        if _token_hit(token, key, words):
+        hit = _token_hit(token, key, words) or (
+            ('COM' in token or '365' in token) and len(token) > _SHORT_TOKEN and token in raw_key
+        )
+        if hit:
             tmatch = lookup_brand(token)
             if tmatch:
+                if token in _CANONICAL_BRAND_ALIAS:
+                    return _CANONICAL_BRAND_ALIAS[token]
                 return tmatch[0], token
+
+    # 3. Guarded bare/qualified Gemini recognition (blocks Indian retail like Gemini Hospital/Bakery)
+    if _is_google_gemini_descriptor(key, words):
+        return 'Google Gemini', 'GOOGLEGEMINI'
 
     display = (cleaned or s).strip()
     if display.isupper() or display.islower():
@@ -917,6 +1014,9 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
 
 
 _SHORT_TOKEN = 4
+# Longer brand tokens that are prefixes of common English/retail words (e.g. Canvas, Slacks)
+# must match as whole words only, never raw substrings.
+_WHOLE_WORD_TOKENS: frozenset[str] = frozenset({'CANVA', 'SLACK'})
 
 
 def _words(text: str) -> set[str]:
@@ -924,7 +1024,7 @@ def _words(text: str) -> set[str]:
 
 
 def _token_hit(token: str, key: str, words: set[str]) -> bool:
-    if len(token) <= _SHORT_TOKEN:
+    if len(token) <= _SHORT_TOKEN or token in _WHOLE_WORD_TOKENS:
         return token in words or key == token
     return token in key
 
@@ -960,6 +1060,23 @@ _EMAIL_EMI_DEBIT_RE = re.compile(
 )
 
 
+_INSURANCE_PREMIUM_RE = re.compile(
+    r'\b(?:insurance|insur|policy|lic|life|health|term|motor|auto|car|bike|mediclaim|ulip'
+    r'|annuity|endowment|bajaj\s*allianz|tata\s*aia|max\s*life|axis\s*max|sbi\s*life'
+    r'|hdfc\s*life|hdfc\s*ergo|icici\s*(?:pru|lombard)|kotak\s*life|birla\s*sun|star\s*health'
+    r'|niva\s*bupa|care\s*health|acko|digit|new\s*india|oriental|united\s*india|national\s*ins)\b',
+    re.I,
+)
+_DIGITAL_SUB_PREMIUM_RE = re.compile(
+    r'\b(?:subscription|membership|plan|pro|plus|ultra|ai|cloud|saas|app|music|video|stream'
+    r'|streaming|news|vpn|storage|workspace|copilot|gemini|chatgpt|openai|claude|anthropic'
+    r'|perplexity|cursor|midjourney|linkedin|spotify|youtube|twitter|telegram|discord|substack'
+    r'|medium|grammarly|notion|canva|duolingo|netflix|hotstar|audible|kindle|apple|google'
+    r'|x\s+premium|reddit|strava|figma|github|adobe)\b',
+    re.I,
+)
+
+
 def _match_keyword_rule(merchant_key: str, text: str = '') -> tuple[str, str, str] | None:
     from .knowledge import get_keyword_rules
 
@@ -970,6 +1087,7 @@ def _match_keyword_rule(merchant_key: str, text: str = '') -> tuple[str, str, st
     is_fee_like = bool(_EMI_FEE_OR_CREDIT_RE.search(raw_text))
     has_loan_word = bool(re.search(r'\b(?:EMI|LOAN)\b', raw_text, re.I))
     nach_item: tuple[str, str, str] | None = None
+    combined_for_premium = f'{raw_text} {merchant_key}'
 
     for item in get_keyword_rules():
         kw = item[0]
@@ -980,6 +1098,14 @@ def _match_keyword_rule(merchant_key: str, text: str = '') -> tuple[str, str, st
         if kw == 'NACH':
             if has_loan_word and nach_item is None:
                 nach_item = item
+            continue
+        if kw == 'PREMIUM':
+            if _INSURANCE_PREMIUM_RE.search(combined_for_premium):
+                return item
+            if _DIGITAL_SUB_PREMIUM_RE.search(combined_for_premium):
+                return ('PREMIUM', 'Subscriptions', 'subscriptions')
+            # Avoid silently misrouting unfamiliar "* Premium" SaaS plans to Bills & Utilities;
+            # let prior-history or AI classify with full context.
             continue
         return item
     return nach_item

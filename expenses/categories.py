@@ -15,9 +15,14 @@ from django.db.models import F
 from django.utils import timezone
 
 from . import ai
-from .analytics import INVESTMENT_CATEGORY
-from .models import Expense, ExpenseCategory, MerchantRule
-from .parsing import brand_category
+from .analytics import INVESTMENT_CATEGORY, SUBSCRIPTION_BRANDS
+from .models import Expense, ExpenseCategory, ManualSubscription, MerchantRule
+from .parsing import (
+    NON_SUBSCRIPTION_RETAIL_KEYS,
+    _GEMINI_RETAIL_EXCLUSIONS,
+    _is_google_gemini_descriptor,
+    brand_category,
+)
 
 if TYPE_CHECKING:
     from tracker.models import AccountGroup, User
@@ -287,6 +292,41 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
             expense.category_source = 'KEYWORD'
             expense.category_confidence = 0.7
             expense.review_reason = ''
+            return
+
+        # Prior household Subscriptions history fallback (only reached when no MerchantRule
+        # — active OR conflicted — exists and no brand/keyword matched). Handles variable-tier
+        # renewals (e.g. ₹1,800 -> ₹6,000) for smaller/custom SaaS tools that were previously
+        # categorized under Subscriptions without hijacking multi-purpose retail stores.
+        mkey = (expense.merchant_key or '').strip().upper()
+        if (
+            mkey
+            and mkey not in _GENERIC_MERCHANT_KEYS
+            and mkey not in NON_SUBSCRIPTION_RETAIL_KEYS
+            and 'Subscriptions' in cats
+        ):
+            prior_qs = Expense.objects.filter(
+                group=expense.group,
+                is_deleted=False,
+                direction='DEBIT',
+                merchant_key=mkey,
+                category__isnull=False,
+            )
+            if expense.pk:
+                prior_qs = prior_qs.exclude(pk=expense.pk)
+            has_prior_sub = prior_qs.filter(
+                category__name='Subscriptions',
+                category_source__in=('USER', 'RULE', 'KEYWORD', 'AI'),
+            ).exists()
+            if has_prior_sub:
+                has_conflicting_user = prior_qs.filter(
+                    category_source='USER',
+                ).exclude(category__name='Subscriptions').exists()
+                if not has_conflicting_user:
+                    expense.category = cats['Subscriptions']
+                    expense.category_source = 'RULE'
+                    expense.category_confidence = 0.85
+                    expense.review_reason = ''
         return
 
     # CREDIT direction: never apply a DEBIT spend rule; distinguish refunds vs card bill payments cleanly.
@@ -370,9 +410,9 @@ _RECURRING_SIGNAL_RE = re.compile(
 
 
 def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys: set[str] | frozenset[str]) -> dict[int, str]:
-    """Build compact recurrence hints for AI categorisation from prior months & mandate signals."""
+    """Build compact recurrence & plan-tier-change hints for AI categorisation from prior months & mandate signals."""
     real_keys = {e.merchant_key for e in eligible if e.merchant_key and e.merchant_key not in generic_keys}
-    history_by_key: dict[str, list[tuple[tuple[int, int], Decimal]]] = defaultdict(list)
+    history_by_key: dict[str, list[tuple[tuple[int, int], Decimal, str]]] = defaultdict(list)
     if real_keys:
         hist_rows = (
             Expense.objects.filter(
@@ -381,26 +421,89 @@ def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys:
                 direction='DEBIT',
                 merchant_key__in=real_keys,
             )
-            .values_list('merchant_key', 'txn_date', 'amount')
+            .values_list('merchant_key', 'txn_date', 'amount', 'category__name')
             .order_by('-txn_date')[:500]
         )
-        for mk, dt, amt in hist_rows:
-            history_by_key[mk].append(((dt.year, dt.month), amt))
+        for mk, dt, amt, cat_name in hist_rows:
+            history_by_key[mk].append(((dt.year, dt.month), amt, cat_name or ''))
+
+    active_manual_subs = list(
+        ManualSubscription.objects.filter(group=group, is_active=True).only('name', 'match_keyword', 'amount')
+    )
 
     hints: dict[int, str] = {}
     for e in eligible:
         if e.direction != 'DEBIT':
             continue
         parts: list[str] = []
-        if e.merchant_key and e.merchant_key in history_by_key and e.amount > 0:
+        mkey = (e.merchant_key or '').strip().upper()
+        if mkey and mkey in history_by_key and e.amount > 0:
             cur_ym = (e.txn_date.year, e.txn_date.month)
+            other_rows = [
+                (ym, amt, cat_name)
+                for ym, amt, cat_name in history_by_key[mkey]
+                if ym != cur_ym and amt > 0
+            ]
             similar_months = {
-                ym for ym, amt in history_by_key[e.merchant_key]
-                if ym != cur_ym and abs(amt - e.amount) <= e.amount * Decimal('0.15')
+                ym for ym, amt, _ in other_rows
+                if abs(amt - e.amount) <= e.amount * Decimal('0.15')
             }
             if similar_months:
                 n = len(similar_months)
                 parts.append(f"billed ~₹{int(round(e.amount))} in {n} other month{'s' if n != 1 else ''}")
+            elif other_rows and mkey not in NON_SUBSCRIPTION_RETAIL_KEYS:
+                # Detect cross-month variable-tier plan changes (e.g. ₹1,800 -> ₹6,000) without flagging busy retail.
+                counts_by_month: dict[tuple[int, int], int] = defaultdict(int)
+                for ym, _, _ in other_rows:
+                    counts_by_month[ym] += 1
+                sub_prior = [row for row in other_rows if row[2] == 'Subscriptions']
+                low_cadence = max(counts_by_month.values(), default=0) <= 2
+                if sub_prior:
+                    prev_ym, prev_amt, _ = sub_prior[0]
+                    mo_lbl = datetime.date(prev_ym[0], prev_ym[1], 1).strftime('%b %Y')
+                    parts.append(
+                        f"previously billed ₹{int(round(prev_amt))} in {mo_lbl} (Subscriptions) "
+                        f"— amount changed to ₹{int(round(e.amount))} (possible plan tier change)"
+                    )
+                elif low_cadence and e.amount >= Decimal('20'):
+                    prev_ym, prev_amt, _ = other_rows[0]
+                    if prev_amt > 0 and Decimal('0.10') * prev_amt <= e.amount <= Decimal('15') * prev_amt:
+                        n_mo = len(counts_by_month)
+                        parts.append(
+                            f"billed monthly in {n_mo} other month{'s' if n_mo != 1 else ''} "
+                            f"at ₹{int(round(prev_amt))} → now ₹{int(round(e.amount))} (possible plan tier change)"
+                        )
+
+        # Hint if merchant matches an active household ManualSubscription (even across price changes),
+        # using word-boundary matching for non-VPA tokens and blocking retail/non-subscription false hits.
+        if active_manual_subs:
+            raw_text = f'{e.merchant or ""} {e.merchant_raw or ""}'
+            raw_low = raw_text.lower()
+            raw_words = set(re.findall(r'[A-Z0-9]+', raw_text.upper()))
+            vpa_haystack = f'{raw_low} {(e.merchant_key or "").lower()}'
+            inferred_cat = (
+                None if mkey in SUBSCRIPTION_BRANDS else brand_category(mkey, raw_text)
+            )
+            for msub in active_manual_subs:
+                token = (msub.match_keyword or msub.name or '').strip().lower()
+                if len(token) < 3:
+                    continue
+                if '@' in token:
+                    if token in vpa_haystack:
+                        parts.append(f"matches household subscription '{msub.name}'")
+                        break
+                    continue
+                if mkey in NON_SUBSCRIPTION_RETAIL_KEYS:
+                    continue
+                if inferred_cat and inferred_cat != 'Subscriptions':
+                    continue
+                if 'gemini' in token and mkey != 'GOOGLEGEMINI':
+                    if (raw_words & _GEMINI_RETAIL_EXCLUSIONS) or not _is_google_gemini_descriptor(mkey, raw_words):
+                        continue
+                if re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', raw_low):
+                    parts.append(f"matches household subscription '{msub.name}'")
+                    break
+
         signal_text = f"{e.merchant_raw or ''} {e.email_subject or ''}"
         if e.channel == 'AUTO_DEBIT' or _RECURRING_SIGNAL_RE.search(signal_text):
             parts.append('autopay/subscription signal')
@@ -453,6 +556,7 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
     examples = _user_examples(group)
     recurrence_hints = _recurring_hints(group, eligible, _GENERIC_MERCHANT_KEYS)
     by_key: dict[tuple[str, str], list[Expense]] = {}
+    payload_by_bucket: dict[tuple[str, str], dict[str, Any]] = {}
     items: list[dict[str, Any]] = []
 
     for e in eligible:
@@ -460,6 +564,8 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         bucket_key = (e.merchant_key, e.direction) if has_real_key else (f'#{e.pk}', e.direction)
         if bucket_key in by_key:
             by_key[bucket_key].append(e)
+            if e.pk in recurrence_hints and 'recurring_hint' not in payload_by_bucket[bucket_key]:
+                payload_by_bucket[bucket_key]['recurring_hint'] = recurrence_hints[e.pk]
             continue
         by_key[bucket_key] = [e]
         payload: dict[str, Any] = {
@@ -472,6 +578,7 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         }
         if e.pk in recurrence_hints:
             payload['recurring_hint'] = recurrence_hints[e.pk]
+        payload_by_bucket[bucket_key] = payload
         items.append(payload)
 
     answers = ai.categorise(items, list(cats), examples)

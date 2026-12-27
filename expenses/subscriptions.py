@@ -11,14 +11,28 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .analytics import INVESTMENT_CATEGORY
+from .analytics import INVESTMENT_CATEGORY, SUBSCRIPTION_BRANDS
 from .models import Expense, ManualSubscription
+from .parsing import (
+    NON_SUBSCRIPTION_RETAIL_KEYS,
+    _GEMINI_RETAIL_EXCLUSIONS,
+    _is_google_gemini_descriptor,
+    brand_category,
+)
 
 if TYPE_CHECKING:
     from tracker.models import AccountGroup
 
 
 _NORM_RE = re.compile(r'[^a-z0-9@]')
+_SUB_AUTOPAY_RE = re.compile(
+    r'\b(?:auto[\s\-]?pay|auto[\s\-]?debit|e[\s\-]?mandate|mandate|standing\s+instruction|'
+    r'si\s+hub|subscription|renewal|recurring|membership|plan)\b',
+    re.I,
+)
+_TIER_CHANGE_MIN_FLOOR = Decimal('20.00')
+_TIER_CHANGE_MIN_RATIO = Decimal('0.15')
+_TIER_CHANGE_MAX_RATIO = Decimal('12.00')
 
 
 def _norm_token(value: str | None) -> str:
@@ -52,6 +66,83 @@ def _amount_within_tolerance(exp_amount: Decimal, sub_amount: Decimal, has_vpa: 
     ratio = Decimal('0.25') if has_vpa else Decimal('0.15')
     tol = max(Decimal('50.00'), (sub_amount * ratio).quantize(Decimal('0.01')))
     return abs(exp_amount - sub_amount) <= tol
+
+
+def _tier_change_amount_ok(exp_amount: Decimal, sub_amount: Decimal) -> bool:
+    """Bounded tier-change window (e.g. ₹1,800 -> ₹6,000 or monthly -> annual) rejecting ₹1-₹2 mandate tests."""
+    if sub_amount <= 0 or exp_amount <= 0:
+        return False
+    floor = max(_TIER_CHANGE_MIN_FLOOR, (sub_amount * _TIER_CHANGE_MIN_RATIO).quantize(Decimal('0.01')))
+    ceiling = (sub_amount * _TIER_CHANGE_MAX_RATIO).quantize(Decimal('0.01'))
+    return floor <= exp_amount <= ceiling
+
+
+def _conflicts_with_subscription_rule(sub: ManualSubscription, expense: Expense) -> bool:
+    """Return True when a non-VPA Subscriptions rule must NOT hijack a known retail/non-subscription expense."""
+    kw = (sub.match_keyword or '').strip()
+    if '@' in kw:
+        return False
+
+    sub_is_subscriptions = bool(
+        sub.category_id and sub.category and sub.category.name == 'Subscriptions'
+    )
+    kw_low = kw.lower()
+    name_low = (sub.name or '').strip().lower()
+    is_gemini_rule = ('gemini' in kw_low) or ('gemini' in name_low)
+    if not (sub_is_subscriptions or is_gemini_rule):
+        return False
+
+    mkey = (expense.merchant_key or '').strip().upper()
+    if mkey and mkey in NON_SUBSCRIPTION_RETAIL_KEYS:
+        return True
+
+    raw_combined = f'{expense.merchant or ""} {expense.merchant_raw or ""}'
+    if is_gemini_rule and mkey != 'GOOGLEGEMINI':
+        words = set(re.findall(r'[A-Z0-9]+', raw_combined.upper()))
+        if words & _GEMINI_RETAIL_EXCLUSIONS:
+            return True
+        if 'GEMINI' in words and not _is_google_gemini_descriptor(mkey, words):
+            return True
+
+    if mkey not in SUBSCRIPTION_BRANDS:
+        if (
+            expense.category_id
+            and expense.category
+            and expense.category.name not in ('Subscriptions', 'Transfers', '')
+        ):
+            return True
+        inferred_cat = brand_category(mkey, raw_combined)
+        if inferred_cat and inferred_cat != 'Subscriptions':
+            return True
+
+    return False
+
+
+def _is_eligible_for_tier_change_match(sub: ManualSubscription, expense: Expense) -> bool:
+    """Guard Pass-2 variable-tier auto-matching so multi-purpose retail stores never falsely link."""
+    if _conflicts_with_subscription_rule(sub, expense):
+        return False
+    mkey = (expense.merchant_key or '').strip().upper()
+    if mkey and mkey in NON_SUBSCRIPTION_RETAIL_KEYS:
+        return False
+    kw = (sub.match_keyword or '').strip()
+    if '@' in kw:
+        return True
+    if mkey and mkey in SUBSCRIPTION_BRANDS:
+        return True
+    if expense.category_id and expense.category and expense.category.name == 'Subscriptions':
+        return True
+    signal_text = f'{expense.merchant_raw or ""} {expense.email_subject or ""}'
+    if expense.channel == 'AUTO_DEBIT' or _SUB_AUTOPAY_RE.search(signal_text):
+        return True
+    if (
+        sub.category_id
+        and sub.category
+        and sub.category.name == 'Subscriptions'
+        and len(_norm_token(kw)) >= 4
+    ):
+        return True
+    return False
 
 
 def log_manual_subscription_expense(
@@ -176,6 +267,32 @@ def match_expense_to_subscription(
         return None
 
     y, m = expense.txn_date.year, expense.txn_date.month
+
+    def _month_already_linked(sub_obj: ManualSubscription) -> bool:
+        if linked_months is not None:
+            return (sub_obj.pk, y, m) in linked_months
+        already_linked = Expense.objects.filter(
+            group_id=expense.group_id,
+            manual_subscription=sub_obj,
+            txn_date__year=y,
+            txn_date__month=m,
+            is_deleted=False,
+        )
+        if expense.pk:
+            already_linked = already_linked.exclude(pk=expense.pk)
+        return already_linked.exists()
+
+    def _bind(sub_obj: ManualSubscription) -> ManualSubscription:
+        expense.manual_subscription = sub_obj
+        if linked_months is not None:
+            linked_months.add((sub_obj.pk, y, m))
+        if sub_obj.category_id and expense.category_source not in ('USER', 'MATCH'):
+            expense.category = sub_obj.category
+            expense.category_source = 'RULE'
+            expense.category_confidence = 1.0
+        return sub_obj
+
+    eligible_subs: list[ManualSubscription] = []
     for sub in subs:
         if not sub.match_keyword or not sub.due_in_month(y, m):
             continue
@@ -186,33 +303,31 @@ def match_expense_to_subscription(
             continue
         if not _keyword_matches(sub.match_keyword, expense):
             continue
+        if _conflicts_with_subscription_rule(sub, expense):
+            continue
+        eligible_subs.append(sub)
+
+    if not eligible_subs:
+        return None
+
+    # Pass 1: exact / tight tolerance (±15% or ±25% for VPA) always wins first
+    for sub in eligible_subs:
         if not _amount_within_tolerance(expense.amount, sub.amount, has_vpa='@' in sub.match_keyword):
             continue
-        # Ensure this month isn't already linked to another expense for this subscription
-        if linked_months is not None:
-            if (sub.pk, y, m) in linked_months:
-                continue
-        else:
-            already_linked = Expense.objects.filter(
-                group_id=expense.group_id,
-                manual_subscription=sub,
-                txn_date__year=y,
-                txn_date__month=m,
-                is_deleted=False,
-            )
-            if expense.pk:
-                already_linked = already_linked.exclude(pk=expense.pk)
-            if already_linked.exists():
-                continue
+        if _month_already_linked(sub):
+            continue
+        return _bind(sub)
 
-        expense.manual_subscription = sub
-        if linked_months is not None:
-            linked_months.add((sub.pk, y, m))
-        if sub.category_id and expense.category_source not in ('USER', 'MATCH'):
-            expense.category = sub.category
-            expense.category_source = 'RULE'
-            expense.category_confidence = 1.0
-        return sub
+    # Pass 2: variable-tier plan change (e.g. ₹1,800 -> ₹6,000) for unambiguous subscription keywords/VPAs
+    for sub in eligible_subs:
+        if not _is_eligible_for_tier_change_match(sub, expense):
+            continue
+        if not _tier_change_amount_ok(expense.amount, sub.amount):
+            continue
+        if _month_already_linked(sub):
+            continue
+        return _bind(sub)
+
     return None
 
 
@@ -333,17 +448,22 @@ def find_link_candidates(
     for exp in month_expenses:
         if exp.manual_subscription_id is not None or exp.source == 'MANUAL':
             continue
+        conflicts = _conflicts_with_subscription_rule(sub, exp)
         amt_diff = abs(exp.amount - sub.amount)
         exact_amt = amt_diff <= Decimal('1.00')
         close_amt = _amount_within_tolerance(exp.amount, sub.amount, has_vpa='@' in kw)
         kw_hit = bool(kw and _keyword_matches(kw, exp))
         name_hit = bool(len(name_low) >= 3 and name_low in (exp.merchant or '').lower())
+        if conflicts:
+            continue
         if kw_hit and close_amt:
             scored.append((0, amt_diff, exp))
         elif exact_amt:
             scored.append((1, amt_diff, exp))
         elif name_hit and close_amt:
             scored.append((2, amt_diff, exp))
+        elif (kw_hit or name_hit) and exp.amount >= _TIER_CHANGE_MIN_FLOOR:
+            scored.append((3, amt_diff, exp))
     scored.sort(key=lambda t: (t[0], t[1], -t[2].txn_date.toordinal()))
     return [t[2] for t in scored[:3]]
 
