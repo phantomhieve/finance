@@ -658,3 +658,213 @@ class TriageAndRuleUITests(TestCase):
         self.assertEqual(past_debit.category, groc)
         self.assertEqual(past_refund.category, refunds)
 
+    def test_collapse_transfer_legs_amex_53000_user_transfers_manual_and_mistagged_source(self):
+        """Exact Dec 28 Amex ₹53k scenario: collapse USER Transfers, MANUAL legs, and mis-tagged CC bank source."""
+        amex = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', owner=self.user,
+        )
+        bogus_cc_4689 = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='4689', owner=self.user,
+        )
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2026, 12, 31)
+
+        # Case 1: USER-categorized Transfers debit on HDFC 4689 + Credit Card Payment credit on Amex 2005
+        d1 = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 28), merchant='UPI · excc@hdfcbank',
+            merchant_raw='VPA *************excc@hdfcbank', merchant_key='EXCCHDFCBANK',
+            channel='UPI', payment_source=self.bank,
+            category=self.cats['Transfers'], category_source='USER', source='EMAIL',
+        )
+        c1 = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        res1 = _collapse_transfer_legs([c1, d1], self.group, start, end)
+        self.assertEqual([e.pk for e in res1], [d1.pk])
+        self.assertEqual(res1[0].paired_source, amex)
+
+        # Case 2: Mis-tagged CREDIT_CARD bank source (exact prod #536) + Amex 2005 credit (#537)
+        d2 = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 18), merchant='UPI · excc@hdfcbank',
+            merchant_raw='VPA *************excc@hdfcbank', merchant_key='EXCCHDFCBANK',
+            channel='UPI', payment_source=bogus_cc_4689,
+            category=self.cats['Transfers'], category_source='USER', source='EMAIL',
+        )
+        c2 = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 18), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        res2 = _collapse_transfer_legs([c2, d2], self.group, start, end)
+        self.assertEqual([e.pk for e in res2], [d2.pk])
+        self.assertEqual(res2[0].paired_source, amex)
+
+        # Case 3: Both legs MANUAL
+        d3 = Expense.objects.create(
+            group=self.group, amount=Decimal('15000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Amex bill',
+            payment_source=self.bank, category=self.cats['Transfers'],
+            category_source='USER', source='MANUAL',
+        )
+        c3 = Expense.objects.create(
+            group=self.group, amount=Decimal('15000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Credit Card Bill Payment',
+            payment_source=amex, category=self.cats['Credit Card Payment'],
+            category_source='USER', source='MANUAL',
+        )
+        res3 = _collapse_transfer_legs([c3, d3], self.group, start, end)
+        self.assertEqual([e.pk for e in res3], [d3.pk])
+        self.assertEqual(res3[0].paired_source, amex)
+
+        # Guard: real CC SPEND on HDFC 2555 must NOT collapse with an unpaired Amex CC credit of same amount
+        real_cc_spend = Expense.objects.create(
+            group=self.group, amount=Decimal('9000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Croma',
+            merchant_key='CROMA', channel='CARD', payment_source=self.card,
+            category=self.cats['Shopping'], category_source='KEYWORD', source='EMAIL',
+        )
+        unpaired_amex_cr = Expense.objects.create(
+            group=self.group, amount=Decimal('9000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        res4 = _collapse_transfer_legs([unpaired_amex_cr, real_cc_spend], self.group, start, end)
+        self.assertEqual({e.pk for e in res4}, {real_cc_spend.pk, unpaired_amex_cr.pk})
+
+    def test_amex_53000_manual_add_edit_quick_cat_and_triage_immediately_pair_and_collapse_in_feed(self):
+        """Adding, editing, quick-categorising, or triaging one leg immediately pairs & collapses in feed."""
+        amex = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', owner=self.user,
+        )
+
+        # 1. Manual add of Transfers debit ₹53,000 when Amex credit ₹53,000 already exists
+        amex_cr1 = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        r_add = self.client.post(reverse('expense_add'), {
+            'amount': '53000.00',
+            'direction': 'DEBIT',
+            'txn_date': '2026-12-28',
+            'merchant': 'UPI · excc@hdfcbank',
+            'category': str(self.cats['Transfers'].pk),
+            'payment_source': str(self.bank.pk),
+        })
+        self.assertEqual(r_add.status_code, 302)
+        manual_deb = Expense.objects.get(group=self.group, direction='DEBIT', amount=Decimal('53000.00'))
+        amex_cr1.refresh_from_db()
+        self.assertEqual(amex_cr1.paired_expense_id, manual_deb.pk)
+        self.assertEqual(manual_deb.category.name, 'Credit Card Payment')
+        self.assertEqual(manual_deb.category_source, 'MATCH')
+        self.assertFalse(manual_deb.is_flagged)
+
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2026, 12, 28)):
+            home = self.client.get(reverse('expenses_home') + '?m=2026-12')
+        self.assertEqual(home.status_code, 200)
+        self.assertEqual(home.context['row_count'], 1)
+        self.assertContains(home, 'HDFC ••4689 → American Express ••2005')
+        self.assertNotContains(home, '>Credited<')
+
+        # 2. Inline quick-category moving an existing debit to Transfers immediately settles with Amex credit
+        amex_cr2 = Expense.objects.create(
+            group=self.group, amount=Decimal('21000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 20), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        deb2 = Expense.objects.create(
+            group=self.group, amount=Decimal('21000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20), merchant='UPI · excc@hdfcbank',
+            merchant_raw='VPA *************excc@hdfcbank', merchant_key='EXCCHDFCBANK',
+            channel='UPI', payment_source=self.bank,
+            category=None, category_source='NONE', review_reason='UPI_AMBIGUOUS',
+            is_flagged=True, flag_reviewed=False, flag_reasons=['Large payment'],
+            source='EMAIL',
+        )
+        r_qc = self.client.post(
+            reverse('expense_quick_category', args=[deb2.pk]),
+            {'category': str(self.cats['Transfers'].pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_qc.status_code, 200)
+        qc_body = r_qc.json()
+        self.assertTrue(qc_body['ok'])
+        self.assertTrue(qc_body['settled'])
+        self.assertEqual(qc_body['category']['name'], 'Credit Card Payment')
+        self.assertEqual(qc_body['review_reason'], '')
+        self.assertFalse(qc_body['needs_review'])
+        amex_cr2.refresh_from_db()
+        deb2.refresh_from_db()
+        self.assertEqual(amex_cr2.paired_expense_id, deb2.pk)
+        self.assertFalse(deb2.is_flagged)
+
+        # 3. 1-tap UPI triage ('transfer') immediately settles with matching Amex credit
+        amex_cr3 = Expense.objects.create(
+            group=self.group, amount=Decimal('17500.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 12), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='KEYWORD', source='EMAIL',
+        )
+        deb3 = Expense.objects.create(
+            group=self.group, amount=Decimal('17500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 12), merchant='UPI · 8899@hdfcbank',
+            merchant_raw='VPA ********8899@hdfcbank', merchant_key='8899HDFCBANK',
+            channel='UPI', payment_source=self.bank,
+            category=None, category_source='NONE', review_reason='UPI_AMBIGUOUS',
+            is_flagged=True, flag_reviewed=False, flag_reasons=['Large payment'],
+            source='EMAIL',
+        )
+        r_tr = self.client.post(
+            reverse('expense_triage', args=[deb3.pk]),
+            {'decision': 'transfer', 'remember': '0'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_tr.status_code, 200)
+        tr_body = r_tr.json()
+        self.assertTrue(tr_body['ok'])
+        self.assertTrue(tr_body['settled'])
+        self.assertEqual(tr_body['category']['name'], 'Credit Card Payment')
+        self.assertFalse(tr_body['needs_review'])
+        amex_cr3.refresh_from_db()
+        deb3.refresh_from_db()
+        self.assertEqual(amex_cr3.paired_expense_id, deb3.pk)
+        self.assertFalse(deb3.is_flagged)
+
+        # 4. expense_edit moving a debit to Transfers immediately pairs with a manual Amex credit
+        amex_cr4 = Expense.objects.create(
+            group=self.group, amount=Decimal('11200.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Credit Card Bill Payment',
+            channel='CARD', payment_source=amex,
+            category=self.cats['Credit Card Payment'], category_source='USER', source='MANUAL',
+        )
+        deb4 = Expense.objects.create(
+            group=self.group, amount=Decimal('11200.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Bank Transfer',
+            channel='IMPS', payment_source=self.bank,
+            category=self.cats['Shopping'], category_source='AI', source='EMAIL',
+        )
+        r_edit = self.client.post(reverse('expense_edit', args=[deb4.pk]), {
+            'amount': '11200.00',
+            'direction': 'DEBIT',
+            'txn_date': '2026-12-05',
+            'merchant': 'Bank Transfer',
+            'category': str(self.cats['Transfers'].pk),
+            'payment_source': str(self.bank.pk),
+        })
+        self.assertEqual(r_edit.status_code, 302)
+        amex_cr4.refresh_from_db()
+        deb4.refresh_from_db()
+        self.assertEqual(amex_cr4.paired_expense_id, deb4.pk)
+        self.assertEqual(deb4.category.name, 'Credit Card Payment')
+        self.assertEqual(deb4.category_source, 'MATCH')
+
+

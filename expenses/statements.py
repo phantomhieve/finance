@@ -1068,18 +1068,25 @@ def auto_track_statement_payments(group, since_days=60):
                         txn_date__lte=c.txn_date + datetime.timedelta(days=SETTLE_WINDOW_DAYS),
                         is_deleted=False,
                     )
-                    .exclude(payment_source__kind='CREDIT_CARD')
                     .exclude(pk__in=already_paired_debit_ids)
                     .select_related('category', 'payment_source')
                 )
                 scored_twins = []
                 for d in debit_pool:
+                    if d.payment_source_id and c.payment_source_id and d.payment_source_id == c.payment_source_id:
+                        continue
                     if d.category_source == 'USER' and d.category_id and d.category.kind != 'TRANSFER':
                         continue
                     strong_cc = (
                         is_cc_bill_payment(d.merchant_raw, d.merchant, d.merchant_key, d.email_subject)
                         or (bool(d.category_id) and d.category.name == 'Credit Card Payment')
                     )
+                    if d.payment_source and d.payment_source.kind == 'CREDIT_CARD':
+                        is_user_xfer = bool(
+                            d.category_source == 'USER' and d.category_id and d.category.kind == 'TRANSFER'
+                        )
+                        if not (is_user_xfer or (d.channel == 'UPI' and strong_cc)):
+                            continue
                     bcat = brand_category(d.merchant_key, f'{d.merchant} {d.merchant_raw}')
                     is_retail = bool(bcat and bcat not in ('Credit Card Payment', 'Transfers')) and not strong_cc
                     gap = abs((d.txn_date - c.txn_date).days)
@@ -1111,7 +1118,12 @@ def auto_track_statement_payments(group, since_days=60):
 
             if twin_debit and cc_payment_cat:
                 d_updates = []
-                if twin_debit.category_source != 'USER' and twin_debit.category_id != cc_payment_cat.pk:
+                can_upgrade_user_xfer = (
+                    twin_debit.category_source == 'USER'
+                    and twin_debit.category_id is not None
+                    and twin_debit.category.name == 'Transfers'
+                )
+                if (twin_debit.category_source != 'USER' or can_upgrade_user_xfer) and twin_debit.category_id != cc_payment_cat.pk:
                     twin_debit.category = cc_payment_cat
                     twin_debit.category_source = 'MATCH'
                     twin_debit.category_confidence = 1.0

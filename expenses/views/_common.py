@@ -188,6 +188,8 @@ _CC_FEE_TOLERANCE = Decimal('25.00')
 def _is_transfer_row(e: Expense) -> bool:
     if e.category and (e.category.kind == 'TRANSFER' or e.category.name in ('Credit Card Payment', 'Transfers')):
         return True
+    if e.direction == 'CREDIT' and e.merchant == 'Credit Card Bill Payment':
+        return True
     if e.payment_source and e.payment_source.kind == 'CREDIT_CARD' and e.merchant == 'Credit Card Bill Payment':
         return True
     if getattr(e, 'paired_expense_id', None):
@@ -200,8 +202,10 @@ def _is_cc_payment_credit(e: Expense) -> bool:
         return False
     if e.category and e.category.name == 'Credit Card Payment':
         return True
+    if e.merchant == 'Credit Card Bill Payment':
+        return True
     if e.payment_source and e.payment_source.kind == 'CREDIT_CARD':
-        if e.merchant == 'Credit Card Bill Payment' or getattr(e, 'paired_expense_id', None):
+        if getattr(e, 'paired_expense_id', None):
             return True
         if e.category and e.category.kind == 'TRANSFER':
             return True
@@ -211,10 +215,11 @@ def _is_cc_payment_credit(e: Expense) -> bool:
 def _is_cc_bill_debit_candidate(e: Expense) -> bool:
     if e.direction != 'DEBIT':
         return False
-    if e.payment_source and e.payment_source.kind == 'CREDIT_CARD':
-        return False
     if e.category and e.category.name == 'Credit Card Payment':
         return True
+    is_card_source = bool(e.payment_source and e.payment_source.kind == 'CREDIT_CARD')
+    if is_card_source and e.channel != 'UPI':
+        return False
     from .. import parsing
 
     checker = getattr(parsing, 'is_cc_bill_payment', None)
@@ -342,9 +347,15 @@ def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investm
                 continue
             if d.payment_source_id is not None and d.payment_source_id == c.payment_source_id:
                 continue
-            if is_cc and d.payment_source and d.payment_source.kind == 'CREDIT_CARD':
+            is_bill_debit = _is_cc_bill_debit_candidate(d)
+            if (
+                is_cc
+                and d.payment_source
+                and d.payment_source.kind == 'CREDIT_CARD'
+                and not (_is_transfer_row(d) or is_bill_debit)
+            ):
                 continue
-            if not _can_pair_debit(d, is_bill_debit=_is_cc_bill_debit_candidate(d)):
+            if not _can_pair_debit(d, is_bill_debit=is_bill_debit):
                 continue
             candidates.append(d)
         if not candidates:
@@ -383,11 +394,15 @@ def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investm
             gap = abs((d.txn_date - c.txn_date).days)
             if gap > _COLLAPSE_WINDOW_DAYS:
                 continue
-            if d.payment_source and d.payment_source.kind == 'CREDIT_CARD':
+            is_bill_debit = _is_cc_bill_debit_candidate(d)
+            if (
+                d.payment_source
+                and d.payment_source.kind == 'CREDIT_CARD'
+                and not (_is_transfer_row(d) or is_bill_debit)
+            ):
                 continue
             if d.payment_source_id is not None and d.payment_source_id == c.payment_source_id:
                 continue
-            is_bill_debit = _is_cc_bill_debit_candidate(d)
             if not _can_pair_debit(d, is_bill_debit=is_bill_debit):
                 continue
             diff = c.amount - d.amount

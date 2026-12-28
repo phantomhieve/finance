@@ -2,6 +2,8 @@
 
 Strictly ZERO DDL operations (PostgreSQL 18 safe) and preserves all USER/MATCH categories.
 """
+import datetime
+from decimal import Decimal
 import re
 
 from django.db import migrations
@@ -84,7 +86,27 @@ PLATFORM_BRANDS_SEED = [
     ('BUNDL', 'Swiggy', 'Eating Out', 'delivery_dining'),
     ('RAPIDO', 'Rapido', 'Travel', 'two_wheeler'),
     ('ROPPEN', 'Rapido', 'Travel', 'two_wheeler'),
+    # Amex / masked credit-card bill payment VPAs
+    ('EXCCHDFCBANK', 'Credit Card Bill', 'Credit Card Payment', 'credit_card'),
+    ('EXCC', 'Credit Card Bill', 'Credit Card Payment', 'credit_card'),
+    ('AMEXCC', 'Credit Card Bill', 'Credit Card Payment', 'credit_card'),
+    ('AMEXCCHDFCBANK', 'Credit Card Bill', 'Credit Card Payment', 'credit_card'),
+    ('AEBC', 'Credit Card Bill', 'Credit Card Payment', 'credit_card'),
 ]
+
+_AMEX_CC_VPA_KEYS = frozenset({
+    'EXCCHDFCBANK', 'EXCC', 'AMEXCC', 'AMEXCCHDFCBANK', 'AEBC',
+})
+_KNOWN_CC_BILL_KEYS = frozenset({
+    'CRED', 'CLUBAXISB', 'CREDCLUB', 'CREDPAY', 'DREAMPLUG',
+    'CHEQ', 'CHEQDIGITAL', 'CHEQONE',
+    'EXCCHDFCBANK', 'EXCC', 'AMEXCC', 'AMEXCCHDFCBANK', 'AMEXBILL', 'AMEXCARD', 'AEBC',
+    'CREDITCARDPAYMENT', 'CREDITCARD', 'CCPAYMENT', 'CCPMT', 'BPPY', 'UPICC', 'CCPAY', 'PAYTMCC',
+})
+_CC_VPA_RE = re.compile(
+    r'(?:(?:^|[\s*xX·\-])(?:excc@|amexcc|amex\.|aebc|club@axisb|cred\.club@|cheq@)|amexcc@)',
+    re.I,
+)
 
 # alias_key -> (canonical_display, canonical_key, default_category_name)
 ALIAS_TO_CANONICAL = {
@@ -235,6 +257,9 @@ def fold_canonical_platforms_forward(apps, schema_editor):
     MerchantRule = apps.get_model('expenses', 'MerchantRule')
     ExpenseCategory = apps.get_model('expenses', 'ExpenseCategory')
     Expense = apps.get_model('expenses', 'Expense')
+    PaymentSource = apps.get_model('expenses', 'PaymentSource')
+    CardStatement = apps.get_model('expenses', 'CardStatement')
+    ManualSubscription = apps.get_model('expenses', 'ManualSubscription')
 
     # 1. Seed/update canonical platform & legal-entity BrandKnowledge entries.
     for mkey, display_name, cat_name, icon in PLATFORM_BRANDS_SEED:
@@ -276,6 +301,7 @@ def fold_canonical_platforms_forward(apps, schema_editor):
 
     if ai_rules_to_delete:
         MerchantRule.objects.filter(pk__in=ai_rules_to_delete).delete()
+    MerchantRule.objects.filter(source='AI', merchant_key__in=_AMEX_CC_VPA_KEYS).delete()
 
     for rule_pk, group_id, target_key, target_display in user_rules_to_fold:
         rule = MerchantRule.objects.filter(pk=rule_pk).first()
@@ -385,6 +411,188 @@ def fold_canonical_platforms_forward(apps, schema_editor):
 
     if to_update:
         Expense.objects.bulk_update(to_update, update_fields)
+
+    # 4. Repair misclassified auto-created CREDIT_CARD PaymentSource shells colliding with an
+    # existing BANK_ACCOUNT source on the same (group, institution, last4) — e.g. HDFC bank UPI
+    # debits paying an Amex credit card bill where payee text contained "Credit Card".
+    bank_sources_by_sig = {}
+    for ps in PaymentSource.objects.filter(kind='BANK_ACCOUNT').exclude(last4=''):
+        sig = (ps.group_id, (ps.institution or '').strip().lower(), ps.last4)
+        bank_sources_by_sig.setdefault(sig, ps.pk)
+
+    for cc_ps in PaymentSource.objects.filter(kind='CREDIT_CARD', is_auto=True).exclude(last4=''):
+        sig = (cc_ps.group_id, (cc_ps.institution or '').strip().lower(), cc_ps.last4)
+        bank_pk = bank_sources_by_sig.get(sig)
+        if not bank_pk:
+            continue
+        repoint_ids = []
+        for exp in Expense.objects.filter(
+            payment_source_id=cc_ps.pk, direction='DEBIT', channel='UPI',
+        ).select_related('category'):
+            is_xfer = bool(exp.category_id and exp.category.kind == 'TRANSFER')
+            mkey_u = (exp.merchant_key or '').strip().upper()
+            raw_txt = f'{exp.merchant_raw or ""} {exp.merchant or ""}'
+            if is_xfer or mkey_u in _KNOWN_CC_BILL_KEYS or _CC_VPA_RE.search(raw_txt):
+                repoint_ids.append(exp.pk)
+        if repoint_ids:
+            Expense.objects.filter(pk__in=repoint_ids).update(payment_source_id=bank_pk)
+        has_refs = (
+            Expense.objects.filter(payment_source_id=cc_ps.pk).exists()
+            or CardStatement.objects.filter(payment_source_id=cc_ps.pk).exists()
+            or ManualSubscription.objects.filter(payment_source_id=cc_ps.pk).exists()
+        )
+        if not has_refs:
+            cc_ps.delete()
+
+    # 5. Normalize historical masked excc@hdfcbank / Amex CC bill UPI debits.
+    cc_debit_updates = []
+    cc_debit_fields = [
+        'merchant', 'merchant_key', 'category_id', 'category_source',
+        'category_confidence', 'review_reason', 'is_flagged', 'flag_reasons',
+    ]
+    for exp in Expense.objects.filter(
+        is_deleted=False, direction='DEBIT', source='EMAIL',
+    ).select_related('category'):
+        mkey_u = (exp.merchant_key or '').strip().upper()
+        raw_txt = f'{exp.merchant_raw or ""} {exp.merchant or ""}'
+        is_excc = mkey_u in _AMEX_CC_VPA_KEYS or bool(
+            re.search(r'(?:^|[\s*xX·\-])excc@[a-z0-9]{2,}\b', raw_txt, re.I)
+        )
+        if not is_excc:
+            continue
+        changed = False
+        if (exp.merchant or '').lower().startswith('upi · ') or mkey_u in _AMEX_CC_VPA_KEYS:
+            if exp.merchant != 'Credit Card Bill':
+                exp.merchant = 'Credit Card Bill'
+                changed = True
+            if exp.merchant_key != 'CREDITCARDPAYMENT':
+                exp.merchant_key = 'CREDITCARDPAYMENT'
+                changed = True
+        cc_info = group_cats.get(exp.group_id, {}).get('Credit Card Payment')
+        if cc_info and exp.category_source not in ('USER', 'MATCH'):
+            if (
+                exp.category_id != cc_info[0]
+                or exp.category_source != 'KEYWORD'
+                or exp.review_reason != ''
+            ):
+                exp.category_id = cc_info[0]
+                exp.category_source = 'KEYWORD'
+                exp.category_confidence = 0.95
+                exp.review_reason = ''
+                changed = True
+            if exp.is_flagged and not exp.flag_reviewed:
+                exp.is_flagged = False
+                exp.flag_reasons = []
+                changed = True
+        if changed:
+            cc_debit_updates.append(exp)
+    if cc_debit_updates:
+        Expense.objects.bulk_update(cc_debit_updates, cc_debit_fields)
+
+    # 6. Pair unpaired live CREDIT_CARD bill-payment credits with exact-amount (±₹1) matching
+    # bank/UPI CC-bill or TRANSFER debits within ±5 days so duplicate legs collapse cleanly.
+    already_paired_ids = set(
+        Expense.objects.filter(
+            is_deleted=False, paired_expense__isnull=False,
+        ).values_list('paired_expense_id', flat=True)
+    )
+    unpaired_cc_credits = list(
+        Expense.objects.filter(
+            is_deleted=False,
+            direction='CREDIT',
+            refund_of__isnull=True,
+            paired_expense__isnull=True,
+            payment_source__kind='CREDIT_CARD',
+            category__name='Credit Card Payment',
+        ).select_related('payment_source', 'category')
+    )
+    if unpaired_cc_credits:
+        pair_updates = {}
+        pair_fields = [
+            'paired_expense_id', 'category_id', 'category_source',
+            'category_confidence', 'review_reason', 'is_flagged', 'flag_reasons',
+        ]
+        used_debits = set(already_paired_ids)
+        for cred in unpaired_cc_credits:
+            cats_map = group_cats.get(cred.group_id, {})
+            cc_info = cats_map.get('Credit Card Payment')
+            xfer_info = cats_map.get('Transfers')
+            if not cc_info:
+                continue
+            cc_cat_id = cc_info[0]
+            xfer_cat_id = xfer_info[0] if xfer_info else None
+            lo_dt = cred.txn_date - datetime.timedelta(days=5)
+            hi_dt = cred.txn_date + datetime.timedelta(days=5)
+            cand_debits = list(
+                Expense.objects.filter(
+                    group_id=cred.group_id,
+                    is_deleted=False,
+                    direction='DEBIT',
+                    currency=cred.currency,
+                    txn_date__gte=lo_dt,
+                    txn_date__lte=hi_dt,
+                    amount__gte=cred.amount - Decimal('1.00'),
+                    amount__lte=cred.amount + Decimal('1.00'),
+                ).select_related('category', 'payment_source')
+            )
+            best = []
+            for deb in cand_debits:
+                if deb.pk in used_debits:
+                    continue
+                if deb.payment_source_id and cred.payment_source_id and deb.payment_source_id == cred.payment_source_id:
+                    continue
+                is_xfer = bool(deb.category_id and deb.category.kind == 'TRANSFER')
+                mkey_u = (deb.merchant_key or '').strip().upper()
+                raw_txt = f'{deb.merchant_raw or ""} {deb.merchant or ""}'
+                is_strong_cc = mkey_u in _KNOWN_CC_BILL_KEYS or bool(_CC_VPA_RE.search(raw_txt))
+                if deb.payment_source_id and deb.payment_source.kind == 'CREDIT_CARD' and not is_xfer:
+                    continue
+                if not (is_xfer or is_strong_cc):
+                    continue
+                best.append((
+                    0 if is_strong_cc else 1,
+                    abs(cred.amount - deb.amount),
+                    abs((cred.txn_date - deb.txn_date).days),
+                    deb.pk,
+                    deb,
+                ))
+            if not best:
+                continue
+            best.sort(key=lambda item: item[:4])
+            match_deb = best[0][4]
+            used_debits.add(match_deb.pk)
+
+            cred.paired_expense_id = match_deb.pk
+            cred.category_id = cc_cat_id
+            cred.category_source = 'MATCH'
+            cred.category_confidence = 1.0
+            cred.review_reason = ''
+            pair_updates[cred.pk] = cred
+
+            can_upgrade_deb = (
+                match_deb.category_source != 'USER'
+                or (xfer_cat_id is not None and match_deb.category_id == xfer_cat_id)
+            )
+            deb_changed = False
+            if can_upgrade_deb and (
+                match_deb.category_id != cc_cat_id or match_deb.category_source != 'MATCH'
+            ):
+                match_deb.category_id = cc_cat_id
+                match_deb.category_source = 'MATCH'
+                match_deb.category_confidence = 1.0
+                deb_changed = True
+            if match_deb.review_reason:
+                match_deb.review_reason = ''
+                deb_changed = True
+            if match_deb.is_flagged and not match_deb.flag_reviewed:
+                match_deb.is_flagged = False
+                match_deb.flag_reasons = []
+                deb_changed = True
+            if deb_changed:
+                pair_updates[match_deb.pk] = match_deb
+
+        if pair_updates:
+            Expense.objects.bulk_update(list(pair_updates.values()), pair_fields)
 
     try:
         from expenses.knowledge import invalidate_caches

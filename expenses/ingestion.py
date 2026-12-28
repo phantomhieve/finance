@@ -326,11 +326,15 @@ def _statement_paid_by(
 
 
 @transaction.atomic
-def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list[int]:
+def settle_internal_movements(
+    group: AccountGroup,
+    since: datetime.date,
+    until: datetime.date | None = None,
+) -> list[int]:
     """Re-file money that only moved between the household's own accounts, so it is never counted as spend.
 
     3-pass settlement:
-    - Pass 1 (Exact ±₹1): pair bank/UPI debit with matching credit into another household account
+    - Pass 1 (Exact ±₹1): pair bank/UPI/manual debit with matching credit into another household account
       (or credit card), persisting ``credit.paired_expense = debit``.
     - Pass 2 (CC cashback/reward/fee delta): pair remaining non-card debits against unpaired
       ``CREDIT_CARD`` payment credits when ``0 < credit - debit <= min(500, max(50, 5%))`` (or
@@ -345,48 +349,89 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
     bill, transfer = cats.get('Credit Card Payment'), cats.get('Transfers')
     window = datetime.timedelta(days=SETTLE_WINDOW_DAYS)
 
-    already_paired_debit_ids = set(
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            paired_expense__isnull=False,
-            paired_expense__txn_date__gte=since - window,
-        ).values_list('paired_expense_id', flat=True)
-    )
+    def _is_strong_cc(expense: Expense) -> bool:
+        return (
+            is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject)
+            or (bool(expense.category_id) and expense.category.name == 'Credit Card Payment')
+        )
 
-    raw_debits = list(
+    def _is_card_payment_credit(c: Expense) -> bool:
+        return bool(
+            (c.payment_source and c.payment_source.kind == 'CREDIT_CARD')
+            or (c.category_id and c.category.name == 'Credit Card Payment')
+            or is_cc_bill_payment(c.merchant_raw, c.merchant, c.merchant_key, c.email_subject)
+        )
+
+    paired_qs = Expense.objects.filter(
+        group=group,
+        is_deleted=False,
+        paired_expense__isnull=False,
+        paired_expense__txn_date__gte=since - window,
+    )
+    if until is not None:
+        paired_qs = paired_qs.filter(paired_expense__txn_date__lte=until + window)
+    already_paired_debit_ids = set(paired_qs.values_list('paired_expense_id', flat=True))
+
+    raw_debits_qs = (
         live(group)
         .filter(txn_date__gte=since - window, currency='INR', direction='DEBIT')
-        .exclude(source='MANUAL')
-        .exclude(payment_source__kind='CREDIT_CARD')
         .select_related('category', 'payment_source')
     )
-    # Respect explicit USER SPEND choices (never refile them); allow USER TRANSFER/CC debits to claim orphan credits.
-    debits = [
-        d for d in raw_debits
-        if d.pk not in already_paired_debit_ids
-        and not (d.category_source == 'USER' and d.category_id and d.category.kind != 'TRANSFER')
-    ]
+    if until is not None:
+        raw_debits_qs = raw_debits_qs.filter(txn_date__lte=until + window)
+    raw_debits = list(raw_debits_qs)
+
+    # Respect explicit USER SPEND choices and manual SPEND rows (never refile them);
+    # allow USER TRANSFER/CC debits, manual TRANSFER/CC/uncategorised debits, and
+    # mis-tagged CREDIT_CARD bank UPI CC-bill/USER-transfer debits to pair with credits.
+    debits: list[Expense] = []
+    for d in raw_debits:
+        if d.pk in already_paired_debit_ids:
+            continue
+        is_user_transfer = bool(
+            d.category_source == 'USER' and d.category_id and d.category.kind == 'TRANSFER'
+        )
+        if d.category_source == 'USER' and d.category_id and d.category.kind != 'TRANSFER':
+            continue
+        strong_cc = _is_strong_cc(d)
+        if d.source == 'MANUAL':
+            if d.category_id and d.category.kind != 'TRANSFER' and not strong_cc:
+                continue
+        if d.payment_source and d.payment_source.kind == 'CREDIT_CARD':
+            if not (is_user_transfer or (d.channel == 'UPI' and strong_cc)):
+                continue
+        debits.append(d)
     if not debits:
         return []
 
-    raw_credits = list(
+    raw_credits_qs = (
         live(group)
         .filter(
             txn_date__gte=since - window * 2,
             currency='INR',
             direction='CREDIT',
-            payment_source__isnull=False,
             paired_expense__isnull=True,
         )
-        .exclude(source='MANUAL')
         .select_related('category', 'payment_source')
     )
-    credits = [
-        c for c in raw_credits
-        if not is_card_refund_credit(c)
-        and not (c.category_source == 'USER' and c.category_id and c.category.kind != 'TRANSFER')
-    ]
+    if until is not None:
+        raw_credits_qs = raw_credits_qs.filter(txn_date__lte=until + window * 2)
+    raw_credits = list(raw_credits_qs)
+
+    credits: list[Expense] = []
+    for c in raw_credits:
+        if is_card_refund_credit(c):
+            continue
+        if c.category_source == 'USER' and c.category_id and c.category.kind != 'TRANSFER':
+            continue
+        is_cc_credit = _is_card_payment_credit(c)
+        if not c.payment_source_id and not is_cc_credit:
+            continue
+        if c.source == 'MANUAL':
+            is_transfer_cat = bool(c.category_id and c.category.kind == 'TRANSFER')
+            if not (is_transfer_cat or is_cc_credit):
+                continue
+        credits.append(c)
 
     statements = list(
         CardStatement.objects.filter(group=group, created_at__date__gte=since - datetime.timedelta(days=60))
@@ -408,15 +453,16 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
     modified: dict[int, Expense] = {}
     now = timezone.now()
 
-    def _is_strong_cc(expense: Expense) -> bool:
-        return (
-            is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject)
-            or (bool(expense.category_id) and expense.category.name == 'Credit Card Payment')
-        )
-
     def refile(expense: Expense, category: ExpenseCategory, *, source_tag: str = 'MATCH', confidence: float = 1.0) -> None:
         changed = False
-        if expense.category_source != 'USER':
+        can_upgrade_user_transfer = (
+            expense.category_source == 'USER'
+            and bill is not None
+            and category.pk == bill.pk
+            and transfer is not None
+            and expense.category_id == transfer.pk
+        )
+        if expense.category_source != 'USER' or can_upgrade_user_transfer:
             if expense.category_id != category.pk or expense.category_source != source_tag:
                 expense.category = category
                 expense.category_source = source_tag
@@ -446,7 +492,7 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
             modified[credit.pk] = credit
         used_debits.add(debit.pk)
         used_credits.add(credit.pk)
-        if debit.category_source != 'USER' or debit.pk in modified:
+        if debit.category_source != 'USER' or debit.pk in modified or credit.pk in modified:
             settled.append(debit.pk)
 
     # Order debits so explicit CC bill payments claim matching card credits first.
@@ -469,14 +515,15 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
             amt_diff = abs(c.amount - debit.amount)
             if amt_diff > Decimal('1.00'):
                 continue
-            if debit.payment_source_id and c.payment_source_id == debit.payment_source_id:
+            if debit.payment_source_id and c.payment_source_id and c.payment_source_id == debit.payment_source_id:
                 continue
-            is_card_credit = c.payment_source.kind == 'CREDIT_CARD'
+            is_card_credit = _is_card_payment_credit(c)
+            if debit.source == 'MANUAL' and debit.category_id is None and not strong_cc and not is_card_credit:
+                continue
             if not debit.payment_source_id:
-                # Without a debit payment source, only pair against a CREDIT_CARD credit with a clean CC signal.
-                if not is_card_credit or not (
-                    strong_cc or debit.category_id is None or debit.category.kind == 'TRANSFER'
-                ):
+                # Without a debit payment source, allow explicit TRANSFER debits or clean CC-signal pairs.
+                is_transfer_debit = bool(debit.category_id and debit.category.kind == 'TRANSFER')
+                if not is_transfer_debit and not (is_card_credit and (strong_cc or debit.category_id is None)):
                     continue
             target_cat = bill if (bill and is_card_credit) else transfer
             if not target_cat:
@@ -493,7 +540,7 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
     if bill:
         card_credits = [
             c for c in credits
-            if c.pk not in used_credits and c.payment_source and c.payment_source.kind == 'CREDIT_CARD'
+            if c.pk not in used_credits and _is_card_payment_credit(c)
         ]
         delta_candidates: list[tuple[int, int, Decimal, int, int, Expense, Expense]] = []
         for debit in ordered_debits:
@@ -506,7 +553,7 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
                 if debit.channel not in ('UPI', 'IMPS', 'NETBANKING', 'AUTO_DEBIT', 'OTHER'):
                     continue
             for c in card_credits:
-                if debit.payment_source_id and c.payment_source_id == debit.payment_source_id:
+                if debit.payment_source_id and c.payment_source_id and c.payment_source_id == debit.payment_source_id:
                     continue
                 gap = abs((c.txn_date - debit.txn_date).days)
                 if gap > SETTLE_WINDOW_DAYS:
@@ -536,6 +583,8 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
             if debit.pk in used_debits or debit.category_source in ('USER', 'MATCH'):
                 continue
             strong_cc = _is_strong_cc(debit)
+            if debit.source == 'MANUAL' and not strong_cc:
+                continue
             matching_st = next(
                 (st for st in statements if _statement_paid_by(st, debit, window, strong_cc=strong_cc)),
                 None,
@@ -556,7 +605,11 @@ def settle_internal_movements(group: AccountGroup, since: datetime.date) -> list
                 used_debits.add(debit.pk)
                 settled.append(debit.pk)
                 continue
-            if strong_cc and (debit.category_id != bill.pk or debit.review_reason):
+            if strong_cc and (
+                debit.category_id != bill.pk
+                or debit.review_reason
+                or (debit.is_flagged and not debit.flag_reviewed)
+            ):
                 refile(debit, bill, source_tag='KEYWORD', confidence=0.95)
                 if debit.is_flagged and not debit.flag_reviewed:
                     debit.is_flagged = False

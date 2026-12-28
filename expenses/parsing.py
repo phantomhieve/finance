@@ -501,17 +501,40 @@ def parse_last4(text: str | None) -> str:
     return ''
 
 
+_CC_LIMIT_RE = re.compile(r'av(?:ai)?l(?:able|\.)?\s*(?:credit\s*)?l(?:imi)?t|avl\s*lmt', re.I)
+_BANK_SOURCE_INSTRUMENT_RE = re.compile(
+    r'(?:'
+    r'\b(?:debited|deducted|withdrawn|transferred|paid)\s+from\s+(?:your\s+)?'
+    r'(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\b'
+    r'|\b(?:credited|deposited)\s+(?:to|in|into)\s+(?:your\s+)?'
+    r'(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\b'
+    r'|\byour\s+(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\s+'
+    r'(?:no\.?\s*)?[xX*•\d]{2,24}\s+(?:has\s+been\s+|is\s+)?(?:debited|credited)\b'
+    r'|\b(?:savings|current|salary)\s+(?:bank\s+)?(?:a/c|ac|acct|account)\b'
+    r')',
+    re.I,
+)
+
+
 def parse_instrument(text: str | None) -> str:
     """Identify payment instrument: CREDIT_CARD, DEBIT_CARD, BANK_ACCOUNT, UPI, OTHER."""
-    t = (text or '').lower()
-    if 'credit card' in t or re.search(r'av(?:ai)?l(?:able|\.)?\s*(?:credit\s*)?l(?:imi)?t|avl\s*lmt', t):
+    cleaned = _strip_email_footer(text) or (text or '')
+    t = cleaned.lower()
+    if _CC_LIMIT_RE.search(t):
         return 'CREDIT_CARD'
     if 'debit card' in t:
         return 'DEBIT_CARD'
+    if _BANK_SOURCE_INSTRUMENT_RE.search(t):
+        return 'BANK_ACCOUNT'
+    if 'credit card' in t:
+        return 'CREDIT_CARD'
+    if re.search(r'\bcard\s*(?:ending|no\.?|number|account)\b', t):
+        return 'CREDIT_CARD'
     if re.search(r'(\ba/c\b|\bac\b|\bacct\b|\baccount\b|\bsavings\b)', t):
         return 'BANK_ACCOUNT'
-    if re.search(r'\b(?:card\s*(?:ending|no|number)|credit\s*card)\b', t):
-        return 'CREDIT_CARD'
     if re.search(r'\b(upi|vpa|wallet)\b', t):
         return 'UPI'
     return 'OTHER'
@@ -772,21 +795,27 @@ _CRED_VPA_RE = re.compile(
 _CHEQ_VPA_RE = re.compile(r'(?:^|[\s*xX·\-])cheq(?:\.one|digital|pay)?@[a-z0-9]{2,}\b', re.I)
 _DIRECT_CC_VPA_RE = re.compile(
     r'(?:(?:^|[\s*xX·\-])(?:'
-    r'ccpay\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
+    r'ccpay(?:\.[a-z0-9._\-]{1,64})?@[a-z0-9]{2,}'
     r'|hdfc\.\d{1,32}@(?:hdfcbank|hdfc)'
     r'|sbicard(?:\.\d{1,32})?@[a-z0-9]{2,}'
     r'|cc\.91\d{1,32}@axisbank'
     r'|cc\.\d{1,32}@[a-z0-9]{2,}'
-    r'|aebc\d{1,32}@sc'
+    r'|excc@[a-z0-9]{2,}'
+    r'|amexcc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
+    r'|amex(?:\.[a-z0-9._\-]{1,48}|(?:card|bill|ccbill|cardbill|pay))?@[a-z0-9]{2,}'
+    r'|aebc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
+    r'|(?:hdfc|icici|axis|sbi|kotak|idfc|indus|rbl|hsbc|yes|bob|au|scb)cc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
     r'|onecard\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
     r'|paytmcc[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
+    r'|(?:bppy|upicc)[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
     r'|(?:ccbill|creditcard|cardbill)[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
-    r')|[a-z0-9._\-]\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,})\b',
+    r')|amexcc@[a-z0-9]{2,}|[a-z0-9._\-]\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,})\b',
     re.I,
 )
 _CC_BILL_KEYS = frozenset({
     'CRED', 'CLUBAXISB', 'CREDCLUB', 'CREDPAY', 'DREAMPLUG',
     'CHEQ', 'CHEQDIGITAL', 'CHEQONE',
+    'EXCCHDFCBANK', 'EXCC', 'AMEXCC', 'AMEXCCHDFCBANK', 'AMEXBILL', 'AMEXCARD', 'AEBC',
     'CREDITCARDPAYMENT', 'CREDITCARD', 'CCPAYMENT', 'CCPMT', 'BPPY', 'UPICC', 'CCPAY', 'PAYTMCC',
 })
 _CC_BILL_TEXT_RE = re.compile(

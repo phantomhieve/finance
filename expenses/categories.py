@@ -123,9 +123,9 @@ _REFUND_CREDIT_KEYWORDS = ('refund', 'reversal', 'cashback', 'return', 'reversed
 
 # Fallback UPI payee detectors used if parsing.classify_upi_payee / is_cc_bill_payment is unavailable.
 _FALLBACK_CC_BILL_RE = re.compile(
-    r'\b(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
-    r'bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
-    r'cc\.\d+@axisbank|aebc\d+@sc)\b',
+    r'(?:^|[\s*xX·\-])(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
+    r'excc@|amexcc|amex\.|aebc|bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
+    r'cc\.\d+@axisbank)\b',
     re.I,
 )
 _FALLBACK_COMMERCIAL_UPI_RE = re.compile(

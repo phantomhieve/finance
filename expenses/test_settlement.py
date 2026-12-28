@@ -27,6 +27,7 @@ from .parsing import (
     is_cc_bill_payment,
     normalize_merchant,
     parse_channel,
+    parse_instrument,
     parse_merchant,
     parse_statement_lines,
     parse_transaction,
@@ -201,6 +202,70 @@ class ParsingFixesTests(SimpleTestCase):
         self.assertFalse(_is_payment('AMAZON REFUND'))
         self.assertTrue(_is_payment('AUTOPAY PAYMENT RECEIVED'))
         self.assertTrue(_is_payment('AMAZON PAY CC PAYMENT'))
+
+    def test_amex_and_masked_cc_bill_vpas_normalize_and_classify_as_cc_bill(self):
+        for raw in (
+            'excc@hdfcbank',
+            '*************excc@hdfcbank',
+            'VPA *************excc@hdfcbank',
+            'UPI · excc@hdfcbank',
+            'amexcc@hdfcbank',
+            'billpayamexcc@hdfcbank',
+            'amex.bill@icici',
+            'amexcard@hdfcbank',
+            'amex@sc',
+            'aebc123456789012345@sc',
+            'aebc@sc',
+            'hdfccc@hdfcbank',
+            'icicicc@icici',
+            'axiscc@axisbank',
+        ):
+            disp, key = normalize_merchant(raw)
+            self.assertEqual((disp, key), ('Credit Card Bill', 'CREDITCARDPAYMENT'), raw)
+            self.assertTrue(is_cc_bill_payment(raw, disp, key), raw)
+            self.assertEqual(classify_upi_payee(raw, disp, key), 'CC_BILL', raw)
+
+        # Stored legacy merchant_key EXCCHDFCBANK must also classify as CC_BILL
+        self.assertTrue(is_cc_bill_payment('VPA *************excc@hdfcbank', 'UPI · excc@hdfcbank', 'EXCCHDFCBANK'))
+        self.assertEqual(
+            classify_upi_payee('VPA *************excc@hdfcbank', 'UPI · excc@hdfcbank', 'EXCCHDFCBANK'),
+            'CC_BILL',
+        )
+
+        # Ordinary personal VPAs on @hdfcbank must NOT false-positive as CC_BILL
+        for personal in ('alex@hdfcbank', 'rex@hdfcbank', '*****alex@hdfcbank'):
+            self.assertFalse(is_cc_bill_payment(personal), personal)
+            self.assertEqual(classify_upi_payee(personal), 'AMBIGUOUS_UPI', personal)
+
+    def test_parse_instrument_bank_account_upi_paying_credit_card_stays_bank_account(self):
+        # Exact HDFC Bank savings UPI alert paying an Amex credit card bill
+        hdfc_upi_cc = (
+            '❗ You have done a UPI txn. Check details!\n'
+            'Dear Customer, Rs. 53000.00 has been debited from account **4689 to VPA '
+            '*************excc@hdfcbank AMERICAN EXPRESS CREDIT CARD on 28-12-26. '
+            'Your UPI transaction reference number is 636211223344.'
+        )
+        self.assertEqual(parse_instrument(hdfc_upi_cc), 'BANK_ACCOUNT')
+
+        # HDFC NEFT from bank account towards a credit card
+        hdfc_neft_cc = (
+            'Rs. 42,500.00 debited from your HDFC Bank A/c XX4689 towards SBI Credit Card ending 1234.'
+        )
+        self.assertEqual(parse_instrument(hdfc_neft_cc), 'BANK_ACCOUNT')
+
+        # Amex "Card account" payment received stays CREDIT_CARD
+        amex_credit = (
+            'Payment received on your Card account\n'
+            'We have received your payment of Rs. 53,000.00 on your American Express Card account ending 2005.'
+        )
+        self.assertEqual(parse_instrument(amex_credit), 'CREDIT_CARD')
+
+        # RuPay Credit Card UPI spend stays CREDIT_CARD
+        rupay_cc = (
+            'Dear Cardmember, Rs. 350.00 has been debited from your HDFC Bank RuPay Credit Card ending 1383 '
+            'to VPA swiggy@icici on 28-12-26. Available credit limit: Rs. 2,00,000.'
+        )
+        self.assertEqual(parse_instrument(rupay_cc), 'CREDIT_CARD')
 
 
 class SettlementOverhaulTests(TestCase):
@@ -802,3 +867,223 @@ class SettlementOverhaulTests(TestCase):
         added_exps = list(Expense.objects.filter(group=self.group, statement=st).order_by('amount'))
         self.assertEqual([e.amount for e in added_exps], [Decimal('199.00'), Decimal('649.00')])
         self.assertTrue(all(e.direction == 'DEBIT' for e in added_exps))
+
+    def test_dec28_amex_53000_automated_email_sync_pairs_and_avoids_bogus_card_source(self):
+        """Automated sync of HDFC bank UPI alert to excc@hdfcbank ₹53,000 + Amex Card credit ₹53,000."""
+        amex_card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', owner=self.user,
+        )
+        received_dec28 = datetime.datetime(2026, 12, 28, 10, 0, tzinfo=datetime.timezone.utc)
+
+        kind_deb, debit = ingest_email(
+            self.account,
+            'gm-hdfc-amex-53k',
+            'alerts@hdfcbank.net',
+            '❗ You have done a UPI txn. Check details!',
+            (
+                'Dear Customer, Rs. 53000.00 has been debited from account **4689 to VPA '
+                '*************excc@hdfcbank on 28-12-26. Payment towards American Express Credit Card.'
+            ),
+            received_dec28,
+            cats=self.cats,
+        )
+        self.assertEqual(kind_deb, 'TXN')
+        self.assertIsNotNone(debit)
+        # Must bind to existing HDFC BANK_ACCOUNT 4689 — NEVER create a bogus CREDIT_CARD 4689 source
+        self.assertEqual(debit.payment_source_id, self.bank.pk)
+        self.assertFalse(
+            PaymentSource.objects.filter(group=self.group, kind='CREDIT_CARD', last4='4689').exists()
+        )
+        self.assertEqual(debit.merchant, 'Credit Card Bill')
+        self.assertEqual(debit.merchant_key, 'CREDITCARDPAYMENT')
+        self.assertEqual(debit.category.name, 'Credit Card Payment')
+
+        credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('53000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='Credit Card Bill Payment',
+            merchant_raw='',
+            merchant_key='',
+            channel='CARD',
+            payment_source=amex_card,
+            category=self.cats['Credit Card Payment'],
+            category_source='KEYWORD',
+            source='EMAIL',
+            email_subject='Payment received on your Card account',
+        )
+
+        _post_ingest(self.group, datetime.date(2026, 12, 26), [debit.pk, credit.pk])
+        debit.refresh_from_db()
+        credit.refresh_from_db()
+
+        self.assertEqual(credit.paired_expense_id, debit.pk)
+        self.assertEqual(debit.category.name, 'Credit Card Payment')
+        self.assertEqual(debit.category_source, 'MATCH')
+        self.assertEqual(debit.review_reason, '')
+        self.assertFalse(debit.is_flagged)
+        self.assertEqual(month_summary(self.group, 2026, 12)['total'], Decimal('0'))
+
+    def test_dec28_amex_53000_user_transfers_and_misclassified_card_source_settle_cleanly(self):
+        """Exact prod state: UPI · excc@hdfcbank ₹53k (USER Transfers, flagged, bogus CC 4689) + Amex 2005 credit."""
+        bogus_hdfc_cc = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='4689', owner=self.user,
+        )
+        amex_card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', owner=self.user,
+        )
+        debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('53000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='UPI · excc@hdfcbank',
+            merchant_raw='VPA *************excc@hdfcbank',
+            merchant_key='EXCCHDFCBANK',
+            channel='UPI',
+            payment_source=bogus_hdfc_cc,
+            category=self.cats['Transfers'],
+            category_source='USER',
+            source='EMAIL',
+            review_reason='UPI_AMBIGUOUS',
+            is_flagged=True,
+            flag_reviewed=False,
+            flag_reasons=['High-value first-time payment of ₹53,000 via UPI credit card to an unfamiliar VPA address'],
+            email_subject='❗ You have done a UPI txn. Check details!',
+        )
+        credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('53000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='Credit Card Bill Payment',
+            merchant_raw='',
+            merchant_key='',
+            channel='CARD',
+            payment_source=amex_card,
+            category=self.cats['Credit Card Payment'],
+            category_source='KEYWORD',
+            source='EMAIL',
+            email_subject='Payment received on your Card account',
+        )
+
+        settled = settle_internal_movements(self.group, datetime.date(2026, 12, 26))
+        self.assertIn(debit.pk, settled)
+
+        debit.refresh_from_db()
+        credit.refresh_from_db()
+        self.assertEqual(credit.paired_expense_id, debit.pk)
+        # USER Transfers debit paired to a CREDIT_CARD credit upgrades cleanly to Credit Card Payment
+        self.assertEqual(debit.category.name, 'Credit Card Payment')
+        self.assertEqual(debit.category_source, 'MATCH')
+        self.assertEqual(debit.review_reason, '')
+        self.assertFalse(debit.is_flagged)
+        self.assertEqual(debit.flag_reasons, [])
+
+    def test_settle_internal_movements_pairs_manual_legs_without_stealing_manual_spend(self):
+        """Manual transfer/CC-payment legs pair with email or manual twins, while manual SPEND stays untouched."""
+        amex_card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', owner=self.user,
+        )
+        # Case A: MANUAL Transfers debit + EMAIL Amex credit
+        m_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('53000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='UPI · excc@hdfcbank',
+            merchant_raw='excc@hdfcbank',
+            merchant_key='EXCCHDFCBANK',
+            channel='UPI',
+            payment_source=self.bank,
+            category=self.cats['Transfers'],
+            category_source='USER',
+            source='MANUAL',
+            is_flagged=True,
+            flag_reviewed=False,
+            flag_reasons=['Large payment'],
+        )
+        e_credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('53000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='Credit Card Bill Payment',
+            channel='CARD',
+            payment_source=amex_card,
+            category=self.cats['Credit Card Payment'],
+            category_source='KEYWORD',
+            source='EMAIL',
+        )
+        # Case B: EMAIL bank debit + MANUAL Amex credit
+        e_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('12500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='UPI · excc@hdfcbank',
+            merchant_raw='VPA *************excc@hdfcbank',
+            merchant_key='EXCCHDFCBANK',
+            channel='UPI',
+            payment_source=self.bank,
+            category=self.cats['Transfers'],
+            category_source='USER',
+            source='EMAIL',
+        )
+        m_credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('12500.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='Credit Card Bill Payment',
+            channel='CARD',
+            payment_source=amex_card,
+            category=self.cats['Credit Card Payment'],
+            category_source='USER',
+            source='MANUAL',
+        )
+        # Case C: MANUAL SPEND debit must NEVER pair with a matching bank credit
+        m_spend = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('4500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 15),
+            merchant='Local Carpenter',
+            merchant_key='LOCALCARPENTER',
+            payment_source=self.bank,
+            category=self.cats['Shopping'],
+            category_source='USER',
+            source='MANUAL',
+        )
+        bank_credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('4500.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 15),
+            merchant='Reimbursement',
+            payment_source=self.other_bank,
+            category=self.cats['Transfers'],
+            category_source='USER',
+            source='EMAIL',
+        )
+
+        settled = settle_internal_movements(self.group, datetime.date(2026, 12, 15))
+        self.assertIn(m_debit.pk, settled)
+        self.assertIn(e_debit.pk, settled)
+        self.assertNotIn(m_spend.pk, settled)
+
+        for obj in (m_debit, e_credit, e_debit, m_credit, m_spend, bank_credit):
+            obj.refresh_from_db()
+
+        self.assertEqual(e_credit.paired_expense_id, m_debit.pk)
+        self.assertEqual(m_debit.category.name, 'Credit Card Payment')
+        self.assertEqual(m_debit.category_source, 'MATCH')
+        self.assertFalse(m_debit.is_flagged)
+
+        self.assertEqual(m_credit.paired_expense_id, e_debit.pk)
+        self.assertEqual(e_debit.category.name, 'Credit Card Payment')
+        self.assertEqual(e_debit.category_source, 'MATCH')
+
+        self.assertEqual(m_spend.category.name, 'Shopping')
+        self.assertIsNone(bank_credit.paired_expense_id)

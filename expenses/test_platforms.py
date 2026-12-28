@@ -639,3 +639,51 @@ class Migration0017PlatformBackfillTests(TestCase):
         self.assertEqual((e_delicious.merchant, e_delicious.merchant_key), ('Delicious Bakery', 'DELICIOUSBAKERY'))
         self.assertEqual((e_foodmart.merchant, e_foodmart.merchant_key), ('Foodmart', 'FOODMART'))
         self.assertEqual((e_micromax.merchant, e_micromax.merchant_key), ('Micromax', 'MICROMAX'))
+
+    def test_migration_0017_repairs_amex_excc_and_bogus_credit_card_source_idempotently(self):
+        real_bank_4689 = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='HDFC Bank', last4='4689', is_auto=True,
+        )
+        bogus_cc_4689 = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='4689', is_auto=True,
+        )
+        amex_2005 = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='American Express', last4='2005', is_auto=True,
+        )
+        MerchantRule.objects.create(
+            group=self.group, merchant_key='EXCCHDFCBANK', merchant_label='UPI · excc@hdfcbank',
+            category=self.cats['Transfers'], source='AI',
+        )
+        debit = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 28), source='EMAIL', channel='UPI',
+            merchant='UPI · excc@hdfcbank', merchant_raw='VPA *************excc@hdfcbank',
+            merchant_key='EXCCHDFCBANK', payment_source=bogus_cc_4689,
+            category=self.cats['Transfers'], category_source='USER',
+            is_flagged=True, flag_reviewed=False, flag_reasons=['High-value first-time payment'],
+        )
+        credit = Expense.objects.create(
+            group=self.group, amount=Decimal('53000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28), source='EMAIL', channel='CARD',
+            merchant='Credit Card Bill Payment', merchant_raw='', merchant_key='',
+            payment_source=amex_2005, category=self.cats['Credit Card Payment'],
+            category_source='KEYWORD', paired_expense=None,
+        )
+
+        # Execute twice to verify strict idempotency
+        self.mod.fold_canonical_platforms_forward(django_apps, None)
+        self.mod.fold_canonical_platforms_forward(django_apps, None)
+
+        debit.refresh_from_db()
+        credit.refresh_from_db()
+
+        self.assertFalse(PaymentSource.objects.filter(pk=bogus_cc_4689.pk).exists())
+        self.assertEqual(debit.payment_source_id, real_bank_4689.pk)
+        self.assertEqual((debit.merchant, debit.merchant_key), ('Credit Card Bill', 'CREDITCARDPAYMENT'))
+        self.assertEqual((debit.category.name, debit.category_source), ('Credit Card Payment', 'MATCH'))
+        self.assertFalse(debit.is_flagged)
+        self.assertEqual(debit.flag_reasons, [])
+        self.assertEqual(credit.paired_expense_id, debit.pk)
+        self.assertEqual(credit.category_source, 'MATCH')
+        self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key='EXCCHDFCBANK').exists())
+        self.assertTrue(BrandKnowledge.objects.filter(merchant_key='EXCCHDFCBANK', source='SEED').exists())

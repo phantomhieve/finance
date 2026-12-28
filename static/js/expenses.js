@@ -860,12 +860,12 @@ var Expenses = (function () {
         if (res.category) {
           var fb = formatRuleFeedback('Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name, res);
           showToast(fb.msg, fb.level);
-          if (res.learned_count > 0 || kindChanged || hasMerchantFilter) {
+          if (res.learned_count > 0 || kindChanged || res.settled || hasMerchantFilter) {
             setTimeout(function () { window.location.reload(); }, 700);
           }
         } else {
           showToast('Cleared category on ' + (res.merchant || 'expense'), false);
-          if (kindChanged || hasMerchantFilter) {
+          if (kindChanged || res.settled || hasMerchantFilter) {
             setTimeout(function () { window.location.reload(); }, 700);
           }
         }
@@ -930,7 +930,7 @@ var Expenses = (function () {
         var fb = formatRuleFeedback(base, res);
         showToast(fb.msg, fb.level);
         var hasMerchantFilter = new URLSearchParams(window.location.search).has('merchant');
-        if (res.spend_changed || res.learned_count > 0 || hasMerchantFilter) {
+        if (res.spend_changed || res.learned_count > 0 || res.settled || hasMerchantFilter) {
           setTimeout(function () { window.location.reload(); }, 700);
         }
       })

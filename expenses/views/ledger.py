@@ -22,7 +22,8 @@ from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
 from ..categories import SYSTEM_CATEGORIES, categories_by_name, learn_category_detailed
 from ..emi import emi_projection
 from ..forms import ExpenseForm
-from ..models import CardStatement, GmailAccount, PaymentSource
+from ..models import CardStatement, Expense, GmailAccount, PaymentSource
+from ..parsing import is_cc_bill_payment
 from ..services import (
     _canonical_merchant_key,
     all_refunds_q,
@@ -35,6 +36,7 @@ from ..services import (
     month_summary,
     monthly_trend,
     range_summary,
+    settle_internal_movements,
     shift_month,
     subscription_q,
 )
@@ -275,6 +277,39 @@ def expenses_year(request):
     })
 
 
+def _settle_if_transfer_or_credit(expense: Expense) -> list[int]:
+    """Run scoped internal-movement settlement immediately when a user adds/edits/triages a transfer, CC payment, or credit."""
+    is_transfer_cat = bool(
+        expense.category_id
+        and (expense.category.kind == 'TRANSFER' or expense.category.name in ('Credit Card Payment', 'Transfers'))
+    )
+    if not (
+        expense.direction == 'CREDIT'
+        or is_transfer_cat
+        or is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject)
+    ):
+        return []
+    settled = settle_internal_movements(expense.group, expense.txn_date, until=expense.txn_date)
+    auto_track_statement_payments(expense.group)
+    return settled
+
+
+def _unlink_stale_pair_if_non_transfer(expense: Expense) -> None:
+    """Clear stale paired_expense links when the user explicitly moves a leg out of Transfers / CC Payment."""
+    if expense.direction == 'DEBIT' and expense.category_id and expense.category.kind == 'SPEND':
+        Expense.objects.filter(group=expense.group, paired_expense=expense).update(
+            paired_expense=None, updated_at=timezone.now(),
+        )
+    elif (
+        expense.direction == 'CREDIT'
+        and expense.category_id
+        and expense.category.kind == 'INCOME'
+        and expense.paired_expense_id
+    ):
+        expense.paired_expense = None
+        expense.save(update_fields=['paired_expense', 'updated_at'])
+
+
 def _save_expense(request, form, previous_category=None, creating=False):
     remember = form.cleaned_data.get('remember')
     obj = form.save(commit=False)
@@ -329,8 +364,9 @@ def _save_expense(request, form, previous_category=None, creating=False):
         obj.review_reason = ''
         obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
     apply_flags(obj)
-    if obj.direction == 'CREDIT' or (obj.category and obj.category.name in ('Credit Card Payment', 'Transfers')):
-        auto_track_statement_payments(obj.group)
+    _unlink_stale_pair_if_non_transfer(obj)
+    if _settle_if_transfer_or_credit(obj):
+        obj.refresh_from_db()
     return obj
 
 
@@ -377,6 +413,7 @@ def expense_quick_category(request, pk):
     learned = 0
     rule_status = 'unchanged'
     conflict_categories: list[str] = []
+    settled_ids: list[int] = []
     if not cat_raw:
         expense.category = None
         expense.category_source = 'USER'
@@ -395,8 +432,12 @@ def expense_quick_category(request, pk):
         learned = res.refiled
         rule_status = res.rule_status
         conflict_categories = list(res.conflict_categories or [])
-        if category.name in ('Credit Card Payment', 'Transfers'):
-            auto_track_statement_payments(expense.group)
+        _unlink_stale_pair_if_non_transfer(expense)
+        settled_ids = _settle_if_transfer_or_credit(expense)
+        if settled_ids:
+            expense.refresh_from_db()
+            if expense.category is not None:
+                category = expense.category
         cat_payload = {
             'id': category.pk,
             'name': category.name,
@@ -412,6 +453,7 @@ def expense_quick_category(request, pk):
             'category': cat_payload,
             'category_source': expense.get_category_source_display(),
             'learned_count': learned,
+            'settled': bool(settled_ids),
             'rule_status': rule_status,
             'conflict_categories': conflict_categories,
             'review_reason': expense.review_reason,
@@ -503,8 +545,16 @@ def expense_triage(request, pk):
         expense.review_reason = ''
         expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
 
-    if decision in ('transfer', 'cc_payment') or (category and category.name in ('Credit Card Payment', 'Transfers')):
-        auto_track_statement_payments(expense.group)
+    _unlink_stale_pair_if_non_transfer(expense)
+    settled_ids: list[int] = []
+    if decision in ('transfer', 'cc_payment') or (
+        category and (category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'))
+    ):
+        settled_ids = _settle_if_transfer_or_credit(expense)
+        if settled_ids:
+            expense.refresh_from_db()
+            if expense.category is not None:
+                category = expense.category
 
     cat_payload = (
         {
@@ -527,6 +577,7 @@ def expense_triage(request, pk):
             'category': cat_payload,
             'category_source': expense.get_category_source_display(),
             'learned_count': learned,
+            'settled': bool(settled_ids),
             'rule_status': rule_status,
             'conflict_categories': conflict_categories,
             'review_reason': expense.review_reason,
@@ -581,6 +632,15 @@ def expense_bulk_action(request):
             review_reason='',
             updated_at=timezone.now(),
         )
+        group = _group(request)
+        if category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'):
+            dates = [e.txn_date for e in items]
+            settle_internal_movements(group, min(dates), until=max(dates))
+            auto_track_statement_payments(group)
+        elif category.kind == 'SPEND':
+            Expense.objects.filter(group=group, paired_expense_id__in=ids).update(
+                paired_expense=None, updated_at=timezone.now(),
+            )
         messages.success(
             request,
             f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',

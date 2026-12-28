@@ -43,6 +43,8 @@ def _history(expense: Expense):
 def _large_for_category(expense: Expense, history) -> str | None:
     if expense.category_id is None or expense.amount < LARGE_FLOOR:
         return None
+    if expense.category.name == 'Credit Card Payment':
+        return None
     # Legitimate subscription plan tier upgrades or monthly->annual switches (e.g. ₹1,800 -> ₹6,000)
     # at an already-seen subscription merchant should not trigger false fraud alerts.
     if expense.category.name == 'Subscriptions' and expense.merchant_key:
@@ -81,6 +83,8 @@ def _large_for_category(expense: Expense, history) -> str | None:
 
 def _new_merchant_large(expense: Expense, history) -> str | None:
     if not expense.merchant_key or expense.amount < NEW_MERCHANT_LARGE:
+        return None
+    if expense.category_id and expense.category.name == 'Credit Card Payment':
         return None
     seen = (
         Expense.objects.filter(
