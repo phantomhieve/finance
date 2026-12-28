@@ -73,6 +73,10 @@ var Expenses = (function () {
     if (!changed && $('expRemember')) $('expRemember').checked = false;
   }
 
+  function safeExpenseUrl(url, fallback) {
+    return (typeof url === 'string' && /^\/expenses\/\d+\/[a-z-]+\/$/.test(url)) ? url : fallback;
+  }
+
   function open(id) {
     var form = $('expenseForm');
     if (!form) return;
@@ -83,9 +87,9 @@ var Expenses = (function () {
     if (current) {
       var expId = parseInt(current.id, 10);
       if (!isNaN(expId) && expId > 0) {
-        form.action = '/expenses/' + expId + '/edit/';
-        if ($('expReviewForm')) $('expReviewForm').action = '/expenses/' + expId + '/review/';
-        if ($('expDeleteForm')) $('expDeleteForm').action = '/expenses/' + expId + '/delete/';
+        form.action = safeExpenseUrl(current.edit_url, '/expenses/' + expId + '/edit/');
+        if ($('expReviewForm')) $('expReviewForm').action = safeExpenseUrl(current.review_url, '/expenses/' + expId + '/review/');
+        if ($('expDeleteForm')) $('expDeleteForm').action = safeExpenseUrl(current.delete_url, '/expenses/' + expId + '/delete/');
       }
       setText('expModalTitle', 'Edit expense');
       $('expAmount').value = String(current.amount).replace(/\.00$/, '');
@@ -184,7 +188,6 @@ var Expenses = (function () {
   var ORANGE = '#fb923c';
   var _paceChartInstance = null;
   var _trendChartInstance = null;
-  var _paceChartArgs = null;
   var _trendChartArgs = null;
 
   function palette() {
@@ -253,7 +256,6 @@ var Expenses = (function () {
 
   // This month's running total against last month's, so a big day-1 rent payment doesn't hide the rest.
   function paceChart(canvas, d) {
-    _paceChartArgs = [canvas, d];
     if (_paceChartInstance) _paceChartInstance.destroy();
     var c = palette();
     var days = Math.max(d.daily.length, d.prev_daily.length);
@@ -903,7 +905,9 @@ var Expenses = (function () {
       strip.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
     }
 
-    fetch('/expenses/' + expId + '/triage/', {
+    var item = data[String(expId)];
+    var triageUrl = safeExpenseUrl(item && item.triage_url, '/expenses/' + expId + '/triage/');
+    fetch(triageUrl, {
       method: 'POST',
       headers: {
         'X-Requested-With': 'XMLHttpRequest',

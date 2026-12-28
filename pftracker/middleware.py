@@ -10,6 +10,7 @@ from pftracker.logging_config import (
     emit_http_access_log,
     get_log_context,
     reset_log_context,
+    resolve_client_ip,
     set_log_actor,
     start_request_context,
 )
@@ -26,13 +27,12 @@ _SKIP_SESSION_PREFIXES = (
 
 
 def _extract_django_client_ip(request) -> str:
-    cf_ip = (request.META.get("HTTP_CF_CONNECTING_IP") or "").strip()
-    if cf_ip:
-        return cf_ip[:64]
-    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
-    if xff:
-        return xff.split(",", 1)[0].strip()[:64]
-    return (request.META.get("REMOTE_ADDR") or "").strip()[:64]
+    return resolve_client_ip(
+        request.META.get("REMOTE_ADDR") or "",
+        cf_connecting_ip=request.META.get("HTTP_CF_CONNECTING_IP") or "",
+        x_forwarded_for=request.META.get("HTTP_X_FORWARDED_FOR") or "",
+        trust_cf_header=getattr(settings, "TRUST_CF_CONNECTING_IP", None),
+    )
 
 
 def _attach_actor(request) -> None:

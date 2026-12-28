@@ -107,6 +107,11 @@ CANONICAL_BRANDS: list[tuple[str, str, str, str]] = [
     ('DELIGHTFULGOURMET', 'Licious', 'Groceries', 'shopping_basket'),
     ('AMAZONFRESH', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
     ('AMZNFRESH', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
+    ('AMAZONPAYGROCERY', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
+    ('AMAZONPAYGROCERIES', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
+    ('AMAZONGROCERY', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
+    ('AMAZONGROCERIES', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
+    ('AMZNGROCERY', 'Amazon Fresh', 'Groceries', 'shopping_basket'),
     ('AMAZONPRIME', 'Amazon Prime', 'Subscriptions', 'video_camera_front'),
     ('AMAZONPRIMEVIDEO', 'Amazon Prime', 'Subscriptions', 'video_camera_front'),
     ('AMZNPRIME', 'Amazon Prime', 'Subscriptions', 'video_camera_front'),
@@ -326,6 +331,8 @@ CANONICAL_KEYWORDS: list[tuple[str, str, str, int]] = [
     ('SUPERMART', 'Groceries', 'storefront', 130),
     ('KIRANA', 'Groceries', 'storefront', 140),
     ('MART', 'Groceries', 'storefront', 150),
+    ('GROCERY', 'Groceries', 'shopping_basket', 155),
+    ('GROCERIES', 'Groceries', 'shopping_basket', 156),
     ('FRESH', 'Groceries', 'shopping_basket', 160),
     ('DAIRY', 'Groceries', 'egg', 170),
     ('VEGETABLE', 'Groceries', 'nutrition', 180),
@@ -604,39 +611,3 @@ def record_ai_brand(
     except Exception as exc:
         logger.warning("Could not record AI-discovered brand knowledge for %s: %s", clean_key, exc)
         return None
-
-
-def record_user_brand(
-    merchant_key: str,
-    display_name: str,
-    category_name: str,
-    icon: str | None = None,
-) -> BrandKnowledge | None:
-    """Persist a user-confirmed merchant brand mapping without overriding global SEED entries."""
-    return record_ai_brand(
-        merchant_key=merchant_key,
-        display_name=display_name,
-        category_name=category_name,
-        icon=icon,
-        confidence=1.0,
-        source='USER',
-    )
-
-
-class _CategoryDefaultIconsProxy(dict):
-    """Dynamic dictionary proxy that retrieves icons directly from CategoryTemplate in database."""
-
-    def __getitem__(self, key: str) -> str:
-        return get_category_icon(key)
-
-    def get(self, key: str, default: str = 'category') -> str:  # type: ignore[override]
-        icon = get_category_icon(key)
-        return icon if icon != 'category' else default
-
-    def __contains__(self, key: object) -> bool:
-        load_knowledge_cache()
-        return key in _CATEGORY_CACHE
-
-
-# Dynamic dictionary proxy so legacy code referencing CATEGORY_DEFAULT_ICONS pulls directly from DB
-CATEGORY_DEFAULT_ICONS = _CategoryDefaultIconsProxy()

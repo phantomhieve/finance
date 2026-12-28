@@ -39,13 +39,46 @@ EMAIL_PATTERN = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]++@(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}\b"
 )
 
-# Secrets & API Keys
+# Secrets & API Keys (strictly linear O(N) possessive quantifiers — no overlapping backtracking)
 GEMINI_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z\-_]{30,40}")
-BEARER_TOKEN_PATTERN = re.compile(r"(?i)bearer\s++[A-Za-z0-9_\-\.]{15,}")
-GENERIC_API_KEY_PATTERN = re.compile(r"(?i)\b(?:sk-[A-Za-z0-9_-]{20,}|shakti-[A-Za-z0-9_-]{10,})\b")
-SECRET_KV_PATTERN = re.compile(
-    r'(?i)(["\']?(?:password|token|api_key|client_secret|secret|authorization)["\']?\s*+[:=]\s*+["\'])([^"\']{4,})(["\'])'
+GOOGLE_OAUTH_ACCESS_PATTERN = re.compile(r"\bya29\.[0-9A-Za-z\-_.]{20,}")
+GOOGLE_OAUTH_REFRESH_PATTERN = re.compile(r"(?<![A-Za-z0-9_])1//[0-9A-Za-z\-_]{20,}")
+GITHUB_TOKEN_PATTERN = re.compile(
+    r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
 )
+BEARER_TOKEN_PATTERN = re.compile(r"(?i)\bbearer[ \t]++[A-Za-z0-9_\-\.=+/]{15,}")
+BASIC_TOKEN_PATTERN = re.compile(r"(?i)\bbasic[ \t]++[A-Za-z0-9+/=]{12,}")
+GENERIC_API_KEY_PATTERN = re.compile(r"(?i)\b(?:sk-[A-Za-z0-9_-]{20,}|shakti-[A-Za-z0-9_-]{10,})\b")
+FERNET_BLOB_PATTERN = re.compile(r"\bgAAAAAB[A-Za-z0-9_\-=]{40,}\b")
+JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+URI_CRED_PATTERN = re.compile(
+    r"(?i)\b((?:https?|postgres(?:ql)?|mysql|redis|rediss|amqp|mongodb(?:\+srv)?)://[^:/\s@\"']*:)(?:[^/\s@\"']+)(@)"
+)
+COOKIE_QUOTED_PATTERN = re.compile(r"(?i)([\"']?(?:set-)?cookie[\"']?[ \t]*+[:=][ \t]*+[\"'])([^\"']+)([\"'])")
+COOKIE_HEADER_PATTERN = re.compile(r"(?i)(\b(?:set-)?cookie[ \t]*+:[ \t]*+)([^\r\n]+)")
+AUTH_HEADER_PATTERN = re.compile(
+    r"(?i)\b(authorization[ \t]*+[:=][ \t]*+[\"']?(?:(?:bearer|basic|token|digest)[ \t]++)?)(\[[A-Z0-9_]*REDACTED\]|[^\s\"',;}\]]+)"
+)
+SECRET_KV_PATTERN = re.compile(
+    r'(?i)(["\']?(?:password|passwd|pwd|statement_password|portfolio_password|'
+    r'token|access_token|refresh_token|refresh_token_enc|id_token|'
+    r'api_key|apikey|shakti_api_key|gemini_api_key|client_secret|secret_key|'
+    r'django_secret_key|expenses_encryption_key|secret|authorization|'
+    r'x-api-key|x-scope-orgid|x_scope_orgid|google_credentials_json|'
+    r'sessionid|session_id|csrftoken|csrf_token|private_key|code_verifier|'
+    r'loki_auth_token)["\']?[ \t]*+[:=][ \t]*+["\'])([^"\']{3,})(["\'])'
+)
+SECRET_KV_UNQUOTED_PATTERN = re.compile(
+    r"(?i)((?:^|[?&;,\s(])(?:password|passwd|pwd|statement_password|portfolio_password|"
+    r"token|access_token|refresh_token|refresh_token_enc|id_token|"
+    r"api_key|apikey|shakti_api_key|gemini_api_key|client_secret|secret_key|"
+    r"django_secret_key|expenses_encryption_key|secret|x-api-key|x-scope-orgid|"
+    r"x_scope_orgid|google_credentials_json|sessionid|session_id|"
+    r"csrftoken|csrf_token|private_key|code_verifier|loki_auth_token)"
+    r"[ \t]*+[:=][ \t]*+)(\[[A-Z0-9_]*REDACTED\]|[^\s&;,\"')\]}]+)"
+)
+QUERY_SECRET_PATTERN = re.compile(r"(?i)([?&](?:key|code|code_verifier)=)(\[[A-Z0-9_]*REDACTED\]|[^\s&\"'<>]+)")
+_ALREADY_REDACTED_PATTERN = re.compile(r"^\[[A-Z0-9_]*REDACTED\]$")
 
 # Prompt Injection Markers (strictly linear O(N) possessive whitespace quantifiers)
 INJECTION_PATTERNS = [
@@ -145,14 +178,40 @@ def detect_prompt_injection(text: str) -> bool:
 # 4. Diagnostic Redaction for Logs and Traces
 # ===========================================================================
 
+def _redact_diag_group2(match: re.Match[str]) -> str:
+    val = match.group(2).strip()
+    if _ALREADY_REDACTED_PATTERN.match(val):
+        return match.group(0)
+    return f"{match.group(1)}[REDACTED]"
+
+
+def _redact_diag_quoted_group2(match: re.Match[str]) -> str:
+    val = match.group(2).strip()
+    if _ALREADY_REDACTED_PATTERN.match(val):
+        return match.group(0)
+    return f"{match.group(1)}[REDACTED]{match.group(3)}"
+
+
 def scrub_diagnostics(text: str) -> str:
-    """Redact API keys, tokens, and authorization credentials from log messages and exception traces."""
+    """Redact API keys, OAuth/JWT/Fernet tokens, cookies, URI creds, and secret KVs from logs and traces."""
     if not text:
         return ""
     text = GEMINI_KEY_PATTERN.sub("[GEMINI_KEY_REDACTED]", text)
+    text = GOOGLE_OAUTH_ACCESS_PATTERN.sub("[OAUTH_TOKEN_REDACTED]", text)
+    text = GOOGLE_OAUTH_REFRESH_PATTERN.sub("[OAUTH_REFRESH_REDACTED]", text)
+    text = GITHUB_TOKEN_PATTERN.sub("[API_KEY_REDACTED]", text)
     text = BEARER_TOKEN_PATTERN.sub("Bearer [TOKEN_REDACTED]", text)
+    text = BASIC_TOKEN_PATTERN.sub("Basic [TOKEN_REDACTED]", text)
     text = GENERIC_API_KEY_PATTERN.sub("[API_KEY_REDACTED]", text)
-    text = SECRET_KV_PATTERN.sub(r"\1[REDACTED]\3", text)
+    text = FERNET_BLOB_PATTERN.sub("[FERNET_REDACTED]", text)
+    text = JWT_PATTERN.sub("[JWT_REDACTED]", text)
+    text = URI_CRED_PATTERN.sub(r"\1[REDACTED]\2", text)
+    text = AUTH_HEADER_PATTERN.sub(_redact_diag_group2, text)
+    text = COOKIE_QUOTED_PATTERN.sub(_redact_diag_quoted_group2, text)
+    text = COOKIE_HEADER_PATTERN.sub(_redact_diag_group2, text)
+    text = SECRET_KV_PATTERN.sub(_redact_diag_quoted_group2, text)
+    text = SECRET_KV_UNQUOTED_PATTERN.sub(_redact_diag_group2, text)
+    text = QUERY_SECRET_PATTERN.sub(_redact_diag_group2, text)
     return text
 
 

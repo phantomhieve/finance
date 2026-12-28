@@ -1,13 +1,13 @@
 """Credit card statement register, PDF upload/unlock, reconciliation, dismissal, and line resolution views."""
 from __future__ import annotations
 
-import datetime
+from collections import defaultdict
 from decimal import Decimal
 import hashlib
 import sys
 
 from django.contrib import messages
-from django.db.models import BooleanField, Case, Q, Value, When
+from django.db.models import BooleanField, Case, Value, When
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -18,12 +18,13 @@ from pftracker.utils import safe_redirect
 from .. import crypto
 from ..forms import StatementUploadForm
 from ..models import CardStatement, PaymentSource, StatementLine
-from ..services import INVESTMENT_CATEGORY, ai_categorise_pending, reconcile_refunds, settle_internal_movements
+from ..parsing import brand_category, normalize_merchant
+from ..services import INVESTMENT_CATEGORY
 from ..statements import (
-    auto_track_statement_payments,
     read_pdf as _default_read_pdf,
     reconcile,
     resolve_line,
+    run_post_statement_pipeline,
 )
 from ._common import (
     _STATEMENT_LOCKOUT_SECONDS,
@@ -37,12 +38,46 @@ from ._common import (
 )
 
 
-def _statement_settle_since(statement: CardStatement) -> datetime.date:
-    fallback = timezone.localdate() - datetime.timedelta(days=45)
-    anchor = statement.period_start or statement.statement_date
-    if anchor:
-        return min(fallback, anchor - datetime.timedelta(days=10))
-    return fallback
+def _is_investment_statement_line(line: StatementLine) -> bool:
+    """Return True when a StatementLine is linked to or describes an Investments transaction."""
+    for exp in (line.matched_expense, line.suggested_expense):
+        if exp is not None and exp.category_id and exp.category and exp.category.name == INVESTMENT_CATEGORY:
+            return True
+    if line.matched_expense_id is None and line.suggested_expense_id is None:
+        _, desc_key = normalize_merchant(line.description)
+        if brand_category(desc_key, line.description) == INVESTMENT_CATEGORY:
+            return True
+    return False
+
+
+def _visible_statement_counts(lines: list[StatementLine]) -> tuple[int, int, int, int]:
+    """Compute (line_count, matched_count, added_count, review_count) from visible lines."""
+    total = len(lines)
+    added = sum(1 for ln in lines if ln.was_added)
+    matched = sum(1 for ln in lines if ln.matched_expense_id and not ln.was_added)
+    review = sum(1 for ln in lines if ln.needs_review)
+    return total, matched, added, review
+
+
+def _apply_masked_statement_counts(statement: CardStatement, visible_lines: list[StatementLine]) -> None:
+    """Override displayed statement counters in memory only (never saved to DB) for ACCOUNT_HOLDER."""
+    total, matched, added, review = _visible_statement_counts(visible_lines)
+    statement.line_count = total
+    statement.matched_count = matched
+    statement.added_count = added
+    statement.review_count = review
+
+
+def _load_visible_lines_for_statement(statement: CardStatement, *, hide_inv: bool) -> list[StatementLine]:
+    lines = list(
+        statement.lines.select_related(
+            'matched_expense', 'matched_expense__category',
+            'suggested_expense', 'suggested_expense__category',
+        )
+    )
+    if not hide_inv:
+        return lines
+    return [ln for ln in lines if not _is_investment_statement_line(ln)]
 
 
 def _read_pdf(statement, data, password=''):
@@ -55,7 +90,21 @@ def _read_pdf(statement, data, password=''):
 @_require_expenses
 def statements_list(request):
     group = _group(request)
+    hide_inv = _hides_investments(request)
     all_statements = list(CardStatement.objects.defer('pdf_blob').filter(group=group).select_related('payment_source'))
+    if hide_inv:
+        parsed_ids = [st.pk for st in all_statements if st.status == 'PARSED']
+        lines_by_stmt: dict[int, list[StatementLine]] = defaultdict(list)
+        if parsed_ids:
+            for ln in StatementLine.objects.filter(statement_id__in=parsed_ids).select_related(
+                'matched_expense', 'matched_expense__category',
+                'suggested_expense', 'suggested_expense__category',
+            ):
+                if not _is_investment_statement_line(ln):
+                    lines_by_stmt[ln.statement_id].append(ln)
+        for st in all_statements:
+            if st.status == 'PARSED':
+                _apply_masked_statement_counts(st, lines_by_stmt.get(st.pk, []))
     duplicate_count = sum(1 for st in all_statements if st.status == 'DUPLICATE')
     return render(request, 'expenses/statements.html', {
         'statements': all_statements,
@@ -70,6 +119,7 @@ def statements_list(request):
 @_require_expenses
 def statement_detail(request, pk):
     group = _group(request)
+    hide_inv = _hides_investments(request)
     statement = get_object_or_404(
         CardStatement.objects.defer('pdf_blob')
         .annotate(
@@ -83,16 +133,9 @@ def statement_detail(request, pk):
         pk=pk,
         group=group,
     )
-    lines_qs = statement.lines.select_related(
-        'matched_expense', 'matched_expense__category',
-        'suggested_expense', 'suggested_expense__category',
-    )
-    if _hides_investments(request):
-        lines_qs = lines_qs.exclude(
-            Q(matched_expense__category__name=INVESTMENT_CATEGORY)
-            | Q(suggested_expense__category__name=INVESTMENT_CATEGORY)
-        )
-    lines = list(lines_qs)
+    lines = _load_visible_lines_for_statement(statement, hide_inv=hide_inv)
+    if hide_inv and statement.status == 'PARSED':
+        _apply_masked_statement_counts(statement, lines)
     debits = [ln for ln in lines if not ln.is_credit]
     payments = [ln for ln in lines if ln.is_credit and ln.match_method == 'SKIP']
     refunds = [ln for ln in lines if ln.is_credit and ln.match_method != 'SKIP']
@@ -165,12 +208,11 @@ def statement_upload(request):
             card.statement_password = password
             card.save(update_fields=['statement_password_enc'])
         if statement.status == 'PARSED':
-            if statement.added_count:
-                reconcile_refunds(group)
-            settle_internal_movements(group, _statement_settle_since(statement))
-            auto_track_statement_payments(group)
-            if statement.added_count:
-                ai_categorise_pending(group)
+            run_post_statement_pipeline(
+                group,
+                statement=statement,
+                has_new_expenses=bool(statement.added_count),
+            )
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -201,12 +243,11 @@ def statement_unlock(request, pk):
             statement.payment_source.statement_password = password
             statement.payment_source.save(update_fields=['statement_password_enc'])
         if statement.status == 'PARSED':
-            if statement.added_count:
-                reconcile_refunds(statement.group)
-            settle_internal_movements(statement.group, _statement_settle_since(statement))
-            auto_track_statement_payments(statement.group)
-            if statement.added_count:
-                ai_categorise_pending(statement.group)
+            run_post_statement_pipeline(
+                statement.group,
+                statement=statement,
+                has_new_expenses=bool(statement.added_count),
+            )
     _statement_message(request, statement)
     target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
     return redirect('expenses_statement_detail', pk=target_pk)
@@ -221,12 +262,20 @@ def _statement_message(request, statement):
         orig_date = f" from {statement.duplicate_of.statement_date}" if statement.duplicate_of and statement.duplicate_of.statement_date else ""
         messages.info(request, f'This statement was already imported{orig_date}. Showing existing record.')
     else:
+        if _hides_investments(request):
+            visible_lines = _load_visible_lines_for_statement(statement, hide_inv=True)
+            line_count, matched_count, added_count, review_count = _visible_statement_counts(visible_lines)
+        else:
+            line_count = statement.line_count
+            matched_count = statement.matched_count
+            added_count = statement.added_count
+            review_count = statement.review_count
         msg = (
-            f'Read {statement.line_count} lines: {statement.matched_count} matched email alerts, '
-            f'{statement.added_count} were missing and have been added.'
+            f'Read {line_count} lines: {matched_count} matched email alerts, '
+            f'{added_count} were missing and have been added.'
         )
-        if statement.review_count:
-            msg += f' {statement.review_count} lines need your confirmation.'
+        if review_count:
+            msg += f' {review_count} lines need your confirmation.'
         messages.success(request, msg)
 
 
@@ -256,27 +305,32 @@ def statement_reconcile(request, pk):
         if data:
             _read_pdf(target, data)
             if target.status == 'PARSED':
-                if target.added_count:
-                    reconcile_refunds(target.group)
-                settle_internal_movements(target.group, _statement_settle_since(target))
-                auto_track_statement_payments(target.group)
-                if target.added_count:
-                    ai_categorise_pending(target.group)
+                run_post_statement_pipeline(
+                    target.group,
+                    statement=target,
+                    has_new_expenses=bool(target.added_count),
+                )
             _statement_message(request, target)
             return redirect('expenses_statement_detail', pk=target.pk)
     if target.status != 'PARSED':
         messages.error(request, 'Only parsed statements can be reconciled.')
         return redirect('expenses_statement_detail', pk=target.pk)
     matched, added = reconcile(target)
-    if added:
-        reconcile_refunds(target.group)
-    settle_internal_movements(target.group, _statement_settle_since(target))
-    auto_track_statement_payments(target.group)
-    if added:
-        ai_categorise_pending(target.group)
-    msg = f'Re-checked: {matched} matched, {added} newly added.'
-    if target.review_count:
-        msg += f' {target.review_count} lines need your confirmation.'
+    run_post_statement_pipeline(
+        target.group,
+        statement=target,
+        has_new_expenses=bool(added),
+    )
+    if _hides_investments(request):
+        visible_lines = _load_visible_lines_for_statement(target, hide_inv=True)
+        _, vis_matched, vis_added, vis_review = _visible_statement_counts(visible_lines)
+        msg = f'Re-checked: {vis_matched} matched, {vis_added} added from statement.'
+        if vis_review:
+            msg += f' {vis_review} lines need your confirmation.'
+    else:
+        msg = f'Re-checked: {matched} matched, {added} newly added.'
+        if target.review_count:
+            msg += f' {target.review_count} lines need your confirmation.'
     messages.success(request, msg)
     return redirect('expenses_statement_detail', pk=target.pk)
 
@@ -304,10 +358,8 @@ def statement_line_resolve(request, pk):
         StatementLine.objects.select_related('statement', 'matched_expense__category', 'suggested_expense__category'),
         pk=pk, statement__group=group,
     )
-    if _hides_investments(request):
-        for exp in (line.matched_expense, line.suggested_expense):
-            if exp and exp.category and exp.category.name == INVESTMENT_CATEGORY:
-                raise Http404
+    if _hides_investments(request) and _is_investment_statement_line(line):
+        raise Http404
     action = request.POST.get('action', '').strip().lower()
     if action not in ('link', 'add'):
         messages.error(request, 'Invalid action.')

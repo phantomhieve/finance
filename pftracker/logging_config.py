@@ -21,6 +21,7 @@ import contextvars
 import datetime
 from decimal import Decimal
 import gzip
+import ipaddress
 import json
 import logging
 import os
@@ -34,7 +35,16 @@ import traceback
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
-from urllib.request import Request, urlopen
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    Request,
+    UnknownHandler,
+)
 import uuid
 import weakref
 
@@ -144,16 +154,6 @@ def get_log_context() -> dict[str, Any]:
     return ctx if ctx is not None else {}
 
 
-def update_log_context(**fields: Any) -> None:
-    """Mutate the active request log context dict in place (visible across sync_to_async)."""
-    ctx = _log_context.get()
-    if ctx is None:
-        return
-    for k, v in fields.items():
-        if v is not None:
-            ctx[k] = v
-
-
 def set_log_actor(user_id: int | None, group_id: int | None = None) -> None:
     """Attach authenticated integer user_id and group_id (never username/email) to log context."""
     ctx = _log_context.get()
@@ -200,15 +200,22 @@ _BASIC_TOKEN_RE = re.compile(r"(?i)\b(basic[ \t]+)([A-Za-z0-9+/=]{12,})")
 _COOKIE_QUOTED_RE = re.compile(r"(?i)([\"']?(?:set-)?cookie[\"']?[ \t]*[:=][ \t]*[\"'])([^\"']+)([\"'])")
 _COOKIE_HEADER_RE = re.compile(r"(?i)(\b(?:set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)")
 _SECRET_KV_QUOTED_RE = re.compile(
-    r"(?i)([\"']?(?:password|passwd|pwd|token|access_token|refresh_token|id_token|"
-    r"api_key|apikey|client_secret|secret_key|secret|authorization|x-api-key|"
+    r"(?i)([\"']?(?:password|passwd|pwd|statement_password|portfolio_password|"
+    r"token|access_token|refresh_token|refresh_token_enc|id_token|"
+    r"api_key|apikey|shakti_api_key|gemini_api_key|client_secret|secret_key|"
+    r"django_secret_key|expenses_encryption_key|secret|authorization|"
+    r"x-api-key|x-scope-orgid|x_scope_orgid|google_credentials_json|"
     r"sessionid|session_id|csrftoken|csrf_token|private_key|code_verifier|"
-    r"loki_auth_token)[\"']?[ \t]*[:=][ \t]*[\"'])([^\"']{3,})([\"'])"
+    r"loki_auth_token)[\"']?[ \t]*+[:=][ \t]*+[\"'])([^\"']{3,})([\"'])"
 )
 _SECRET_KV_UNQUOTED_RE = re.compile(
-    r"(?i)((?:^|[?&;,\s(])(?:password|passwd|pwd|token|access_token|refresh_token|id_token|"
-    r"api_key|apikey|client_secret|secret_key|secret|x-api-key|sessionid|session_id|"
-    r"csrftoken|csrf_token|code_verifier|loki_auth_token)[ \t]*=[ \t]*)(\[[A-Z0-9_]*REDACTED\]|[^\s&;,\"')\]}]+)"
+    r"(?i)((?:^|[?&;,\s(])(?:password|passwd|pwd|statement_password|portfolio_password|"
+    r"token|access_token|refresh_token|refresh_token_enc|id_token|"
+    r"api_key|apikey|shakti_api_key|gemini_api_key|client_secret|secret_key|"
+    r"django_secret_key|expenses_encryption_key|secret|x-api-key|x-scope-orgid|"
+    r"x_scope_orgid|google_credentials_json|sessionid|session_id|"
+    r"csrftoken|csrf_token|private_key|code_verifier|loki_auth_token)"
+    r"[ \t]*+[:=][ \t]*+)(\[[A-Z0-9_]*REDACTED\]|[^\s&;,\"')\]}]+)"
 )
 _QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:key|code|code_verifier)=)(\[[A-Z0-9_]*REDACTED\]|[^\s&\"'<>]+)")
 
@@ -219,20 +226,29 @@ _SENSITIVE_KEY_NAMES = frozenset({
     "password",
     "passwd",
     "pwd",
+    "statement_password",
+    "portfolio_password",
     "secret",
     "secret_key",
+    "django_secret_key",
+    "expenses_encryption_key",
     "token",
     "access_token",
     "refresh_token",
+    "refresh_token_enc",
     "id_token",
     "api_key",
     "apikey",
+    "shakti_api_key",
+    "gemini_api_key",
     "authorization",
     "cookie",
     "set_cookie",
     "x_api_key",
+    "x_scope_orgid",
     "client_secret",
     "private_key",
+    "google_credentials_json",
     "sessionid",
     "session_id",
     "csrftoken",
@@ -240,6 +256,21 @@ _SENSITIVE_KEY_NAMES = frozenset({
     "code_verifier",
     "loki_auth_token",
 })
+_SENSITIVE_KEY_SUFFIXES = (
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_secret",
+    "_secret_key",
+    "_token",
+    "_token_enc",
+    "_api_key",
+    "_apikey",
+    "_private_key",
+    "_credentials",
+    "_credentials_json",
+    "_encryption_key",
+)
 
 _MAX_SCRUB_DEPTH = 12
 
@@ -247,10 +278,10 @@ _MAX_SCRUB_DEPTH = 12
 _PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _AADHAAR_RE = re.compile(r"\b\d{4}[ -]\d{4}[ -]\d{4}\b")
 _ACCOUNT_NO_RE = re.compile(
-    r"(?i)\b((?:a/c|acct?|account)(?:[ \t]no\.?)?(?:[ \t]*(?:is|:|#))?[ \t]*)(\d{9,18})\b"
+    r"(?i)\b((?:a/c|acct?|account)(?:[ \t]++no\.?)?(?:[ \t]*+(?:is|:|#))?[ \t]*+)(\d{9,18})\b"
 )
 _OTP_RE = re.compile(
-    r"(?i)\b((?:otp|one[ \t]time[ \t]password|mpin|ipin|pin|verification[ \t]code)(?:[ \t]*(?:is|:))?[ \t]*)(\d{4,8})\b"
+    r"(?i)\b((?:otp|one[ \t]++time[ \t]++password|mpin|ipin|pin|verification[ \t]++code)(?:[ \t]*+(?:is|:))?[ \t]*+)(\d{4,8})\b"
 )
 _DELIMITED_CARD_RE = re.compile(r"\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}\b")
 _CONTIGUOUS_CARD_RE = re.compile(r"\b[3456]\d{12,18}\b")
@@ -258,7 +289,7 @@ _CONTIGUOUS_CARD_RE = re.compile(r"\b[3456]\d{12,18}\b")
 
 def _is_sensitive_key(key: str) -> bool:
     norm = key.strip().lower().replace("-", "_")
-    return norm in _SENSITIVE_KEY_NAMES
+    return norm in _SENSITIVE_KEY_NAMES or norm.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
 def _redact_group2(match: re.Match[str]) -> str:
@@ -610,7 +641,7 @@ class TextLogFormatter(logging.Formatter):
 # ---------------------------------------------------------------------------
 
 def normalize_loki_url(raw_url: str | None) -> str | None:
-    """Validate LOKI_URL (http/https only) and normalize to the ``/loki/api/v1/push`` endpoint.
+    """Validate LOKI_URL (http/https only, no embedded credentials) and normalize to ``/loki/api/v1/push``.
 
     Returns ``None`` when empty or invalid (fail-open, never raises during startup).
     """
@@ -623,6 +654,8 @@ def normalize_loki_url(raw_url: str | None) -> str | None:
     if parsed.scheme.lower() not in ("http", "https"):
         return None
     if not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
         return None
 
     path = parsed.path or ""
@@ -642,6 +675,41 @@ def normalize_loki_url(raw_url: str | None) -> str | None:
         "",
         "",
     ))
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Fail-closed redirect handler preventing Loki credential forwarding and SSRF pivots."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, f"Redirects are disabled for Loki push (HTTP {code})", headers, fp)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise HTTPError(req.full_url, code, f"Redirects are disabled for Loki push (HTTP {code})", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_loki_opener() -> OpenerDirector:
+    """Build a dedicated HTTP/HTTPS-only opener with redirects, FTP, and File handlers disabled."""
+    opener = OpenerDirector()
+    for handler in (
+        UnknownHandler(),
+        HTTPHandler(),
+        HTTPSHandler(),
+        _NoRedirectHandler(),
+        HTTPDefaultErrorHandler(),
+        HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_LOKI_OPENER = _build_loki_opener()
+
+
+def _loki_urlopen(req: Request, timeout: float = 2.0) -> Any:
+    """Execute a Loki push request using the hardened, redirect-disabled HTTP/HTTPS opener."""
+    return _LOKI_OPENER.open(req, timeout=timeout)
 
 
 def parse_loki_labels(raw_labels: str | None) -> dict[str, str]:
@@ -786,7 +854,7 @@ class LokiPushHandler(logging.Handler):
         if not cleaned:
             return ""
         lower = cleaned.lower()
-        if lower.startswith("bearer ") or lower.startswith("basic "):
+        if lower.startswith(("bearer ", "basic ")):
             return cleaned
         return f"Bearer {cleaned}"
 
@@ -978,7 +1046,7 @@ class LokiPushHandler(logging.Handler):
 
         req = Request(self.endpoint, data=body, headers=headers, method="POST")
         try:
-            with urlopen(req, timeout=self.timeout) as resp:
+            with _loki_urlopen(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if 200 <= status < 300:
                     self.sent_batches += 1
@@ -992,14 +1060,16 @@ class LokiPushHandler(logging.Handler):
             backoff = min(60.0, 2.0 * (2 ** min(self._consecutive_failures - 1, 5)))
             self._backoff_until = time.monotonic() + backoff
             self._write_stderr(
-                f"Push failed ({type(exc).__name__}: {exc}); backing off {backoff:.0f}s"
+                f"Push failed ({type(exc).__name__}: {redact_log_text(str(exc))}); backing off {backoff:.0f}s"
             )
             return False
         except Exception as exc:
             self.failed_batches += 1
             self._consecutive_failures += 1
             self._backoff_until = time.monotonic() + 30.0
-            self._write_stderr(f"Unexpected push error ({type(exc).__name__}: {exc})")
+            self._write_stderr(
+                f"Unexpected push error ({type(exc).__name__}: {redact_log_text(str(exc))})"
+            )
             return False
 
     def flush(self, timeout: float = 2.0) -> None:
@@ -1101,6 +1171,53 @@ def emit_http_access_log(
     )
 
 
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def is_trusted_proxy_ip(addr: str) -> bool:
+    """Return True when *addr* is a loopback or private/RFC1918 reverse-proxy IP."""
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr.strip())
+        return any(ip in net for net in _TRUSTED_PROXY_NETS)
+    except ValueError:
+        return False
+
+
+def resolve_client_ip(
+    peer_ip: str,
+    *,
+    cf_connecting_ip: str = "",
+    x_forwarded_for: str = "",
+    trust_cf_header: bool | None = None,
+) -> str:
+    """Resolve client IP from proxy headers only when the peer is a trusted proxy (or TRUST_CF_CONNECTING_IP)."""
+    peer = (peer_ip or "").strip()
+    trusted_proxy = is_trusted_proxy_ip(peer)
+    if trust_cf_header is None:
+        trust_cf = _env_bool("TRUST_CF_CONNECTING_IP", default=False)
+    else:
+        trust_cf = bool(trust_cf_header)
+
+    cf_ip = (cf_connecting_ip or "").strip()
+    if cf_ip and (trust_cf or trusted_proxy):
+        return cf_ip[:64]
+
+    xff = (x_forwarded_for or "").strip()
+    if xff and trusted_proxy:
+        return xff.split(",", 1)[0].strip()[:64]
+
+    return peer[:64]
+
+
 def _extract_asgi_header(headers: list[tuple[bytes, bytes]], target: bytes) -> str:
     for k, v in headers:
         if k.lower() == target:
@@ -1109,16 +1226,13 @@ def _extract_asgi_header(headers: list[tuple[bytes, bytes]], target: bytes) -> s
 
 
 def _extract_asgi_client_ip(scope: dict[str, Any], raw_headers: list[tuple[bytes, bytes]]) -> str:
-    cf_ip = _extract_asgi_header(raw_headers, b"cf-connecting-ip")
-    if cf_ip:
-        return cf_ip[:64]
-    xff = _extract_asgi_header(raw_headers, b"x-forwarded-for")
-    if xff:
-        return xff.split(",", 1)[0].strip()[:64]
     client = scope.get("client")
-    if client and isinstance(client, (list, tuple)) and client[0]:
-        return str(client[0])[:64]
-    return ""
+    peer_ip = str(client[0]) if (client and isinstance(client, (list, tuple)) and client[0]) else ""
+    return resolve_client_ip(
+        peer_ip,
+        cf_connecting_ip=_extract_asgi_header(raw_headers, b"cf-connecting-ip"),
+        x_forwarded_for=_extract_asgi_header(raw_headers, b"x-forwarded-for"),
+    )
 
 
 class RequestObservabilityMiddleware:

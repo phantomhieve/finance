@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from django.utils import timezone
 
 from . import ai
+from .analytics import INVESTMENT_CATEGORY
 from .models import Expense, ExpenseAuditRun
 
 if TYPE_CHECKING:
@@ -27,9 +28,9 @@ RAPID_WINDOW_MINUTES = 15
 RAPID_COUNT = 3
 
 
-def _history(expense: Expense):
+def _history(expense: Expense, *, hide_investments: bool = False):
     since = expense.txn_date - datetime.timedelta(days=LOOKBACK_DAYS)
-    return (
+    qs = (
         Expense.objects.filter(
             group=expense.group,
             is_deleted=False,
@@ -38,9 +39,12 @@ def _history(expense: Expense):
             txn_date__lte=expense.txn_date,
         ).exclude(pk=expense.pk)
     )
+    if hide_investments:
+        qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
+    return qs
 
 
-def _large_for_category(expense: Expense, history) -> str | None:
+def _large_for_category(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if expense.category_id is None or expense.amount < LARGE_FLOOR:
         return None
     if expense.category.name == 'Credit Card Payment':
@@ -81,26 +85,27 @@ def _large_for_category(expense: Expense, history) -> str | None:
     return None
 
 
-def _new_merchant_large(expense: Expense, history) -> str | None:
+def _new_merchant_large(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if not expense.merchant_key or expense.amount < NEW_MERCHANT_LARGE:
         return None
     if expense.category_id and expense.category.name == 'Credit Card Payment':
         return None
-    seen = (
+    seen_qs = (
         Expense.objects.filter(
             group=expense.group,
             merchant_key=expense.merchant_key,
             txn_date__lt=expense.txn_date,
         )
         .exclude(pk=expense.pk)
-        .exists()
     )
-    if not seen:
+    if hide_investments:
+        seen_qs = seen_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    if not seen_qs.exists():
         return f'First-ever payment to {expense.merchant} and it is a large one'
     return None
 
 
-def _duplicate(expense: Expense, history) -> str | None:
+def _duplicate(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if expense.source == 'STATEMENT' or expense.amount < DUPLICATE_FLOOR or not expense.merchant_key:
         return None
     window = datetime.timedelta(days=DUPLICATE_WINDOW_DAYS)
@@ -117,6 +122,8 @@ def _duplicate(expense: Expense, history) -> str | None:
         .exclude(pk=expense.pk)
         .exclude(source='STATEMENT')
     )
+    if hide_investments:
+        dupes = dupes.exclude(category__name=INVESTMENT_CATEGORY)
     if expense.reference:
         dupes = dupes.exclude(reference=expense.reference)
     if dupes.exists():
@@ -124,19 +131,19 @@ def _duplicate(expense: Expense, history) -> str | None:
     return None
 
 
-def _foreign(expense: Expense, history) -> str | None:
+def _foreign(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if expense.currency != 'INR':
         return f'Foreign-currency charge ({expense.currency})'
     return None
 
 
-def _odd_hour(expense: Expense, history) -> str | None:
+def _odd_hour(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if expense.txn_time and expense.txn_time < datetime.time(5, 0) and expense.amount >= LARGE_FLOOR:
         return f'Made at {expense.txn_time:%H:%M}, an unusual hour'
     return None
 
 
-def _rapid_fire(expense: Expense, history) -> str | None:
+def _rapid_fire(expense: Expense, history, *, hide_investments: bool = False) -> str | None:
     if not (expense.txn_time and expense.payment_source_id):
         return None
     moment = datetime.datetime.combine(expense.txn_date, expense.txn_time)
@@ -158,12 +165,12 @@ def _rapid_fire(expense: Expense, history) -> str | None:
 RULES = [_large_for_category, _new_merchant_large, _duplicate, _foreign, _odd_hour, _rapid_fire]
 
 
-def evaluate(expense: Expense) -> list[str]:
+def evaluate(expense: Expense, *, hide_investments: bool = False) -> list[str]:
     """Deterministic rule-based evaluation (baseline statistical heuristics)."""
     if expense.direction != 'DEBIT' or expense.is_deleted or expense.category_source == 'MATCH':
         return []
-    history = _history(expense)
-    return [reason for rule in RULES if (reason := rule(expense, history))]
+    history = _history(expense, hide_investments=hide_investments)
+    return [reason for rule in RULES if (reason := rule(expense, history, hide_investments=hide_investments))]
 
 
 def _update_flags(expense: Expense, reasons: list[str], save: bool = True) -> None:
@@ -180,6 +187,8 @@ def _update_flags(expense: Expense, reasons: list[str], save: bool = True) -> No
 def ai_detect_anomalies_for_expenses(
     expenses: Iterable[Expense],
     group: AccountGroup | None = None,
+    *,
+    hide_investments: bool = False,
 ) -> dict[int, list[str]]:
     """Evaluate a collection of expenses with Gemini AI forensic auditor.
 
@@ -189,6 +198,7 @@ def ai_detect_anomalies_for_expenses(
     expense_list = [
         e for e in expenses
         if e.direction == 'DEBIT' and not e.is_deleted and e.category_source != 'MATCH'
+        and not (hide_investments and e.category_id and e.category and e.category.name == INVESTMENT_CATEGORY)
     ]
     if not expense_list:
         return {}
@@ -201,7 +211,7 @@ def ai_detect_anomalies_for_expenses(
         to_update: list[Expense] = []
         now = timezone.now()
         for e in expense_list:
-            reasons = evaluate(e)
+            reasons = evaluate(e, hide_investments=hide_investments)
             if reasons:
                 results[e.pk] = reasons
                 if not (e.flag_reviewed and set(reasons) <= set(e.flag_reasons or [])):
@@ -217,7 +227,7 @@ def ai_detect_anomalies_for_expenses(
     items: list[dict[str, Any]] = []
     rule_hints_by_id: dict[int | None, list[str]] = {}
     for e in expense_list:
-        rule_hints = evaluate(e)
+        rule_hints = evaluate(e, hide_investments=hide_investments)
         rule_hints_by_id[e.pk] = rule_hints
         items.append({
             'id': e.pk,
@@ -242,7 +252,7 @@ def ai_detect_anomalies_for_expenses(
         batch_pks = {e.pk for e in expense_list if e.pk is not None}
         max_date = max(e.txn_date for e in expense_list)
         since_date = max_date - datetime.timedelta(days=LOOKBACK_DAYS)
-        hist_rows = (
+        hist_qs = (
             Expense.objects.filter(
                 group=target_group,
                 is_deleted=False,
@@ -253,8 +263,10 @@ def ai_detect_anomalies_for_expenses(
                 txn_date__lte=max_date,
             )
             .exclude(category_source='MATCH')
-            .values_list('pk', 'category__name', 'amount')
         )
+        if hide_investments:
+            hist_qs = hist_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        hist_rows = hist_qs.values_list('pk', 'category__name', 'amount')
         prior_by_cat: dict[str, list[float]] = {}
         all_by_cat: dict[str, list[float]] = {}
         for pk, cat_name, amt in hist_rows:
@@ -271,7 +283,7 @@ def ai_detect_anomalies_for_expenses(
 
     context: dict[str, Any] = {
         'group': getattr(target_group, 'name', 'Household'),
-        'audit_date': datetime.date.today().isoformat(),
+        'audit_date': timezone.localdate().isoformat(),
     }
     if category_medians:
         context['category_medians'] = category_medians
@@ -314,19 +326,26 @@ def ai_detect_anomalies_for_expenses(
     return final_flags
 
 
-def apply_flags(expense: Expense, save: bool = True, use_ai: bool = False) -> list[str]:
+def apply_flags(
+    expense: Expense,
+    save: bool = True,
+    use_ai: bool = False,
+    *,
+    hide_investments: bool = False,
+) -> list[str]:
     """Re-evaluate flags for an expense. A reviewed expense stays reviewed unless new reasons appear.
 
     Args:
         expense: Expense model instance to inspect.
         save: Whether to persist flags to database.
         use_ai: If True and AI is available, runs Gemini AI forensic audit; otherwise uses heuristics.
+        hide_investments: Exclude Investments-category history when evaluating for non-portfolio members.
     """
     if use_ai and ai.ai_available():
-        res = ai_detect_anomalies_for_expenses([expense])
+        res = ai_detect_anomalies_for_expenses([expense], hide_investments=hide_investments)
         return res.get(expense.pk, [])
 
-    reasons = evaluate(expense)
+    reasons = evaluate(expense, hide_investments=hide_investments)
     _update_flags(expense, reasons, save=save)
     return reasons
 
@@ -381,8 +400,6 @@ def ai_audit_expenses(
     Records the audit execution in ExpenseAuditRun for auditing and weekly rate-limiting guardrails.
     Returns the count of flagged anomalous expenses.
     """
-    from .analytics import INVESTMENT_CATEGORY
-
     qs = (
         Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
         .select_related('category', 'payment_source')
@@ -391,7 +408,7 @@ def ai_audit_expenses(
     if hide_investments:
         qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
     recent = list(qs[:limit])
-    flagged_map = ai_detect_anomalies_for_expenses(recent, group=group)
+    flagged_map = ai_detect_anomalies_for_expenses(recent, group=group, hide_investments=hide_investments)
     ExpenseAuditRun.objects.create(
         group=group,
         run_by=user if getattr(user, 'is_authenticated', False) else None,

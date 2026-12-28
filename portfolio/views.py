@@ -10,6 +10,7 @@ from functools import wraps
 from urllib.parse import quote
 
 from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib.auth.decorators import login_required
@@ -21,7 +22,7 @@ from django.views.decorators.http import require_POST
 from tracker.models import WebAuthnCredential
 
 from pftracker.utils import (
-    ZERO as _ZERO, feature_enabled, safe_redirect, pnl_pct as _pnl_pct,
+    ZERO as _ZERO, feature_enabled, get_household_config, safe_redirect, pnl_pct as _pnl_pct,
     fy_start_year, fy_label,
 )
 
@@ -437,33 +438,29 @@ def delete_us_stock(request, pk):
 # Page views
 # ---------------------------------------------------------------------------
 
+def _insight_cooldown_days(group=None) -> int:
+    """Resolve per-household AI insight cooldown days with global fallback."""
+    if group is not None:
+        try:
+            days = get_household_config(group).ai_cooldown_days
+            return max(0, min(int(days), 366))
+        except (ObjectDoesNotExist, TypeError, ValueError) as exc:
+            logger.debug("Falling back to global AI cooldown for group %s: %s", getattr(group, 'pk', None), exc)
+    days = InsightGenerationSettings.get_solo().cooldown_days
+    return max(0, min(int(days), 366))
+
+
 def _insight_cooldown_timedelta(group=None):
     """Per-household cooldown; falls back to global InsightGenerationSettings; DEBUG disables."""
     if settings.DEBUG:
         return datetime.timedelta(0)
-    # Per-household override
-    if group:
-        try:
-            days = group.config.ai_cooldown_days
-            days = max(0, min(int(days), 366))
-            return datetime.timedelta(days=days)
-        except Exception:
-            pass
-    # Global fallback
-    days = InsightGenerationSettings.get_solo().cooldown_days
-    days = max(0, min(int(days), 366))
-    return datetime.timedelta(days=days)
+    return datetime.timedelta(days=_insight_cooldown_days(group))
 
 
 def _insight_cooldown_hint(group=None):
     if settings.DEBUG:
         return None
-    if group:
-        try:
-            return group.config.ai_cooldown_days
-        except Exception:
-            pass
-    return InsightGenerationSettings.get_solo().cooldown_days
+    return _insight_cooldown_days(group)
 
 
 def _insight_can_generate(group):
@@ -879,7 +876,10 @@ def save_pf_fy_entry(request):
                 existing.interest = interest_val
                 existing.remarks = remarks
                 existing.is_baby = is_baby
-                existing.save()
+                existing.save(update_fields=[
+                    'account_name', 'fy_year', 'financial_year', 'date',
+                    'contribution', 'interest', 'remarks', 'is_baby',
+                ])
                 messages.success(request, f"PF for {account_name} ({fy_label(fy_year)}) updated successfully.")
             else:
                 PFEntry.objects.update_or_create(
@@ -908,10 +908,12 @@ def save_pf_fy_entry(request):
             if existing:
                 existing.contribution = (existing.contribution or Decimal('0')) + contrib_val
                 existing.interest = (existing.interest or Decimal('0')) + interest_val
+                update_fields = ['contribution', 'interest']
                 if remarks:
                     combined = f"{existing.remarks} · {remarks}" if existing.remarks else remarks
                     existing.remarks = combined[:255]
-                existing.save()
+                    update_fields.append('remarks')
+                existing.save(update_fields=update_fields)
                 messages.success(
                     request,
                     f"Added to existing PF for {account_name} ({fy_label(fy_year)}) — "

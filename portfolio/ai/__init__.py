@@ -8,7 +8,7 @@ Modularized architecture:
 """
 from __future__ import annotations
 
-from pftracker.ai_gateway import clean_json_text as _clean_json_text  # noqa: F401 — re-exported for backwards compatibility
+from pftracker.ai_gateway import clean_json_text as _clean_json_text
 
 from .builder import (
     _ACTIVE_SIP_THRESHOLD,

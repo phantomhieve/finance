@@ -54,6 +54,7 @@ from ._common import (
     _parse_month,
     _require_expenses,
     _visible_categories,
+    _wants_json,
 )
 
 
@@ -363,7 +364,7 @@ def _save_expense(request, form, previous_category=None, creating=False):
         obj.category_confidence = None
         obj.review_reason = ''
         obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
-    apply_flags(obj)
+    apply_flags(obj, hide_investments=_hides_investments(request))
     _unlink_stale_pair_if_non_transfer(obj)
     if _settle_if_transfer_or_credit(obj):
         obj.refresh_from_db()
@@ -405,10 +406,7 @@ def expense_quick_category(request, pk):
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
-    wants_json = (
-        request.headers.get('x-requested-with') == 'XMLHttpRequest'
-        or 'application/json' in request.headers.get('accept', '')
-    )
+    wants_json = _wants_json(request)
 
     learned = 0
     rule_status = 'unchanged'
@@ -482,10 +480,7 @@ def expense_triage(request, pk):
     decision = (request.POST.get('decision') or '').strip().lower()
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
-    wants_json = (
-        request.headers.get('x-requested-with') == 'XMLHttpRequest'
-        or 'application/json' in request.headers.get('accept', '')
-    )
+    wants_json = _wants_json(request)
 
     if decision not in ('expense', 'transfer', 'cc_payment'):
         if wants_json:
@@ -638,7 +633,8 @@ def expense_bulk_action(request):
             settle_internal_movements(group, min(dates), until=max(dates))
             auto_track_statement_payments(group)
         elif category.kind == 'SPEND':
-            Expense.objects.filter(group=group, paired_expense_id__in=ids).update(
+            item_ids = [e.pk for e in items]
+            Expense.objects.filter(group=group, paired_expense_id__in=item_ids).update(
                 paired_expense=None, updated_at=timezone.now(),
             )
         messages.success(
@@ -735,7 +731,7 @@ def expense_set_emi_tenure(request):
                 visible_qs.filter(is_emi=True, emi_reference=exp.emi_reference).update(emi_total_installments=total_val)
             messages.success(request, f"Updated tenure to {total_val} installments.")
 
-    if request.headers.get('x-requested-with') == 'XMLHttpRequest' or 'application/json' in request.headers.get('accept', ''):
+    if _wants_json(request):
         return JsonResponse({'ok': True, 'total': total_val, 'num': num_val})
     return safe_redirect(request, 'expenses_home')
 

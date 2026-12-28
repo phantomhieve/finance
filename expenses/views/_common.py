@@ -16,16 +16,31 @@ from django.urls import reverse
 
 from pftracker.utils import feature_enabled
 
+from ..ingestion import (
+    EXACT_AMOUNT_TOLERANCE,
+    SETTLE_WINDOW_DAYS,
+    is_card_payment_credit,
+    is_cc_bill_debit_eligible,
+    is_known_retail_merchant,
+    is_strong_cc_expense,
+    match_cc_bill_delta,
+)
 from ..models import Expense, ExpenseCategory, ManualSubscription
 from ..services import INVESTMENT_CATEGORY
 
 INLINE_SYNC_SECONDS = 20
 _OAUTH_STATE_KEY = 'expenses_gmail_oauth_state'
 _OAUTH_STATE_TTL = 600  # 10 minutes
-_VAULT_UNLOCK_KEY = 'portfolio_unlocked_at'  # shared with portfolio/jewellery (portfolio_unlock view)
 _MAX_STATEMENT_UNLOCK_ATTEMPTS = 5
 _MAX_STATEMENT_GROUP_UNLOCK_ATTEMPTS = 10
 _STATEMENT_LOCKOUT_SECONDS = 300
+
+
+def _wants_json(request) -> bool:
+    return (
+        request.headers.get('x-requested-with') == 'XMLHttpRequest'
+        or 'application/json' in request.headers.get('accept', '')
+    )
 
 
 def _require_expenses(view_func):
@@ -37,7 +52,7 @@ def _require_expenses(view_func):
         if request.user.group is None or not feature_enabled(request.user, 'expenses'):
             raise Http404
         if _expenses_locked(request):
-            if request.headers.get('x-requested-with') == 'XMLHttpRequest' or 'application/json' in request.headers.get('accept', ''):
+            if _wants_json(request):
                 return JsonResponse({'ok': False, 'locked': True, 'error': 'Expenses are locked. Unlock to continue.'}, status=403)
             nxt = request.get_full_path() if request.method == 'GET' else reverse('expenses_home')
             return redirect(reverse('portfolio_unlock') + '?next=' + quote(nxt))
@@ -181,9 +196,8 @@ def _manual_subs_payload(manual_subs) -> dict[str, dict]:
     }
 
 
-_COLLAPSE_WINDOW_DAYS = 5
-_EXACT_TOLERANCE = Decimal('1.00')
-_CC_FEE_TOLERANCE = Decimal('25.00')
+_COLLAPSE_WINDOW_DAYS = SETTLE_WINDOW_DAYS
+_EXACT_TOLERANCE = EXACT_AMOUNT_TOLERANCE
 
 
 def _is_transfer_row(e: Expense) -> bool:
@@ -199,43 +213,16 @@ def _is_transfer_row(e: Expense) -> bool:
 
 
 def _is_cc_payment_credit(e: Expense) -> bool:
-    if e.direction != 'CREDIT':
-        return False
-    if e.category and e.category.name == 'Credit Card Payment':
-        return True
-    if e.merchant == 'Credit Card Bill Payment':
-        return True
-    if e.payment_source and e.payment_source.kind == 'CREDIT_CARD':
-        if getattr(e, 'paired_expense_id', None):
-            return True
-        if e.category and e.category.kind == 'TRANSFER':
-            return True
-    return False
+    return is_card_payment_credit(e)
 
 
 def _is_cc_bill_debit_candidate(e: Expense) -> bool:
     if e.direction != 'DEBIT':
         return False
-    if e.category and e.category.name == 'Credit Card Payment':
-        return True
     is_card_source = bool(e.payment_source and e.payment_source.kind == 'CREDIT_CARD')
-    if is_card_source and e.channel != 'UPI':
+    if is_card_source and e.channel != 'UPI' and not (e.category and e.category.name == 'Credit Card Payment'):
         return False
-    from .. import parsing
-
-    checker = getattr(parsing, 'is_cc_bill_payment', None)
-    if callable(checker):
-        return bool(checker(e.merchant_raw, e.merchant, e.merchant_key, e.email_subject))
-    return False
-
-
-def _is_known_retail_debit(e: Expense) -> bool:
-    if _is_cc_bill_debit_candidate(e):
-        return False
-    from ..parsing import brand_category
-
-    bcat = brand_category(e.merchant_key, f'{e.merchant} {e.merchant_raw}')
-    return bool(bcat and bcat not in ('Credit Card Payment', 'Transfers'))
+    return is_strong_cc_expense(e)
 
 
 def _can_pair_debit(d: Expense, *, is_bill_debit: bool) -> bool:
@@ -245,7 +232,7 @@ def _can_pair_debit(d: Expense, *, is_bill_debit: bool) -> bool:
     if not is_bill_debit and not _is_transfer_row(d):
         if d.category and d.category.kind == 'SPEND':
             return False
-        if _is_known_retail_debit(d):
+        if is_known_retail_merchant(d):
             return False
     return True
 
@@ -378,16 +365,6 @@ def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investm
     for c in credit_legs:
         if c.pk in hidden_credits or not _is_cc_payment_credit(c):
             continue
-        cashback_cap = min(
-            Decimal('500.00'),
-            max(Decimal('50.00'), (c.amount * Decimal('0.05')).quantize(Decimal('0.01'))),
-        )
-        non_explicit_cap = min(
-            Decimal('250.00'),
-            (c.amount * Decimal('0.03')).quantize(Decimal('0.01')),
-        )
-        min_bill_debit = (c.amount * Decimal('0.80')).quantize(Decimal('0.01'))
-        min_non_explicit_debit = (c.amount * Decimal('0.90')).quantize(Decimal('0.01'))
         candidates = []
         for d in debits_by_currency.get(c.currency, ()):
             if d.pk in used_debits:
@@ -396,28 +373,22 @@ def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investm
             if gap > _COLLAPSE_WINDOW_DAYS:
                 continue
             is_bill_debit = _is_cc_bill_debit_candidate(d)
-            if (
-                d.payment_source
-                and d.payment_source.kind == 'CREDIT_CARD'
-                and not (_is_transfer_row(d) or is_bill_debit)
-            ):
-                continue
+            if not is_cc_bill_debit_eligible(d, strong_cc=is_bill_debit):
+                if not (d.payment_source and d.payment_source.kind == 'CREDIT_CARD' and _is_transfer_row(d)):
+                    continue
             if d.payment_source_id is not None and d.payment_source_id == c.payment_source_id:
                 continue
             if not _can_pair_debit(d, is_bill_debit=is_bill_debit):
                 continue
-            diff = c.amount - d.amount
-            if is_bill_debit:
-                if Decimal('0.00') < diff <= cashback_cap and d.amount >= min_bill_debit:
-                    candidates.append(d)
-                elif Decimal('0.00') < -diff <= _CC_FEE_TOLERANCE:
-                    candidates.append(d)
-            elif (
-                gap <= 2
-                and Decimal('0.00') < diff <= non_explicit_cap
-                and d.amount >= min_non_explicit_debit
-                and (_is_transfer_row(d) or d.channel in ('UPI', 'IMPS', 'NETBANKING', 'AUTO_DEBIT'))
-            ):
+            ok, _ = match_cc_bill_delta(
+                d.amount,
+                c.amount,
+                gap_days=gap,
+                strong_cc=is_bill_debit,
+                channel=d.channel,
+                is_transfer_debit=_is_transfer_row(d),
+            )
+            if ok:
                 candidates.append(d)
         if not candidates:
             continue

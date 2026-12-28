@@ -54,7 +54,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Base URL:     {base_url}")
         self.stdout.write(f"Client ID:    {client_id}")
         self.stdout.write(f"Model:        {model}")
-        self.stdout.write(f"API Key:      {'[Configured - ' + api_key[:4] + '...' + api_key[-4:] + ']' if api_key and len(api_key) > 8 else ('[Set]' if api_key else '[MISSING - Set SHAKTI_API_KEY in .env]')}")
+        self.stdout.write(f"API Key:      {'[Set]' if api_key else '[MISSING - Set SHAKTI_API_KEY in .env]'}")
         self.stdout.write(f"Active Provider: {getattr(settings, 'AI_PROVIDER', 'not set')}")
 
         if not api_key:

@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import datetime
 from decimal import Decimal
-import re
 from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
 from django.utils import timezone
 
 from .analytics import live
-from .categories import categories_by_name, categorise_expense
+from .categories import categories_by_name, categorise_expense, has_refund_credit_cue
 from .models import CardStatement, Expense, ExpenseCategory, PaymentSource, StatementLine
 from .parsing import (
     ParsedTransaction,
@@ -24,18 +23,16 @@ if TYPE_CHECKING:
     from tracker.models import AccountGroup, User
 
 SETTLE_WINDOW_DAYS = 5
+EXACT_AMOUNT_TOLERANCE = Decimal('1.00')
 CC_CASHBACK_MAX = Decimal('500.00')
 CC_CASHBACK_MIN_CAP = Decimal('50.00')
 CC_CASHBACK_RATIO = Decimal('0.05')
+CC_NON_EXPLICIT_CASHBACK_MAX = Decimal('250.00')
+CC_NON_EXPLICIT_CASHBACK_RATIO = Decimal('0.03')
 CC_FEE_MAX = Decimal('25.00')
 
-# Strictly linear O(N) refund/cashback/reward cue matcher (excludes "investment returns").
-_REFUND_KW_RE = re.compile(
-    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|charge[\s\-]?back|cash[\s\-]?back'
-    r'|credit[\s\-]?note|reward(?:s)?|(?:order|item|product|purchase)\s+return)\b',
-    re.I,
-)
-_NON_RETAIL_CATEGORIES = frozenset({'Credit Card Payment', 'Transfers', 'Investments'})
+NON_RETAIL_CATEGORIES = frozenset({'Credit Card Payment', 'Transfers', 'Investments'})
+NON_EXPLICIT_CC_CHANNELS = frozenset({'UPI', 'IMPS', 'NETBANKING', 'AUTO_DEBIT', 'OTHER'})
 
 
 def cc_cashback_cap(credit_amount: Decimal) -> Decimal:
@@ -57,22 +54,143 @@ def is_card_refund_credit(credit: Expense) -> bool:
             return True
         if is_card and not is_explicit_cc:
             return True
-    combined = f'{credit.merchant} {credit.merchant_raw} {credit.email_subject} {credit.notes}'
-    if _REFUND_KW_RE.search(combined) and not is_explicit_cc:
+    if (
+        has_refund_credit_cue(
+            credit.merchant, credit.merchant_raw, credit.email_subject, credit.notes,
+            include_rewards=True,
+        )
+        and not is_explicit_cc
+    ):
         return True
     if not is_explicit_cc:
         bcat = brand_category(credit.merchant_key, f'{credit.merchant} {credit.merchant_raw}')
-        if bcat and bcat not in _NON_RETAIL_CATEGORIES:
+        if bcat and bcat not in NON_RETAIL_CATEGORIES:
             return True
     return False
 
 
-def _is_known_retail_merchant(expense: Expense) -> bool:
-    """Return True if an expense's merchant matches a known non-transfer retail brand."""
-    if is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject):
+def is_strong_cc_expense(expense: Expense) -> bool:
+    """Return True when an expense carries an explicit credit-card bill payment signal."""
+    return (
+        is_cc_bill_payment(
+            expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject,
+        )
+        or (bool(expense.category_id) and expense.category is not None and expense.category.name == 'Credit Card Payment')
+    )
+
+
+def is_known_retail_merchant(expense: Expense) -> bool:
+    """Return True if an expense's merchant matches a known non-transfer, non-investment retail brand."""
+    if is_strong_cc_expense(expense):
         return False
     bcat = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
-    return bool(bcat and bcat not in _NON_RETAIL_CATEGORIES)
+    return bool(bcat and bcat not in NON_RETAIL_CATEGORIES)
+
+
+_is_known_retail_merchant = is_known_retail_merchant
+
+
+def is_card_payment_credit(credit: Expense) -> bool:
+    """Return True when a CREDIT row represents a credit card bill payment (excluding merchant refunds)."""
+    if credit.direction != 'CREDIT' or is_card_refund_credit(credit):
+        return False
+    return bool(
+        (credit.payment_source and credit.payment_source.kind == 'CREDIT_CARD')
+        or credit.merchant == 'Credit Card Bill Payment'
+        or (credit.category_id and credit.category is not None and credit.category.name == 'Credit Card Payment')
+        or is_cc_bill_payment(
+            credit.merchant_raw, credit.merchant, credit.merchant_key, credit.email_subject,
+        )
+    )
+
+
+def is_cc_bill_debit_eligible(debit: Expense, *, strong_cc: bool | None = None) -> bool:
+    """Return True if *debit* may pair with a transfer/CC-payment credit without swallowing user SPEND."""
+    if debit.direction != 'DEBIT':
+        return False
+    if debit.category_source == 'USER' and debit.category_id and debit.category is not None and debit.category.kind != 'TRANSFER':
+        return False
+    is_user_transfer = bool(
+        debit.category_source == 'USER' and debit.category_id and debit.category is not None and debit.category.kind == 'TRANSFER'
+    )
+    if strong_cc is None:
+        strong_cc = is_strong_cc_expense(debit)
+    if debit.payment_source and debit.payment_source.kind == 'CREDIT_CARD':
+        if not (is_user_transfer or (debit.channel == 'UPI' and strong_cc)):
+            return False
+    return True
+
+
+def match_cc_bill_delta(
+    debit_amt: Decimal,
+    credit_amt: Decimal,
+    *,
+    gap_days: int,
+    strong_cc: bool,
+    channel: str = 'OTHER',
+    is_transfer_debit: bool = False,
+) -> tuple[bool, Decimal]:
+    """Check whether (debit_amt, credit_amt) matches a CC bill cashback/reward or convenience-fee delta.
+
+    Returns ``(matched, abs_delta)``. Does NOT handle exact ±₹1 matches (handled in Pass 1).
+    """
+    diff = credit_amt - debit_amt
+    if diff > Decimal('0.00'):
+        if strong_cc:
+            cap = cc_cashback_cap(credit_amt)
+            ok = diff <= cap and debit_amt >= credit_amt * Decimal('0.80')
+            return ok, diff
+        if gap_days <= 2 and (is_transfer_debit or channel in NON_EXPLICIT_CC_CHANNELS):
+            cap = min(
+                CC_NON_EXPLICIT_CASHBACK_MAX,
+                (credit_amt * CC_NON_EXPLICIT_CASHBACK_RATIO).quantize(Decimal('0.01')),
+            )
+            ok = diff <= cap and debit_amt >= credit_amt * Decimal('0.90')
+            return ok, diff
+        return False, Decimal('0.00')
+    if strong_cc and Decimal('0.00') < (-diff) <= CC_FEE_MAX:
+        return True, -diff
+    return False, Decimal('0.00')
+
+
+def upgrade_paired_cc_debit(
+    debit: Expense,
+    target_cat: ExpenseCategory,
+    *,
+    transfer_cat: ExpenseCategory | None = None,
+    source_tag: str = 'MATCH',
+    confidence: float = 1.0,
+    now: datetime.datetime | None = None,
+) -> list[str]:
+    """Mutate *debit* in memory to reflect a paired CC/transfer match and return changed field names."""
+    changed: list[str] = []
+    can_upgrade_user_transfer = (
+        debit.category_source == 'USER'
+        and target_cat.name == 'Credit Card Payment'
+        and debit.category_id is not None
+        and (
+            (transfer_cat is not None and debit.category_id == transfer_cat.pk)
+            or (debit.category is not None and debit.category.name == 'Transfers')
+        )
+    )
+    if (debit.category_source != 'USER' or can_upgrade_user_transfer) and (
+        debit.category_id != target_cat.pk or debit.category_source != source_tag
+    ):
+        debit.category = target_cat
+        debit.category_source = source_tag
+        debit.category_confidence = confidence
+        changed.extend(['category', 'category_source', 'category_confidence'])
+    if debit.review_reason:
+        debit.review_reason = ''
+        changed.append('review_reason')
+    if source_tag == 'MATCH' and debit.is_flagged and not debit.flag_reviewed:
+        debit.is_flagged = False
+        debit.flag_reasons = []
+        changed.extend(['is_flagged', 'flag_reasons'])
+    if changed and now is not None:
+        debit.updated_at = now
+        changed.append('updated_at')
+    return changed
 
 
 def resolve_payment_source(
@@ -130,6 +248,7 @@ def build_expense(
     dedupe_key: str = '',
     statement: CardStatement | None = None,
     cats: dict[str, ExpenseCategory] | None = None,
+    subs: list[Any] | None = None,
 ) -> tuple[Expense, bool]:
     """Create (and categorise) an Expense from a ParsedTransaction. Returns (expense, created)."""
     if dedupe_key:
@@ -271,7 +390,7 @@ def build_expense(
     cats = cats or categories_by_name(group)
     from .subscriptions import match_expense_to_subscription
 
-    matched_sub = match_expense_to_subscription(expense)
+    matched_sub = match_expense_to_subscription(expense, subs=subs)
     if not matched_sub or not expense.category:
         categorise_expense(expense, cats)
     emi_cat = cats.get('Bills & Utilities') or cats.get('EMI & Loans')
@@ -354,19 +473,6 @@ def settle_internal_movements(
     bill, transfer = cats.get('Credit Card Payment'), cats.get('Transfers')
     window = datetime.timedelta(days=SETTLE_WINDOW_DAYS)
 
-    def _is_strong_cc(expense: Expense) -> bool:
-        return (
-            is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject)
-            or (bool(expense.category_id) and expense.category.name == 'Credit Card Payment')
-        )
-
-    def _is_card_payment_credit(c: Expense) -> bool:
-        return bool(
-            (c.payment_source and c.payment_source.kind == 'CREDIT_CARD')
-            or (c.category_id and c.category.name == 'Credit Card Payment')
-            or is_cc_bill_payment(c.merchant_raw, c.merchant, c.merchant_key, c.email_subject)
-        )
-
     paired_qs = Expense.objects.filter(
         group=group,
         is_deleted=False,
@@ -393,18 +499,11 @@ def settle_internal_movements(
     for d in raw_debits:
         if d.pk in already_paired_debit_ids:
             continue
-        is_user_transfer = bool(
-            d.category_source == 'USER' and d.category_id and d.category.kind == 'TRANSFER'
-        )
-        if d.category_source == 'USER' and d.category_id and d.category.kind != 'TRANSFER':
+        strong_cc = is_strong_cc_expense(d)
+        if not is_cc_bill_debit_eligible(d, strong_cc=strong_cc):
             continue
-        strong_cc = _is_strong_cc(d)
-        if d.source == 'MANUAL':
-            if d.category_id and d.category.kind != 'TRANSFER' and not strong_cc:
-                continue
-        if d.payment_source and d.payment_source.kind == 'CREDIT_CARD':
-            if not (is_user_transfer or (d.channel == 'UPI' and strong_cc)):
-                continue
+        if d.source == 'MANUAL' and d.category_id and d.category.kind != 'TRANSFER' and not strong_cc:
+            continue
         debits.append(d)
     if not debits:
         return []
@@ -429,7 +528,7 @@ def settle_internal_movements(
             continue
         if c.category_source == 'USER' and c.category_id and c.category.kind != 'TRANSFER':
             continue
-        is_cc_credit = _is_card_payment_credit(c)
+        is_cc_credit = is_card_payment_credit(c)
         if not c.payment_source_id and not is_cc_credit:
             continue
         if c.source == 'MANUAL':
@@ -459,29 +558,9 @@ def settle_internal_movements(
     now = timezone.now()
 
     def refile(expense: Expense, category: ExpenseCategory, *, source_tag: str = 'MATCH', confidence: float = 1.0) -> None:
-        changed = False
-        can_upgrade_user_transfer = (
-            expense.category_source == 'USER'
-            and bill is not None
-            and category.pk == bill.pk
-            and transfer is not None
-            and expense.category_id == transfer.pk
-        )
-        if expense.category_source != 'USER' or can_upgrade_user_transfer:
-            if expense.category_id != category.pk or expense.category_source != source_tag:
-                expense.category = category
-                expense.category_source = source_tag
-                expense.category_confidence = confidence
-                changed = True
-        if expense.review_reason:
-            expense.review_reason = ''
-            changed = True
-        if source_tag == 'MATCH' and expense.is_flagged and not expense.flag_reviewed:
-            expense.is_flagged = False
-            expense.flag_reasons = []
-            changed = True
-        if changed:
-            expense.updated_at = now
+        if upgrade_paired_cc_debit(
+            expense, category, transfer_cat=transfer, source_tag=source_tag, confidence=confidence, now=now,
+        ):
             modified[expense.pk] = expense
 
     def pair_legs(debit: Expense, credit: Expense, target_cat: ExpenseCategory) -> None:
@@ -501,14 +580,14 @@ def settle_internal_movements(
             settled.append(debit.pk)
 
     # Order debits so explicit CC bill payments claim matching card credits first.
-    ordered_debits = sorted(debits, key=lambda d: (0 if _is_strong_cc(d) else 1, d.txn_date, d.pk))
+    ordered_debits = sorted(debits, key=lambda d: (0 if is_strong_cc_expense(d) else 1, d.txn_date, d.pk))
 
     # Pass 1 — Exact amount (±₹1) dual-leg pairing within ±SETTLE_WINDOW_DAYS.
     for debit in ordered_debits:
         if debit.pk in used_debits:
             continue
-        strong_cc = _is_strong_cc(debit)
-        if not strong_cc and _is_known_retail_merchant(debit):
+        strong_cc = is_strong_cc_expense(debit)
+        if not strong_cc and is_known_retail_merchant(debit):
             continue
         candidates: list[tuple[int, Decimal, int, int, Expense, ExpenseCategory]] = []
         for c in credits:
@@ -518,11 +597,11 @@ def settle_internal_movements(
             if gap > SETTLE_WINDOW_DAYS:
                 continue
             amt_diff = abs(c.amount - debit.amount)
-            if amt_diff > Decimal('1.00'):
+            if amt_diff > EXACT_AMOUNT_TOLERANCE:
                 continue
             if debit.payment_source_id and c.payment_source_id and c.payment_source_id == debit.payment_source_id:
                 continue
-            is_card_credit = _is_card_payment_credit(c)
+            is_card_credit = is_card_payment_credit(c)
             if debit.source == 'MANUAL' and debit.category_id is None and not strong_cc and not is_card_credit:
                 continue
             if not debit.payment_source_id:
@@ -545,36 +624,30 @@ def settle_internal_movements(
     if bill:
         card_credits = [
             c for c in credits
-            if c.pk not in used_credits and _is_card_payment_credit(c)
+            if c.pk not in used_credits and is_card_payment_credit(c)
         ]
         delta_candidates: list[tuple[int, int, Decimal, int, int, Expense, Expense]] = []
         for debit in ordered_debits:
             if debit.pk in used_debits:
                 continue
-            strong_cc = _is_strong_cc(debit)
-            if not strong_cc:
-                if _is_known_retail_merchant(debit):
-                    continue
-                if debit.channel not in ('UPI', 'IMPS', 'NETBANKING', 'AUTO_DEBIT', 'OTHER'):
-                    continue
+            strong_cc = is_strong_cc_expense(debit)
+            if not strong_cc and is_known_retail_merchant(debit):
+                continue
             for c in card_credits:
                 if debit.payment_source_id and c.payment_source_id and c.payment_source_id == debit.payment_source_id:
                     continue
                 gap = abs((c.txn_date - debit.txn_date).days)
                 if gap > SETTLE_WINDOW_DAYS:
                     continue
-                diff = c.amount - debit.amount
-                if diff > Decimal('0.00'):
-                    if strong_cc:
-                        cap = cc_cashback_cap(c.amount)
-                        ok = diff <= cap and debit.amount >= c.amount * Decimal('0.80')
-                    else:
-                        cap = min(Decimal('250.00'), (c.amount * Decimal('0.03')).quantize(Decimal('0.01')))
-                        ok = gap <= 2 and diff <= cap and debit.amount >= c.amount * Decimal('0.90')
-                    if ok:
-                        delta_candidates.append((0 if strong_cc else 1, gap, diff, debit.pk, c.pk, debit, c))
-                elif strong_cc and Decimal('0.00') < (-diff) <= CC_FEE_MAX:
-                    delta_candidates.append((0, gap, -diff, debit.pk, c.pk, debit, c))
+                ok, delta = match_cc_bill_delta(
+                    debit.amount,
+                    c.amount,
+                    gap_days=gap,
+                    strong_cc=strong_cc,
+                    channel=debit.channel,
+                )
+                if ok:
+                    delta_candidates.append((0 if strong_cc else 1, gap, delta, debit.pk, c.pk, debit, c))
 
         delta_candidates.sort(key=lambda item: item[:5])
         for _, _, _, _, _, debit, credit in delta_candidates:
@@ -587,7 +660,7 @@ def settle_internal_movements(
         for debit in ordered_debits:
             if debit.pk in used_debits or debit.category_source in ('USER', 'MATCH'):
                 continue
-            strong_cc = _is_strong_cc(debit)
+            strong_cc = is_strong_cc_expense(debit)
             if debit.source == 'MANUAL' and not strong_cc:
                 continue
             matching_st = next(

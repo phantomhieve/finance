@@ -191,7 +191,7 @@ class USStockHoldingForm(forms.ModelForm):
     def clean_symbol(self):
         import re
         symbol = (self.cleaned_data.get('symbol') or '').strip().upper()
-        if not re.fullmatch(r'[A-Z0-9.\-]{1,15}', symbol):
+        if not re.fullmatch(r'[A-Z0-9][A-Z0-9.\-]{0,14}', symbol) or '..' in symbol:
             raise forms.ValidationError("Enter a valid stock ticker symbol (e.g. UBER, GOOGL).")
         return symbol
 
