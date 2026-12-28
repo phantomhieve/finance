@@ -6,7 +6,7 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from pydantic import BaseModel
 
@@ -144,18 +144,6 @@ class AIGateway:
             system = f"{system}\n\n{boundary_notice}" if system else boundary_notice
         return prompt, system
 
-    def _prepare_prompt_and_system(
-        self,
-        prompt: str,
-        system: str | None,
-        resolved_spec: ResolvedTaskConfig,
-        sanitize_input: bool | None,
-        use_boundary_tags: bool | None,
-    ) -> tuple[str, str | None]:
-        """Apply PII masking and nonced XML boundary isolation for untrusted inputs."""
-        prompt, system = self._sanitize_prompt_and_system(prompt, system, resolved_spec, sanitize_input)
-        return self._apply_boundary_isolation(prompt, system, resolved_spec, use_boundary_tags)
-
     @staticmethod
     def _build_cache_key(
         prefix: str,
@@ -187,6 +175,95 @@ class AIGateway:
             if bool(key) or bool(node.base_url):
                 return True
         return False
+
+    def _execute_with_failover(
+        self,
+        *,
+        task_type: TaskType,
+        target_model: str | None,
+        explicit_model: str | None,
+        preferred_node_id: str | None,
+        invoke: Callable[[Any, AINode, str, str], Any],
+        mode_label: str,
+        schema_name: str | None = None,
+    ) -> tuple[Any, AINode, str, float, bool]:
+        """Route across healthy nodes & API keys with automatic 429 rotation and failover."""
+        start_time = time.time()
+        attempted_errors: list[str] = []
+        fallback_used = False
+        first_node_id: str | None = None
+
+        for node, active_key in self.router.plan_execution_nodes(
+            task=task_type,
+            preferred_node_id=preferred_node_id,
+            cascade_fallback=True,
+        ):
+            if first_node_id is None:
+                first_node_id = node.id
+            elif node.id != first_node_id:
+                fallback_used = True
+
+            adapter = ProviderRegistry.get(node.provider)
+            if not adapter:
+                logger.warning("No adapter registered for provider '%s' on node '%s'", node.provider, node.id)
+                continue
+
+            exec_model = self._resolve_exec_model_for_node(node, target_model, task_type, explicit_model)
+            max_key_attempts = max(1, len(node.api_keys))
+            current_key = active_key
+
+            for key_attempt in range(max_key_attempts):
+                try:
+                    logger.debug(
+                        "Routing %s %s to node '%s' (%s, model '%s')",
+                        mode_label, task_type.value, node.id, node.provider, exec_model,
+                    )
+                    output = invoke(adapter, node, exec_model, current_key)
+                    self.circuit_breaker.record_success(node)
+                    latency = (time.time() - start_time) * 1000.0
+                    log_extra: dict[str, Any] = {
+                        "ai_node": node.id,
+                        "ai_provider": node.provider,
+                        "ai_model": exec_model,
+                        "ai_task": task_type.value,
+                        "duration_ms": round(latency, 2),
+                        "fallback_used": fallback_used,
+                    }
+                    if schema_name:
+                        log_extra["ai_schema"] = schema_name
+                    logger.info(
+                        "AI gateway %s completed (%s via %s/%s in %.1fms)",
+                        mode_label,
+                        task_type.value,
+                        node.id,
+                        exec_model,
+                        latency,
+                        extra=log_extra,
+                    )
+                    return output, node, exec_model, latency, fallback_used
+                except Exception as e:
+                    err_msg = scrub_diagnostics(str(e))
+                    logger.warning("%s generation failed on node '%s' (%s)", mode_label.capitalize(), node.id, type(e).__name__)
+                    attempted_errors.append(f"[{node.id}] {err_msg}")
+
+                    if self._is_rate_limit_error(err_msg):
+                        self.circuit_breaker.record_key_rate_limit(node, current_key, cooldown_seconds=60.0)
+                        if key_attempt + 1 < max_key_attempts:
+                            next_key, _ = self.circuit_breaker.get_active_key(node)
+                            if next_key and next_key != current_key:
+                                current_key = next_key
+                                continue
+                    else:
+                        self.circuit_breaker.record_failure(node, e)
+                    break
+
+        raise RuntimeError(
+            scrub_diagnostics(
+                f"All AI nodes failed {mode_label} generation for task '{task_type.value}'. "
+                f"Attempted {len(attempted_errors)} node(s):\n"
+                + "\n".join(attempted_errors)
+            )
+        )
 
     def generate_text(
         self,
@@ -252,102 +329,39 @@ class AIGateway:
             use_boundary_tags=use_boundary_tags,
         )
 
-        start_time = time.time()
-        attempted_errors: list[str] = []
-        fallback_used = False
-        first_node_id: str | None = None
-
-        for node, active_key in self.router.plan_execution_nodes(
-            task=task_type,
+        text, node, exec_model, latency, fallback_used = self._execute_with_failover(
+            task_type=task_type,
+            target_model=target_model,
+            explicit_model=explicit_model,
             preferred_node_id=preferred_node_id,
-            cascade_fallback=True,
-        ):
-            if first_node_id is None:
-                first_node_id = node.id
-            elif node.id != first_node_id:
-                fallback_used = True
-
-            adapter = ProviderRegistry.get(node.provider)
-            if not adapter:
-                logger.warning("No adapter registered for provider '%s' on node '%s'", node.provider, node.id)
-                continue
-
-            exec_model = self._resolve_exec_model_for_node(node, target_model, task_type, explicit_model)
-            max_key_attempts = max(1, len(node.api_keys))
-            current_key = active_key
-
-            for key_attempt in range(max_key_attempts):
-                try:
-                    logger.debug(
-                        "Routing %s to node '%s' (%s, model '%s')",
-                        task_type.value, node.id, node.provider, exec_model
-                    )
-                    text = adapter.generate_text(
-                        node=node,
-                        prompt=prompt,
-                        system=system,
-                        model=exec_model,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        api_key=current_key,
-                        task=task_type,
-                        **kwargs,
-                    )
-                    self.circuit_breaker.record_success(node)
-                    latency = (time.time() - start_time) * 1000.0
-                    logger.info(
-                        "AI gateway text completed (%s via %s/%s in %.1fms)",
-                        task_type.value,
-                        node.id,
-                        exec_model,
-                        latency,
-                        extra={
-                            "ai_node": node.id,
-                            "ai_provider": node.provider,
-                            "ai_model": exec_model,
-                            "ai_task": task_type.value,
-                            "duration_ms": round(latency, 2),
-                            "fallback_used": fallback_used,
-                        },
-                    )
-
-                    res = GatewayResult(
-                        node_id=node.id,
-                        provider=node.provider,
-                        model=exec_model,
-                        content=text,
-                        raw_text=text,
-                        task=task_type,
-                        latency_ms=latency,
-                        fallback_used=fallback_used,
-                    )
-                    if cache_key and cache_ttl:
-                        from django.core.cache import cache
-
-                        cache.set(cache_key, res, timeout=cache_ttl)
-                    return res
-                except Exception as e:
-                    err_msg = scrub_diagnostics(str(e))
-                    logger.warning("Attempt on node '%s' failed (%s)", node.id, type(e).__name__)
-                    attempted_errors.append(f"[{node.id}] {err_msg}")
-
-                    if self._is_rate_limit_error(err_msg):
-                        self.circuit_breaker.record_key_rate_limit(node, current_key, cooldown_seconds=60.0)
-                        if key_attempt + 1 < max_key_attempts:
-                            next_key, _ = self.circuit_breaker.get_active_key(node)
-                            if next_key and next_key != current_key:
-                                current_key = next_key
-                                continue
-                    else:
-                        self.circuit_breaker.record_failure(node, e)
-                    break
-
-        raise RuntimeError(
-            scrub_diagnostics(
-                f"All AI nodes failed for task '{task_type.value}'. Attempted {len(attempted_errors)} node(s):\n"
-                + "\n".join(attempted_errors)
-            )
+            mode_label="text",
+            invoke=lambda adapter, n, m, key: adapter.generate_text(
+                node=n,
+                prompt=prompt,
+                system=system,
+                model=m,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                api_key=key,
+                task=task_type,
+                **kwargs,
+            ),
         )
+        res = GatewayResult(
+            node_id=node.id,
+            provider=node.provider,
+            model=exec_model,
+            content=text,
+            raw_text=text,
+            task=task_type,
+            latency_ms=latency,
+            fallback_used=fallback_used,
+        )
+        if cache_key and cache_ttl:
+            from django.core.cache import cache
+
+            cache.set(cache_key, res, timeout=cache_ttl)
+        return res
 
     def generate_structured(
         self,
@@ -408,8 +422,8 @@ class AIGateway:
             if isinstance(cached_payload, dict):
                 try:
                     return schema.model_validate(cached_payload)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Cached structured payload invalid for %s: %s", schema.__name__, exc)
 
         # 3. Per-call random-nonce XML boundary isolation for untrusted payloads
         prompt, system = self._apply_boundary_isolation(
@@ -419,93 +433,31 @@ class AIGateway:
             use_boundary_tags=use_boundary_tags,
         )
 
-        start_time = time.time()
-        attempted_errors: list[str] = []
-        fallback_used = False
-        first_node_id: str | None = None
-
-        for node, active_key in self.router.plan_execution_nodes(
-            task=task_type,
+        structured_obj, _, _, _, _ = self._execute_with_failover(
+            task_type=task_type,
+            target_model=target_model,
+            explicit_model=explicit_model,
             preferred_node_id=preferred_node_id,
-            cascade_fallback=True,
-        ):
-            if first_node_id is None:
-                first_node_id = node.id
-            elif node.id != first_node_id:
-                fallback_used = True
-
-            adapter = ProviderRegistry.get(node.provider)
-            if not adapter:
-                logger.warning("No adapter registered for provider '%s' on node '%s'", node.provider, node.id)
-                continue
-
-            exec_model = self._resolve_exec_model_for_node(node, target_model, task_type, explicit_model)
-            max_key_attempts = max(1, len(node.api_keys))
-            current_key = active_key
-
-            for key_attempt in range(max_key_attempts):
-                try:
-                    logger.debug(
-                        "Routing structured %s to node '%s' (%s, model '%s')",
-                        task_type.value, node.id, node.provider, exec_model
-                    )
-                    structured_obj = adapter.generate_structured(
-                        node=node,
-                        schema=schema,
-                        prompt=prompt,
-                        system=system,
-                        model=exec_model,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        api_key=current_key,
-                        task=task_type,
-                        **kwargs,
-                    )
-                    self.circuit_breaker.record_success(node)
-                    latency = (time.time() - start_time) * 1000.0
-                    logger.info(
-                        "AI gateway structured completed (%s via %s/%s in %.1fms)",
-                        task_type.value,
-                        node.id,
-                        exec_model,
-                        latency,
-                        extra={
-                            "ai_node": node.id,
-                            "ai_provider": node.provider,
-                            "ai_model": exec_model,
-                            "ai_task": task_type.value,
-                            "ai_schema": schema.__name__,
-                            "duration_ms": round(latency, 2),
-                            "fallback_used": fallback_used,
-                        },
-                    )
-                    if cache_key and cache_ttl:
-                        from django.core.cache import cache
-
-                        cache.set(cache_key, structured_obj.model_dump(), timeout=cache_ttl)
-                    return structured_obj
-                except Exception as e:
-                    err_msg = scrub_diagnostics(str(e))
-                    logger.warning("Structured generation failed on node '%s' (%s)", node.id, type(e).__name__)
-                    attempted_errors.append(f"[{node.id}] {err_msg}")
-
-                    if self._is_rate_limit_error(err_msg):
-                        self.circuit_breaker.record_key_rate_limit(node, current_key, cooldown_seconds=60.0)
-                        if key_attempt + 1 < max_key_attempts:
-                            next_key, _ = self.circuit_breaker.get_active_key(node)
-                            if next_key and next_key != current_key:
-                                current_key = next_key
-                                continue
-                    else:
-                        self.circuit_breaker.record_failure(node, e)
-                    break
-
-        raise RuntimeError(
-            scrub_diagnostics(
-                f"All AI nodes failed structured generation for task '{task_type.value}'. Attempted:\n"
-                + "\n".join(attempted_errors)
-            )
+            mode_label="structured",
+            schema_name=schema.__name__,
+            invoke=lambda adapter, n, m, key: adapter.generate_structured(
+                node=n,
+                schema=schema,
+                prompt=prompt,
+                system=system,
+                model=m,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                api_key=key,
+                task=task_type,
+                **kwargs,
+            ),
         )
+        if cache_key and cache_ttl:
+            from django.core.cache import cache
+
+            cache.set(cache_key, structured_obj.model_dump(), timeout=cache_ttl)
+        return structured_obj
 
     def fetch_macro_grounding(self, prompt: str, **kwargs: Any) -> dict | None:
         """Fetch live macroeconomic indicators using search-grounded nodes."""

@@ -1895,9 +1895,7 @@ dialog textarea:focus {
   .v-segmented-item,
   .v-page-btn,
   .jw-opt,
-  .pf-member-chip,
-  .quick-stat-chip,
-  .exp-chip {
+  .pf-member-chip {
     min-height: 44px;
   }
 
@@ -1974,41 +1972,6 @@ dialog textarea:focus {
   border-radius: 7px !important;
   font-variant-numeric: tabular-nums;
 }
-
-/* Restrained surface gradients (no animated shimmer per DESIGN.md) */
-.hero-gradient,
-.hero-gradient-success,
-.hero-gradient-portfolio {
-  background: var(--v-sheet);
-  border: 1px solid var(--v-hairline);
-  position: relative;
-  overflow: hidden;
-}
-
-/* Interactive navigation cards (only lift clickable tiles on hover-capable devices) */
-.card-hover {
-  transition: transform 0.2s var(--v-ease-std), box-shadow 0.2s var(--v-ease-std), border-color 0.2s var(--v-ease-std);
-}
-@media (hover: hover) {
-  a.card-hover:hover,
-  button.card-hover:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.35), 0 2px 6px rgba(0, 0, 0, 0.20);
-    border-color: var(--v-hairline-strong);
-  }
-}
-
-/* Stat card compatibility */
-.stat-card {
-  background: var(--v-sheet);
-  border: 1px solid var(--v-hairline);
-  border-radius: 0.75rem;
-  padding: 0.875rem 1rem;
-}
-.stat-card-primary { border-color: color-mix(in oklch, var(--v-primary) 25%, transparent); }
-.stat-card-success { border-color: color-mix(in oklch, var(--v-gain) 25%, transparent); }
-.stat-card-error   { border-color: color-mix(in oklch, var(--v-outflow) 25%, transparent); }
-.stat-card-accent  { border-color: color-mix(in oklch, var(--v-accent) 25%, transparent); }
 
 /* Mobile table-to-card */
 .table-card {
@@ -2113,81 +2076,6 @@ dialog textarea:focus {
   padding: 0.75rem 0.875rem;
 }
 
-/* Monitor Gauge SVG */
-.mon-gauge-svg { width: 120px; height: 120px; }
-.mon-gauge-track { fill: none; stroke: var(--v-elevated); stroke-width: 8; }
-.mon-gauge-fill {
-  fill: none;
-  stroke-width: 8;
-  stroke-linecap: round;
-  transform: rotate(-90deg);
-  transform-origin: center;
-  transition: stroke-dasharray 0.6s var(--v-ease-expo);
-}
-.mon-gauge-text {
-  text-anchor: middle;
-  font-size: 16px;
-  font-weight: 700;
-  fill: var(--v-ink);
-}
-.mon-gauge-subtext {
-  text-anchor: middle;
-  font-size: 8px;
-  fill: var(--v-ink-muted);
-}
-
-/* Login & Unlock Vault Emblem */
-.vault-icon-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 88px;
-  height: 88px;
-  border-radius: 22px;
-  background: var(--v-sheet);
-  border: 1px solid color-mix(in oklch, var(--v-primary) 30%, transparent);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-}
-.vault-icon {
-  position: relative;
-  z-index: 1;
-}
-
-.login-scene {
-  min-height: 100dvh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
-  overflow: hidden;
-  padding: max(1rem, env(safe-area-inset-top, 0px)) 1rem max(1.5rem, env(safe-area-inset-bottom, 0px));
-  background: var(--v-ground);
-}
-
-.login-glow {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(90px);
-  pointer-events: none;
-  opacity: 0.25;
-}
-.login-glow-1 { width: 340px; height: 340px; top: -120px; left: -80px; background: var(--v-primary); }
-.login-glow-2 { width: 280px; height: 280px; bottom: -100px; right: -60px; background: var(--v-secondary); }
-.login-glow-3 { display: none; }
-
-/* Single subtle entrance choreography (disabled on scroll-restore & reduced-motion) */
-.stagger-1 { animation: stagger-in 0.28s 0.03s var(--v-ease-expo) both; }
-.stagger-2 { animation: stagger-in 0.28s 0.06s var(--v-ease-expo) both; }
-.stagger-3 { animation: stagger-in 0.28s 0.09s var(--v-ease-expo) both; }
-.stagger-4 { animation: stagger-in 0.28s 0.12s var(--v-ease-expo) both; }
-.stagger-5 { animation: stagger-in 0.28s 0.15s var(--v-ease-expo) both; }
-.stagger-6 { animation: stagger-in 0.28s 0.18s var(--v-ease-expo) both; }
-@keyframes stagger-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
 .animate-up {
   animation: animate-up 0.26s var(--v-ease-expo) both;
 }
@@ -2196,23 +2084,11 @@ dialog textarea:focus {
   to   { opacity: 1; transform: translateY(0); }
 }
 
-/* Status & Loading Indicators */
-.mon-status-ok  { background: var(--v-gain); }
-.mon-status-err { background: var(--v-outflow); }
-
 @keyframes spin-refresh {
   to { transform: rotate(360deg); }
 }
 .spinning .material-symbols-outlined {
   animation: spin-refresh 0.8s linear infinite;
-}
-
-.clickable-row {
-  cursor: pointer;
-  transition: background-color 0.12s var(--v-ease-std);
-}
-.clickable-row:hover {
-  background-color: var(--v-hover);
 }
 
 /* Micro-interactions */
@@ -2246,12 +2122,6 @@ dialog textarea:focus {
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.divider-fade {
-  border: none;
-  height: 1px;
-  background: var(--v-hairline-subtle);
-}
-
 /* Page Overlay Loader */
 .page-overlay {
   position: fixed;
@@ -2275,11 +2145,6 @@ dialog textarea:focus {
 @keyframes pg-spin {
   to { transform: rotate(360deg); }
 }
-
-/* Zerodha Breakdown Modal */
-.zerodha-breakdown-modal .td-pos { color: var(--v-gain); }
-.zerodha-breakdown-modal .amount-danger { color: var(--v-outflow); }
-.zerodha-breakdown-modal .td-bold { font-weight: 600; }
 
 /* Filter Chips & Precious-Metals Custody Tiles */
 .filter-pill {
@@ -2381,22 +2246,6 @@ dialog textarea:focus {
   background: hsl(var(--h) 42% 24% / 0.88);
   backdrop-filter: blur(6px);
 }
-.jw-type-badge.jw-badge-overlay {
-  color: #ffffff;
-  border-color: hsl(var(--h) 50% 68% / 0.42);
-  background: hsl(var(--h) 45% 24% / 0.86);
-}
-.jw-type-tile {
-  --h: 230;
-  background: color-mix(in oklch, hsl(var(--h) 38% 52%) 7%, var(--v-elevated));
-  border-bottom: 1px solid var(--v-hairline-subtle);
-}
-.jw-type-tile .jw-type-icon {
-  color: color-mix(in oklch, hsl(var(--h) 52% 66%) 72%, var(--v-ink-muted));
-}
-[data-theme="winter"] .jw-type-tile .jw-type-icon {
-  color: color-mix(in oklch, hsl(var(--h) 55% 42%) 78%, var(--v-ink-muted));
-}
 .jw-type-avatar {
   --h: 230;
   width: 2.75rem;
@@ -2456,79 +2305,6 @@ dialog textarea:focus {
   font-size: 1rem;
 }
 
-.section-group-header {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  padding: 1.25rem 0 0.5rem 0;
-  margin-top: 0.75rem;
-  margin-bottom: 0.5rem;
-  border-bottom: 1px solid var(--v-hairline-subtle);
-  position: relative;
-  scroll-margin-top: 6.5rem;
-}
-.section-group-header .section-icon {
-  font-size: 1.125rem;
-  color: var(--v-ink-muted);
-}
-.section-group-header h2 {
-  font-size: 1rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--v-ink);
-  margin: 0;
-  flex: 1;
-}
-
-/* Mobile Quick Stats Scroll & Member Chips */
-.quick-stats-scroll {
-  display: flex;
-  gap: 0.5rem;
-  overflow-x: auto;
-  padding: 0 0.125rem 0.5rem;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  scroll-snap-type: x proximity;
-}
-.quick-stats-scroll::-webkit-scrollbar { display: none; }
-
-.quick-stat-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.375rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.625rem;
-  background: var(--v-sheet);
-  border: 1px solid var(--v-hairline);
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: border-color 0.15s var(--v-ease-std), background-color 0.15s var(--v-ease-std);
-  text-decoration: none;
-  color: inherit;
-  scroll-snap-align: start;
-}
-.quick-stat-chip:hover {
-  border-color: var(--v-hairline-strong);
-  background: var(--v-hover);
-}
-.quick-stat-chip .qs-icon  { font-size: 1rem; color: var(--v-ink-muted); }
-.quick-stat-chip .qs-label { font-size: 0.6875rem; font-weight: 600; color: var(--v-ink-muted); }
-.quick-stat-chip .qs-value { font-size: 0.8125rem; font-weight: 700; font-variant-numeric: tabular-nums; }
-
-.pf-scroll-box {
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-}
-.pf-scroll-box table thead th {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  background: var(--v-elevated);
-  box-shadow: 0 1px 0 var(--v-hairline);
-}
-
 .pf-member-chip {
   display: inline-flex;
   align-items: center;
@@ -2551,8 +2327,6 @@ dialog textarea:focus {
 @media (max-width: 767px) {
   .card-body { padding: 0.875rem !important; }
   .card-body .card-title { font-size: 0.9375rem; }
-  .section-group-header { margin-top: 0.5rem; padding: 0.875rem 0 0.375rem 0; }
-  .stat-card { padding: 0.75rem; }
 }
 
 /* Expenses Components */
@@ -2607,60 +2381,6 @@ dialog textarea:focus {
   z-index: 10;
   background: var(--v-elevated);
   border-bottom: 1px solid var(--v-hairline-subtle);
-}
-
-.exp-attn {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  min-height: 2.75rem;
-  padding: 0.625rem 0.75rem;
-  border-radius: 0.625rem;
-  transition: background-color 0.15s var(--v-ease-std);
-  cursor: pointer;
-}
-.exp-attn:hover {
-  background: color-mix(in oklch, var(--v-ink) 6%, transparent);
-}
-.exp-attn + .exp-attn { border-top: 1px solid var(--v-hairline-subtle); }
-.exp-attn-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 2.25rem;
-  height: 2.25rem;
-  border-radius: 0.625rem;
-}
-.exp-attn-icon .material-symbols-outlined { font-size: 1.15rem; }
-
-.exp-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  flex-shrink: 0;
-  padding: 0.5rem 0.85rem 0.5rem 0.65rem;
-  border-radius: 0.75rem;
-  font-size: 0.8125rem;
-  font-weight: 700;
-  white-space: nowrap;
-  text-align: left;
-  background: var(--v-sheet);
-  border: 1px solid var(--v-hairline);
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  transition: background-color 0.15s var(--v-ease-std), border-color 0.15s var(--v-ease-std);
-}
-.exp-chip:hover {
-  background: var(--v-hover);
-  border-color: var(--v-hairline-strong);
-}
-.exp-chip .material-symbols-outlined { font-size: 1.2rem; }
-.exp-chip-label {
-  display: block;
-  font-size: 0.6875rem;
-  font-weight: 600;
-  color: var(--v-ink-muted);
 }
 
 .exp-cat-row {
@@ -2811,9 +2531,7 @@ dialog textarea:focus {
   .v-segmented-item,
   .v-page-btn,
   .jw-opt,
-  .pf-member-chip,
-  .quick-stat-chip,
-  .exp-chip {
+  .pf-member-chip {
     min-height: 44px;
   }
 }

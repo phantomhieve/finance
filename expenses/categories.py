@@ -9,9 +9,12 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count, F
+from django.db.models.signals import post_delete, post_save
+from django.dispatch import receiver
 from django.utils import timezone
 
 from . import ai
@@ -24,6 +27,8 @@ from .parsing import (
     _is_google_gemini_descriptor,
     brand_category,
     canonical_merchant_key,
+    classify_upi_payee,
+    is_cc_bill_payment,
 )
 
 if TYPE_CHECKING:
@@ -119,28 +124,74 @@ _CC_BILL_CREDIT_KEYWORDS = (
     'credit card bill', 'credit card payment', 'card payment',
     'bill payment', 'payment received', 'auto-debit', 'autopay', 'vpa club@axisb',
 )
-_REFUND_CREDIT_KEYWORDS = (
-    'refund', 'reversal', 'cashback', 'chargeback', 'reversed', 'credit note', 'credit-note',
-)
-# Strictly linear O(N) cue detector for genuine refunds/reversals/cashback (avoids false hits on "investment returns").
+# Strictly linear O(N) cue detectors for genuine refunds/reversals/cashback (avoids false hits on "investment returns").
 _REFUND_CREDIT_RE = re.compile(
     r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|cash[\s\-]?back|charge[\s\-]?back'
     r'|credit[\s\-]?note|(?:order|item|product|purchase)\s+return)\b',
     re.I,
 )
+_REFUND_WITH_REWARD_RE = re.compile(
+    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|cash[\s\-]?back|charge[\s\-]?back'
+    r'|credit[\s\-]?note|reward(?:s)?|(?:order|item|product|purchase)\s+return)\b',
+    re.I,
+)
 _HUF_MARKER_RE = re.compile(r'\bhuf\b', re.I)
 _ALPHA_WORD_RE = re.compile(r'[a-z]+')
+_MEMBER_TOKENS_CACHE_TTL = 300
 
 
-def _has_refund_credit_cue(
+def has_refund_credit_cue(
     merchant: str = '',
     merchant_raw: str = '',
     email_subject: str = '',
     notes: str = '',
+    *,
+    include_rewards: bool = False,
 ) -> bool:
     """Return True when a credit carries an explicit refund, cashback, reversal, chargeback, or credit-note cue."""
     combined = f'{merchant or ""} {merchant_raw or ""} {email_subject or ""} {notes or ""}'
-    return bool(_REFUND_CREDIT_RE.search(combined))
+    rx = _REFUND_WITH_REWARD_RE if include_rewards else _REFUND_CREDIT_RE
+    return bool(rx.search(combined))
+
+
+_has_refund_credit_cue = has_refund_credit_cue
+
+
+def _member_tokens_cache_key(group_id: int) -> str:
+    return f'exp_group_member_tokens:{group_id}'
+
+
+def _get_group_member_name_tokens(group: AccountGroup) -> list[tuple[list[str], list[str]]]:
+    """Return cached (first_name_tokens, last_name_tokens) pairs for members of *group*."""
+    key = _member_tokens_cache_key(group.pk)
+    created = getattr(group, 'created_at', None)
+    stamp = created.isoformat() if created is not None else ''
+    cached = cache.get(key)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == stamp:
+        return cached[1]
+    token_pairs: list[tuple[list[str], list[str]]] = []
+    for first_name, last_name in group.members.values_list('first_name', 'last_name'):
+        f_tokens = [w for w in _ALPHA_WORD_RE.findall((first_name or '').lower()) if len(w) >= 3]
+        l_tokens = [w for w in _ALPHA_WORD_RE.findall((last_name or '').lower()) if len(w) >= 3]
+        if f_tokens or l_tokens:
+            token_pairs.append((f_tokens, l_tokens))
+    cache.set(key, (stamp, token_pairs), timeout=_MEMBER_TOKENS_CACHE_TTL)
+    return token_pairs
+
+
+def _invalidate_group_member_tokens(group_id: int | None) -> None:
+    if group_id is not None:
+        cache.delete(_member_tokens_cache_key(group_id))
+
+
+@receiver(post_save, sender=get_user_model())
+def _clear_member_tokens_on_user_save(sender, instance, **kwargs) -> None:
+    _invalidate_group_member_tokens(getattr(instance, 'group_id', None))
+
+
+@receiver(post_delete, sender=get_user_model())
+def _clear_member_tokens_on_user_delete(sender, instance, **kwargs) -> None:
+    _invalidate_group_member_tokens(getattr(instance, 'group_id', None))
 
 
 def _is_household_member_or_huf_credit(expense: Expense) -> bool:
@@ -155,35 +206,13 @@ def _is_household_member_or_huf_credit(expense: Expense) -> bool:
     sender_words = set(_ALPHA_WORD_RE.findall(raw.lower()))
     if not sender_words:
         return False
-    for first_name, last_name in expense.group.members.values_list('first_name', 'last_name'):
-        f_tokens = [w for w in _ALPHA_WORD_RE.findall((first_name or '').lower()) if len(w) >= 3]
-        l_tokens = [w for w in _ALPHA_WORD_RE.findall((last_name or '').lower()) if len(w) >= 3]
+    for f_tokens, l_tokens in _get_group_member_name_tokens(expense.group):
         if f_tokens and l_tokens:
             if all(tok in sender_words for tok in f_tokens) and all(tok in sender_words for tok in l_tokens):
                 return True
         elif len(f_tokens) >= 2 and all(tok in sender_words for tok in f_tokens):
             return True
     return False
-
-# Fallback UPI payee detectors used if parsing.classify_upi_payee / is_cc_bill_payment is unavailable.
-_FALLBACK_CC_BILL_RE = re.compile(
-    r'(?:^|[\s*xX·\-])(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
-    r'excc@|amexcc|amex\.|aebc|bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
-    r'cc\.\d+@axisbank)\b',
-    re.I,
-)
-_FALLBACK_COMMERCIAL_UPI_RE = re.compile(
-    r'(?:^|\b)(?:paytmqr|paytm\.s|bharatpe|vyapar|q\d+@(?:ybl|ibl|axl)|'
-    r'gpay-\d+@okbiz|rzp|razorpay|cashfree|cf\.|'
-    r'billdesk|payu|pinelabs|pos\.|upi/p2m/)|[a-z0-9._\-]@okbiz',
-    re.I,
-)
-_FALLBACK_PERSONAL_VPA_RE = re.compile(
-    r'(?:^upi\s*·\s*|\b\d{4,}@[a-z0-9._\-]+|'
-    r'@[a-z0-9._\-]*(?:ybl|ibl|axl|okhdfcbank|okaxis|okicici|oksbi|upi|'
-    r'pthdfc|ptsbi|ptaxis|ptyes|apl|airtel|jio)\b|upi/p2[pa]/)',
-    re.I,
-)
 
 
 @dataclass(frozen=True)
@@ -264,44 +293,24 @@ def _rule_for(group: AccountGroup, merchant_key: str) -> MerchantRule | None:
 
 
 def _is_cc_bill_payment(expense: Expense) -> bool:
-    from . import parsing
-
-    fn = getattr(parsing, 'is_cc_bill_payment', None)
-    if callable(fn):
-        return bool(
-            fn(
-                expense.merchant_raw or '',
-                merchant=expense.merchant or '',
-                merchant_key=expense.merchant_key or '',
-                raw_hint=expense.email_subject or '',
-            )
-        )
-    combined = f'{expense.merchant or ""} {expense.merchant_raw or ""} {expense.email_subject or ""}'
-    return bool(_FALLBACK_CC_BILL_RE.search(combined))
-
-
-def _classify_upi_payee(expense: Expense) -> str:
-    """Return 'CC_BILL' | 'MERCHANT' | 'AMBIGUOUS_UPI' via parsing.classify_upi_payee (or fallback)."""
-    from . import parsing
-
-    fn = getattr(parsing, 'classify_upi_payee', None)
-    if callable(fn):
-        return fn(
+    return bool(
+        is_cc_bill_payment(
             expense.merchant_raw or '',
             merchant=expense.merchant or '',
             merchant_key=expense.merchant_key or '',
             raw_hint=expense.email_subject or '',
         )
-    combined = f'{expense.merchant or ""} {expense.merchant_raw or ""} {expense.email_subject or ""}'
-    if _FALLBACK_CC_BILL_RE.search(combined):
-        return 'CC_BILL'
-    if brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}'):
-        return 'MERCHANT'
-    if _FALLBACK_COMMERCIAL_UPI_RE.search(combined):
-        return 'MERCHANT'
-    if _FALLBACK_PERSONAL_VPA_RE.search(combined) or '@' in (expense.merchant or ''):
-        return 'AMBIGUOUS_UPI'
-    return 'MERCHANT'
+    )
+
+
+def _classify_upi_payee(expense: Expense) -> str:
+    """Return 'CC_BILL' | 'MERCHANT' | 'AMBIGUOUS_UPI' via parsing.classify_upi_payee."""
+    return classify_upi_payee(
+        expense.merchant_raw or '',
+        merchant=expense.merchant or '',
+        merchant_key=expense.merchant_key or '',
+        raw_hint=expense.email_subject or '',
+    )
 
 
 def is_ambiguous_upi_debit(

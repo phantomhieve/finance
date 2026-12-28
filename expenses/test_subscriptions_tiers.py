@@ -756,7 +756,8 @@ class SubscriptionTiersTestCase(TestCase):
             ('parsing._MERCHANT_UPI_VPA_RE (x)', parsing._MERCHANT_UPI_VPA_RE, 'x' * 5000 + '!'),
             ('parsing._MERCHANT_UPI_VPA_RE (-rzp)', parsing._MERCHANT_UPI_VPA_RE, '-rzp' * 2000 + '!'),
             ('parsing._TRAILING_REWARD_PTS', parsing._TRAILING_REWARD_PTS, ' ' * 5000 + '!'),
-            ('categories._FALLBACK_COMMERCIAL_UPI_RE', exp_categories._FALLBACK_COMMERCIAL_UPI_RE, 'a.' * 5000 + '!'),
+            ('categories._REFUND_CREDIT_RE', exp_categories._REFUND_CREDIT_RE, 'refund ' * 2000 + '!'),
+            ('categories._REFUND_WITH_REWARD_RE', exp_categories._REFUND_WITH_REWARD_RE, 'cash-' * 2000 + '!'),
         ]
         for label, pat, payload in cases:
             t0 = time.perf_counter()

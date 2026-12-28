@@ -32,15 +32,12 @@ from ..models import (
 )
 from ..services import (
     INVESTMENT_CATEGORY,
-    ai_categorise_pending,
     ensure_default_categories,
-    reconcile_refunds,
-    settle_internal_movements,
 )
 from ..statements import (
-    auto_track_statement_payments,
     card_family_ids,
     retry_locked_statements as _default_retry_locked_statements,
+    run_post_statement_pipeline,
 )
 from ..sync import sync_account
 from ._common import (
@@ -83,11 +80,14 @@ def expenses_settings(request):
         rules_qs = rules_qs.exclude(category__name=INVESTMENT_CATEGORY)
 
     accounts_list = list(GmailAccount.objects.filter(group=group).select_related('user'))
+    exp_count_filter = Q(expenses__is_deleted=False)
+    if hide_inv:
+        exp_count_filter &= ~Q(expenses__category__name=INVESTMENT_CATEGORY)
     sources_list = list(
         PaymentSource.objects.filter(group=group)
         .select_related('owner')
         .annotate(
-            n=Count('expenses', filter=Q(expenses__is_deleted=False), distinct=True),
+            n=Count('expenses', filter=exp_count_filter, distinct=True),
             stmt_n=Count('statements', distinct=True),
         )
     )
@@ -187,7 +187,7 @@ def gmail_callback(request):
     account.refresh_token = tokens['refresh_token']
     account.is_active = True
     account.last_error = ''
-    account.save()
+    account.save(update_fields=['refresh_token_enc', 'is_active', 'last_error'])
 
     result = sync_account(account, time_budget=INLINE_SYNC_SECONDS)
     tail = '' if result.complete else ' The rest of your history will import in the background.'
@@ -303,10 +303,10 @@ def source_save(request, pk=None):
                         else:
                             _clear_unlock_lockout(sid, request.user.pk, request=request)
                     if unlocked:
-                        reconcile_refunds(group)
-                        settle_internal_movements(group, timezone.localdate() - datetime.timedelta(days=60))
-                        auto_track_statement_payments(group)
-                        ai_categorise_pending(group)
+                        run_post_statement_pipeline(
+                            group,
+                            timezone.localdate() - datetime.timedelta(days=60),
+                        )
         if locked_out_remaining:
             messages.error(
                 request,
@@ -360,7 +360,15 @@ def source_merge(request, pk):
         messages.error(request, 'Choose a different card or account to merge into.')
         return redirect(reverse('expenses_settings') + '#cards')
     target = get_object_or_404(PaymentSource, pk=int(target_raw), group=group)
+    hide_inv = _hides_investments(request)
     with transaction.atomic():
+        visible_exp_count = None
+        if hide_inv:
+            visible_exp_count = (
+                Expense.objects.filter(group=group, payment_source=source, is_deleted=False)
+                .exclude(category__name=INVESTMENT_CATEGORY)
+                .count()
+            )
         moved_exp = Expense.objects.filter(group=group, payment_source=source).update(payment_source=target)
         moved_st = CardStatement.objects.filter(group=group, payment_source=source).update(payment_source=target)
         ManualSubscription.objects.filter(group=group, payment_source=source).update(payment_source=target)
@@ -369,9 +377,10 @@ def source_merge(request, pk):
             target.save(update_fields=['statement_password_enc'])
         src_name = source.display_name
         source.delete()
+    shown_exp = visible_exp_count if hide_inv else moved_exp
     messages.success(
         request,
-        f'Merged {src_name} into {target.display_name} ({moved_exp} transaction{"s" if moved_exp != 1 else ""}, {moved_st} statement{"s" if moved_st != 1 else ""}).',
+        f'Merged {src_name} into {target.display_name} ({shown_exp} transaction{"s" if shown_exp != 1 else ""}, {moved_st} statement{"s" if moved_st != 1 else ""}).',
     )
     return redirect(reverse('expenses_settings') + '#cards')
 

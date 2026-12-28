@@ -2,6 +2,7 @@ import datetime
 import logging
 import re
 from decimal import Decimal, InvalidOperation
+from urllib.parse import quote
 
 import cloudscraper
 import requests
@@ -27,10 +28,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
-
-def _sum_qs(qs, field):
-    return qs.aggregate(t=Sum(field))['t'] or _ZERO
-
 
 def _parse_inr(value):
     """Parse '₹15,981', '₹2,75,000', '1234.56', or '' → Decimal (returns _ZERO on failure)."""
@@ -552,32 +549,6 @@ def build_goal_roadmap(group, total_value, today=None, exclude_real_estate=False
 # ---------------------------------------------------------------------------
 # Portfolio summary
 # ---------------------------------------------------------------------------
-
-def without_real_estate(summary, group):
-    """Re-base headline totals, allocation, FY performance and goals on the portfolio minus real estate."""
-    total_value = summary['total_value'] - summary['real_estate_current']
-    total_invested = summary['total_invested'] - summary['real_estate_invested']
-    total_returns = total_value - total_invested
-    need_snap = bool(summary.get('fy_performance') or summary.get('goal_roadmap'))
-    opening_snap = _fy_opening_snapshot(group, fy_start_year(datetime.date.today())) if need_snap else None
-    return {
-        **summary,
-        'total_value': total_value,
-        'total_invested': total_invested,
-        'total_returns': total_returns,
-        'return_pct': _pct(total_returns, total_invested),
-        'assets': [dict(a, pct=_pct(a['value'], total_value))
-                   for a in summary['assets'] if a['name'] != 'Real Estate'],
-        'consolidated': [dict(c, pct=_pct(c['value'], total_value))
-                         for c in summary['consolidated'] if c['name'] != 'Real Estate'],
-        'fy_performance': summary['fy_performance'] and get_fy_performance(
-            group, total_value, total_invested, exclude_real_estate=True, opening_snap=opening_snap),
-        'goal_roadmap': build_goal_roadmap(
-            group, total_value, exclude_real_estate=True,
-            real_estate_value=summary['real_estate_current'], opening_snap=opening_snap,
-        ) if summary.get('goal_roadmap') else None,
-    }
-
 
 def summarize_us_stocks(holdings):
     """Group USStockHolding vest lots by ticker symbol into summary rows sorted by value."""
@@ -1250,8 +1221,8 @@ def _fetch_goodreturns_rate(cfg, date_str):
             rate = _parse_inr(raw)
             if rate > 0:
                 return rate
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("goodreturns.in %s JSON fetch failed: %s", cfg['path'], exc)
 
     try:
         resp = _scraper.get(url, timeout=15)
@@ -1311,22 +1282,29 @@ def _fetch_usd_inr_rate():
     return None
 
 
+_STOCK_SYMBOL_RE = re.compile(r'^[A-Z0-9][A-Z0-9.\-]{0,14}$')
+
+
 def _fetch_stock_price_usd(symbol):
     """Fetch the current stock price in USD via Yahoo Finance chart API."""
-    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+    clean_sym = (symbol or '').strip().upper()
+    if not _STOCK_SYMBOL_RE.fullmatch(clean_sym) or '..' in clean_sym:
+        logger.warning("Refusing to fetch Yahoo Finance price for invalid symbol %r", symbol)
+        return None
+    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{quote(clean_sym, safe="")}'
     try:
-        resp = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
+        resp = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10, allow_redirects=False)
         if resp.status_code != 200:
-            logger.warning("Yahoo Finance %s returned %s", symbol, resp.status_code)
+            logger.warning("Yahoo Finance %s returned %s", clean_sym, resp.status_code)
             return None
         data = resp.json()
         meta = data.get('chart', {}).get('result', [{}])[0].get('meta', {})
         price = meta.get('regularMarketPrice')
         if price and price > 0:
-            logger.info("Yahoo Finance %s: $%.2f", symbol, price)
+            logger.info("Yahoo Finance %s: $%.2f", clean_sym, price)
             return round(price, 2)
     except Exception as e:
-        logger.warning("Yahoo Finance %s fetch failed: %s", symbol, e)
+        logger.warning("Yahoo Finance %s fetch failed: %s", clean_sym, e)
     return None
 
 

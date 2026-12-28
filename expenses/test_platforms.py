@@ -78,6 +78,13 @@ class PlatformCanonicalFoldingTests(TestCase):
             ('AWS INDIA CLOUD', 'AWS', 'AWS', 'Subscriptions'),
             ('AMAZON FRESH BLR', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
             ('AMZN FRESH', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('AMAZON PAY IN GROCERY', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('AMAZON PAY INDIA GROCERY', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('AMAZON PAY GROCERY', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('AMAZON GROCERY', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('AMZN GROCERY', 'Amazon Fresh', 'AMAZONFRESH', 'Groceries'),
+            ('SHREE SAI GROCERY', 'Shree Sai Grocery', 'SHREESAIGROCERY', 'Groceries'),
+            ('LOCAL GROCERIES HUB', 'Local Groceries Hub', 'LOCALGROCERIESHUB', 'Groceries'),
             # Swiggy vs Instamart vs Swiggy One
             ('SWIGGY*INSTAMART', 'Swiggy Instamart', 'SWIGGYINSTAMART', 'Groceries'),
             ('INSTAMART', 'Swiggy Instamart', 'SWIGGYINSTAMART', 'Groceries'),
@@ -770,3 +777,46 @@ class Migration0017PlatformBackfillTests(TestCase):
         self.assertEqual((meesho_bank.category.name, meesho_bank.category_source), ('Refunds', 'KEYWORD'))
         self.assertEqual((linked_refund.category.name, linked_refund.category_source), ('Refunds', 'KEYWORD'))
         self.assertEqual((user_marked.category.name, user_marked.category_source), ('Refunds', 'USER'))
+
+
+class Migration0018AmazonGroceryTests(TestCase):
+    def test_migration_0018_seeds_amazon_grocery_brands_and_keywords_idempotently(self):
+        import importlib
+        from django.apps import apps as django_apps
+        from .models import KeywordKnowledge
+
+        mig = importlib.import_module('expenses.migrations.0018_icici_amazon_grocery_knowledge')
+
+        # Simulate stale AI brand and missing keywords before migration
+        BrandKnowledge.objects.update_or_create(
+            merchant_key='AMAZONPAYGROCERY',
+            defaults={
+                'display_name': 'Amazon',
+                'category_name': 'Shopping',
+                'icon': 'package_2',
+                'source': 'AI',
+                'confidence': 0.8,
+            },
+        )
+        KeywordKnowledge.objects.filter(keyword__in=('GROCERY', 'GROCERIES')).delete()
+
+        # Run twice to verify strict idempotency
+        mig.seed_amazon_grocery_knowledge(django_apps, None)
+        mig.seed_amazon_grocery_knowledge(django_apps, None)
+
+        for key in ('AMAZONPAYGROCERY', 'AMAZONPAYGROCERIES', 'AMAZONGROCERY', 'AMAZONGROCERIES', 'AMZNGROCERY'):
+            bk = BrandKnowledge.objects.get(merchant_key=key)
+            self.assertEqual((bk.display_name, bk.category_name, bk.source), ('Amazon Fresh', 'Groceries', 'SEED'))
+
+        for kw in ('GROCERY', 'GROCERIES'):
+            kk = KeywordKnowledge.objects.get(keyword=kw)
+            self.assertEqual(kk.category_name, 'Groceries')
+
+        # Regular Amazon Pay remains Shopping while Amazon Pay In Grocery resolves to Amazon Fresh / Groceries
+        disp, key = normalize_merchant('AMAZON PAY IN GROCERY')
+        self.assertEqual((disp, key), ('Amazon Fresh', 'AMAZONFRESH'))
+        self.assertEqual(brand_category(key, f'{disp} AMAZON PAY IN GROCERY'), 'Groceries')
+
+        disp_pay, key_pay = normalize_merchant('AMAZON PAY')
+        self.assertEqual((disp_pay, key_pay), ('Amazon', 'AMAZON'))
+        self.assertEqual(brand_category(key_pay, f'{disp_pay} AMAZON PAY'), 'Shopping')

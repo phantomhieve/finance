@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from decimal import Decimal
@@ -6,6 +7,8 @@ from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from portfolio.models import CommodityPrice
 from .utils import delete_cached_thumbnails
+
+logger = logging.getLogger(__name__)
 
 
 def jewellery_photo_path(instance, filename):
@@ -189,6 +192,6 @@ def cleanup_jewellery_thumbnails_on_delete(sender, instance, **kwargs):
             delete_cached_thumbnails(photo_path)
             if os.path.exists(photo_path):
                 os.remove(photo_path)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("Failed to clean up jewellery photo files for item %s: %s", instance.pk, exc)
 

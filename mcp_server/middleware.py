@@ -42,7 +42,6 @@ READ_ONLY_TOOLS = frozenset({
     'get_jewellery_items',
     'list_mcp_audit_log',
 })
-WRITE_TOOL_PREFIXES = ('add_', 'update_', 'delete_', 'revert_', 'trigger_', 'do_')
 _MAX_BODY_BYTES = 1_000_000
 
 

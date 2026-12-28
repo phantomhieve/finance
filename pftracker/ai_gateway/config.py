@@ -110,6 +110,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="LOW",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
     TaskProfile.PORTFOLIO_DAG_QUALITY: TaskSpec(
         task_type=TaskType.FAST,
@@ -120,6 +121,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="LOW",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
     TaskProfile.PORTFOLIO_DAG_MACRO: TaskSpec(
         task_type=TaskType.FAST,
@@ -130,6 +132,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="LOW",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
     TaskProfile.PORTFOLIO_DAG_STRATEGY: TaskSpec(
         task_type=TaskType.REASONING,
@@ -140,6 +143,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="HIGH",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
     TaskProfile.PORTFOLIO_DAG_SYNTHESIS: TaskSpec(
         task_type=TaskType.REASONING,
@@ -151,6 +155,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="HIGH",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
 
     # -------------------------------------------------------------------------
@@ -176,6 +181,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="HIGH",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
     TaskProfile.LAND_APPRAISAL_SYNTHESIS: TaskSpec(
         task_type=TaskType.REASONING,
@@ -186,6 +192,7 @@ DEFAULT_TASK_SPECS: dict[TaskProfile, TaskSpec] = {
         prod_thinking_level="HIGH",
         preferred_node_id="gemini-cloud",
         sanitize_input=True,
+        use_boundary_tags=True,
     ),
 
     # -------------------------------------------------------------------------

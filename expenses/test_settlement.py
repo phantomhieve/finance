@@ -697,13 +697,14 @@ class SettlementOverhaulTests(TestCase):
             return _wrapped
 
         from . import categories as cat_mod
-        from . import sync as sync_mod
+        from . import ingestion as ing_mod
+        from . import statements as stmt_mod
 
         with (
-            mock.patch.object(sync_mod, 'settle_internal_movements', side_effect=_track('settle', sync_mod.settle_internal_movements)),
-            mock.patch.object(sync_mod, 'auto_track_statement_payments', side_effect=_track('auto_track', sync_mod.auto_track_statement_payments)),
+            mock.patch.object(ing_mod, 'settle_internal_movements', side_effect=_track('settle', ing_mod.settle_internal_movements)),
+            mock.patch.object(stmt_mod, 'auto_track_statement_payments', side_effect=_track('auto_track', stmt_mod.auto_track_statement_payments)),
             mock.patch.object(cat_mod, 'mark_ambiguous_upi_pending', side_effect=_track('triage_upi', cat_mod.mark_ambiguous_upi_pending)),
-            mock.patch.object(sync_mod, 'ai_categorise_pending', side_effect=_track('ai_cat', sync_mod.ai_categorise_pending)),
+            mock.patch.object(cat_mod, 'ai_categorise_pending', side_effect=_track('ai_cat', cat_mod.ai_categorise_pending)),
         ):
             _post_ingest(self.group, datetime.date(2026, 12, 25), [exp_upi.pk, exp_cred.pk])
 
@@ -1289,3 +1290,80 @@ class SettlementOverhaulTests(TestCase):
         self.assertNotIn('-₹60,000', huf_row_html)
         self.assertFalse(resp.context['payload'][str(huf_credit.pk)]['is_credit_refund'])
         self.assertTrue(resp.context['payload'][str(amz_refund.pk)]['is_credit_refund'])
+
+    def test_unified_helpers_monthly_trend_reconcile_refunds_and_pipeline(self):
+        """Regression tests for unified predicates, monthly_trend netting, reconcile_refunds guard, subs preload, and member cache."""
+        from .analytics import monthly_trend
+        from .categories import _is_household_member_or_huf_credit
+        from .ingestion import build_expense, is_known_retail_merchant
+        from .statements import reconcile_refunds, run_post_statement_pipeline
+
+        # 1. Unified is_known_retail_merchant excludes Investments (fixes drift with _common & statements)
+        zerodha_exp = Expense(
+            group=self.group, amount=Decimal('5000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Zerodha', merchant_key='ZERODHA',
+        )
+        swiggy_exp = Expense(
+            group=self.group, amount=Decimal('500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Swiggy', merchant_key='SWIGGY',
+        )
+        self.assertFalse(is_known_retail_merchant(zerodha_exp))
+        self.assertTrue(is_known_retail_merchant(swiggy_exp))
+
+        # 2. monthly_trend nets refunded_amount consistently with month_summary
+        Expense.objects.create(
+            group=self.group, amount=Decimal('2000.00'), refunded_amount=Decimal('500.00'),
+            direction='DEBIT', txn_date=datetime.date(2026, 12, 12),
+            merchant='Amazon', merchant_key='AMAZON', category=self.cats['Shopping'],
+        )
+        trend = monthly_trend(self.group, 2026, 12, n=1, today=datetime.date(2026, 12, 28))
+        self.assertEqual(trend['months'][0]['total'], Decimal('1500.00'))
+
+        # 3. reconcile_refunds ignores paired_expense-linked credits
+        orig_debit = Expense.objects.create(
+            group=self.group, amount=Decimal('3000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 14), merchant='Local Shop', merchant_key='LOCALSHOP',
+            category=self.cats['Shopping'], payment_source=self.card,
+        )
+        paired_cr = Expense.objects.create(
+            group=self.group, amount=Decimal('3000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 15), merchant='Local Shop', merchant_key='LOCALSHOP',
+            category=self.cats['Refunds'], payment_source=self.card, paired_expense=orig_debit,
+        )
+        self.assertEqual(reconcile_refunds(self.group), 0)
+        paired_cr.refresh_from_db()
+        self.assertIsNone(paired_cr.refund_of_id)
+
+        # 4. build_expense accepts preloaded subs=[] without failing and respects contract
+        parsed = ParsedTransaction(
+            amount=Decimal('350.00'), direction='DEBIT', txn_date=datetime.date(2026, 12, 16),
+            merchant='Swiggy', merchant_raw='SWIGGY', merchant_key='SWIGGY',
+            instrument='CREDIT_CARD', channel='CARD', institution='HDFC Bank', last4='2555',
+        )
+        exp, created = build_expense(
+            self.group, parsed, source='EMAIL', message_id='gm-subs-preload',
+            dedupe_key='gm:gm-subs-preload', cats=self.cats, subs=[],
+        )
+        self.assertTrue(created)
+        self.assertEqual(exp.category.name, 'Eating Out')
+
+        # 5. run_post_statement_pipeline returns expected summary keys
+        res = run_post_statement_pipeline(
+            self.group, datetime.date(2026, 12, 1), has_new_expenses=False, track_payments=True,
+        )
+        self.assertEqual(
+            set(res.keys()),
+            {'refunds_linked', 'subs_linked', 'settled_ids', 'upi_triaged', 'ai_categorised'},
+        )
+
+        # 6. _is_household_member_or_huf_credit caches member tokens and invalidates on User.save()
+        credit_check = Expense(
+            group=self.group, amount=Decimal('1000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 20), merchant='Priya Sharma', merchant_raw='PRIYA SHARMA',
+        )
+        self.assertFalse(_is_household_member_or_huf_credit(credit_check))
+        self.user.first_name = 'Priya'
+        self.user.last_name = 'Sharma'
+        self.user.save(update_fields=['first_name', 'last_name'])
+        self.assertTrue(_is_household_member_or_huf_credit(credit_check))
+

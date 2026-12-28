@@ -2570,7 +2570,7 @@ class StatementPipelineAndNightlyAiRegressionTests(ExpenseTestCase):
         )
         seen_ids = []
 
-        def fake_detect(expenses, group=None):
+        def fake_detect(expenses, group=None, hide_investments=False):
             seen_ids.extend(e.pk for e in expenses)
             return {}
 
@@ -4036,6 +4036,236 @@ class StreamlinedCategoryMigrationTests(TestCase):
         self.assertEqual(BrandKnowledge.objects.get(merchant_key='FIRSTCRY').category_name, 'Kids')
         self.assertFalse(KeywordKnowledge.objects.filter(keyword='ATM').exists())
         self.assertEqual(KeywordKnowledge.objects.get(keyword='MAID').category_name, 'Househelp')
+
+
+class IciciDetectionAndRedosTests(ExpenseTestCase):
+    ICICI_SENDER = 'credit_cards@icicibank.com'
+    ICICI_SUBJECT = 'Transaction alert for your ICICI Bank Credit Card'
+    ICICI_EXACT_BODY = (
+        'Dear Customer,Your ICICI Bank Credit Card XX6028 has been used for a transaction of '
+        'INR 5,005.00 on Dec 28, 2026 at 05:07:37. Info: AMAZON PAY IN GROCERY.The Available '
+        'Credit Limit on your card is INR 8,69,995.00 and Total Credit Limit is INR 8,75,000.00. '
+        'The above limits are a total of the limits of all the Credit Cards issued to the primary '
+        'card holder, including any supplementary cards.In case you have not done this transaction, '
+        'to report it please call on 18002662 or SMS BLOCK space 6028 to 9215676766 from your '
+        'registered mobile number and if you are outside India, call on 04071403333.In case you '
+        'require any further information, you may call our Customer Care or write to us at '
+        'customer.care@icicibank.com Contact your RM @ Express Relationship Banking 022-44400000.'
+        'Never share your OTP, URN, CVV or passwords with anyone even if the person claims to be '
+        'a bank employee.Sincerely,Team ICICI Bank'
+    )
+    ICICI_RECEIVED = datetime.datetime(
+        2026, 12, 28, 17, 8, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
+    )
+
+    def test_exact_icici_xx6028_plain_and_html_detected_and_categorised_as_groceries(self):
+        from .parsing import html_to_text
+        from .sync import GMAIL_QUERY, ingest_email
+
+        self.assertIn('"has been used for"', GMAIL_QUERY)
+
+        html_body = (
+            '<div><p>Dear Customer,</p>'
+            '<p>Your ICICI Bank Credit Card XX6028 has been used for a transaction of INR 5,005.00 '
+            'on Dec 28, 2026 at 05:07:37. Info: AMAZON PAY IN GROCERY.</p>'
+            '<p>The Available Credit Limit on your card is INR 8,69,995.00 and Total Credit Limit '
+            'is INR 8,75,000.00.</p>'
+            '<p>In case you have not done this transaction, to report it please call on 18002662 '
+            'or SMS BLOCK space 6028 to 9215676766 from your registered mobile number.</p>'
+            '<p>In case you require any further information, you may call our Customer Care or '
+            'write to us at customer.care@icicibank.com Contact your RM @ Express Relationship '
+            'Banking 022-44400000.</p>'
+            '<p>Never share your OTP, URN, CVV or passwords with anyone even if the person claims '
+            'to be a bank employee.</p>'
+            '<p>Sincerely,<br>Team ICICI Bank</p></div>'
+        )
+        variants = [
+            ('plain', self.ICICI_EXACT_BODY),
+            ('html', html_to_text(html_body)),
+        ]
+        for label, body in variants:
+            self.assertEqual(classify(self.ICICI_SENDER, self.ICICI_SUBJECT, body), 'TXN', label)
+            parsed = parse_transaction(self.ICICI_SENDER, self.ICICI_SUBJECT, body, self.ICICI_RECEIVED)
+            self.assertIsNotNone(parsed, label)
+            self.assertEqual(parsed.amount, Decimal('5005.00'), label)
+            self.assertEqual(parsed.direction, 'DEBIT', label)
+            self.assertEqual(parsed.txn_date, datetime.date(2026, 12, 28), label)
+            self.assertEqual(parsed.txn_time, datetime.time(5, 7, 37), label)
+            self.assertEqual(parsed.last4, '6028', label)
+            self.assertEqual(parsed.instrument, 'CREDIT_CARD', label)
+            self.assertEqual(parsed.institution, 'ICICI Bank', label)
+            self.assertEqual(parsed.channel, 'CARD', label)
+            self.assertEqual(parsed.merchant_raw, 'AMAZON PAY IN GROCERY', label)
+            self.assertEqual(parsed.merchant, 'Amazon Fresh', label)
+            self.assertEqual(parsed.merchant_key, 'AMAZONFRESH', label)
+            self.assertEqual(
+                brand_category(parsed.merchant_key, f'{parsed.merchant} {parsed.merchant_raw}'),
+                'Groceries',
+                label,
+            )
+
+        # End-to-end ingest_email creates the expected Groceries expense on ICICI Bank ••6028
+        acct = GmailAccount.objects.create(group=self.group, user=self.user, email='icici_test@example.com')
+        kind, exp = ingest_email(
+            acct, 'msg_icici_6028', self.ICICI_SENDER, self.ICICI_SUBJECT,
+            self.ICICI_EXACT_BODY, self.ICICI_RECEIVED,
+        )
+        self.assertEqual(kind, 'TXN')
+        self.assertIsNotNone(exp)
+        self.assertEqual(exp.amount, Decimal('5005.00'))
+        self.assertEqual(exp.merchant, 'Amazon Fresh')
+        self.assertEqual(exp.merchant_key, 'AMAZONFRESH')
+        self.assertEqual(exp.category.name, 'Groceries')
+        self.assertEqual(exp.channel, 'CARD')
+        self.assertEqual(exp.payment_source.kind, 'CREDIT_CARD')
+        self.assertEqual(exp.payment_source.institution, 'ICICI Bank')
+        self.assertEqual(exp.payment_source.last4, '6028')
+
+    def test_without_otp_and_no_pin_card_alerts_classify_as_txn_while_real_otp_stays_ignored(self):
+        # Genuine card charge alerts that happen to mention OTP -> MUST classify as TXN
+        txn_cases = [
+            (
+                'alerts@hdfcbank.net',
+                'A charge just happened on your Credit Card without OTP',
+                'Dear Customer, Rs 1,999.00 has been spent on your HDFC Bank Credit Card ending 8066 '
+                'at OPENAI on 22-12-2026 without OTP.',
+            ),
+            (
+                'alerts@hdfcbank.net',
+                'This Credit Card transaction did not need OTP or PIN',
+                'Dear Customer, Rs 500.00 has been spent on your HDFC Bank Credit Card ending 8066 '
+                'at APPLE.COM/BILL on 27-11-2026. This transaction did not need OTP or PIN.',
+            ),
+            (
+                'credit_cards@icicibank.com',
+                'Alert',
+                'Card XX6028 used for INR 450.00 at SWIGGY. Never share your OTP, URN, CVV or passwords with anyone.',
+            ),
+        ]
+        for sender, subj, body in txn_cases:
+            self.assertEqual(classify(sender, subj, body), 'TXN', subj)
+
+        # Genuine OTP verification messages -> MUST remain IGNORED
+        otp_cases = [
+            ('alerts@hdfcbank.net', 'OTP', 'Your OTP for transaction of Rs 500.00 is 123456. Do not share.'),
+            (
+                'alerts@icicibank.com',
+                'OTP For online Ecom Transaction',
+                'Dear Customer, 654321 is your OTP for transaction of INR 5,005.00 on ICICI Bank Credit Card XX6028. '
+                'Do not share this OTP.',
+            ),
+            (
+                'alerts@axisbank.com',
+                'One Time Password',
+                'One Time Password (OTP) is 482910 for Rs. 1,200.00 at SWIGGY.',
+            ),
+            (
+                'alerts@sbicard.com',
+                'Transaction OTP',
+                'Use OTP 991122 to complete your purchase of INR 2,000.00 on SBI Card XX1234.',
+            ),
+            (
+                'alerts@hdfcbank.net',
+                'Alert',
+                'OTP: 123456 for transaction of Rs 500.00.',
+            ),
+        ]
+        for sender, subj, body in otp_cases:
+            self.assertEqual(classify(sender, subj, body), 'IGNORED', subj)
+
+    def test_dotted_merchants_preserved_and_zero_space_sentence_stop_works(self):
+        from .parsing import parse_merchant
+
+        self.assertEqual(
+            parse_merchant('Info: APPLE.COM/BILL.The Available Credit Limit is INR 50,000.00')[0],
+            'APPLE.COM/BILL',
+        )
+        self.assertEqual(
+            parse_merchant('Spent Rs 999.00 at CULT.FIT on 05-10-2026.')[0],
+            'CULT.FIT',
+        )
+        self.assertEqual(
+            parse_merchant('Spent Rs 999.00 at AMAZON.IN on 05-10-2026.')[0],
+            'AMAZON.IN',
+        )
+
+    def test_is_statement_payment_description_unified_contract(self):
+        from .parsing import is_statement_payment_description
+
+        for desc in (
+            'PAYMENT RECEIVED THANK YOU',
+            'BPPY CC PAYMENT',
+            'BBPS CC TRANSFER',
+            'CRED.CLUB PAYMENT',
+            'NEFT CR',
+            'AUTOPAY PAYMENT 12345',
+            'AUTODEBIT',
+            'PAYMENT - HDFC',
+            'CR - PAYMENT',
+            'BILLPAY HDFC',
+        ):
+            self.assertTrue(is_statement_payment_description(desc), desc)
+
+        for desc in (
+            'REFUND - AMAZON',
+            'CASHBACK CREDIT',
+            'LATE PAYMENT FEE',
+            'INTEREST CHARGES',
+            'IGST-CI@18%',
+            'AUTOPAY NETFLIX',
+            'SWIGGY INSTAMART',
+        ):
+            self.assertFalse(is_statement_payment_description(desc), desc)
+
+    def test_parsing_regexes_are_linear_time_under_redos_inputs(self):
+        import time
+        from . import parsing
+
+        # Prime knowledge caches once so timing measures regex work, not initial DB cache load
+        parsing.normalize_merchant('AMAZON')
+
+        for n in (600, 1200, 6000):
+            checks = [
+                ('_REF_RE', lambda n=n: parsing._REF_RE.search('ref' + ' ' * n + '!')),
+                ('_TXN_AMOUNT_RE', lambda n=n: parsing._TXN_AMOUNT_RE.search('debited' + ' ' * n + '!')),
+                ('_AMOUNT_SUFFIX_RE', lambda n=n: parsing._AMOUNT_SUFFIX_RE.search('1,' * n + '!')),
+                (
+                    'EMI_LOAN_REF',
+                    lambda n=n: parsing.parse_emi_details('loan emi has been debited loan' + ' ' * n + '!', is_email=True),
+                ),
+                (
+                    'EMI_PRIN_INT',
+                    lambda n=n: parsing.parse_emi_details('EMI' + ', ' * (n // 2) + 'PRIN NB:' + ' ' * n + '!'),
+                ),
+                (
+                    '_LINE_RE_spaces',
+                    lambda n=n: parsing._LINE_RE.match('15/11/2026 x' + ' ' * n + 'Cr' + ' ' * n + '!'),
+                ),
+                (
+                    '_LINE_RE_tokens',
+                    lambda n=n: parsing._LINE_RE.match('15/11/2026 ' + '1.00 ' * (n // 5) + '!'),
+                ),
+                (
+                    'parse_statement_lines',
+                    lambda n=n: parsing.parse_statement_lines('15/11/2026 x' + ' ' * n + 'Cr' + ' ' * n + '!'),
+                ),
+            ]
+            for name, fn in checks:
+                t0 = time.perf_counter()
+                fn()
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                self.assertLess(elapsed_ms, 50.0, f'{name} took {elapsed_ms:.2f}ms at n={n}')
+
+        merchant_redos_cases = [
+            ('info_10k_spaces', lambda: parsing.parse_merchant('Info: ab' + ' ' * 10000 + 'X')),
+            ('info_20x2k_lines', lambda: parsing.parse_merchant(('Info: ab ' + ' ' * 2000 + 'X\n') * 20)),
+            ('at_4k_spaces', lambda: parsing.parse_merchant('at ab' + ' ' * 4000 + 'X')),
+        ]
+        for name, fn in merchant_redos_cases:
+            t0 = time.perf_counter()
+            fn()
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            self.assertLess(elapsed_ms, 50.0, f'{name} took {elapsed_ms:.2f}ms')
 
 
 

@@ -492,3 +492,32 @@ PORTFOLIO_DAG_STAGE_CACHE = os.environ.get('PORTFOLIO_DAG_STAGE_CACHE', 'false')
 PORTFOLIO_DAG_STAGE_CACHE_TTL = int(os.environ.get('PORTFOLIO_DAG_STAGE_CACHE_TTL', '600'))
 
 
+def _check_multiworker_locmem_cache(app_configs, **kwargs):
+    """Warn in production (DEBUG=False) when LocMemCache is used with >1 Gunicorn worker."""
+    from django.conf import settings as dj_settings
+    from django.core.checks import Warning as CheckWarning
+
+    if dj_settings.DEBUG:
+        return []
+    backend = (dj_settings.CACHES.get('default', {}).get('BACKEND') or '').strip()
+    try:
+        workers = int(os.environ.get('GUNICORN_WORKERS', '3'))
+    except ValueError:
+        workers = 3
+    if backend.endswith('LocMemCache') and workers > 1:
+        return [
+            CheckWarning(
+                "LocMemCache is active with multiple Gunicorn workers; per-group vault/statement "
+                "lockouts, OAuth DCR rate limits, and AI audit locks are isolated per process.",
+                hint="Configure DJANGO_CACHE_BACKEND to RedisCache or FileBasedCache (or set GUNICORN_WORKERS=1).",
+                id='pftracker.W001',
+            )
+        ]
+    return []
+
+
+from django.core.checks import Tags as _CheckTags, register as _register_check  # noqa: E402
+
+_register_check(_CheckTags.caches, deploy=True)(_check_multiworker_locmem_cache)
+
+

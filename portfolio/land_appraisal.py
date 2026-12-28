@@ -366,7 +366,8 @@ and state key skeptical concerns.
     try:
         review = gateway.generate_structured(
             schema=DeepSeekAuditorReview,
-            prompt=f"{system}\n\n{prompt}",
+            prompt=prompt,
+            system=system,
             task=TaskProfile.LAND_APPRAISAL_AUDIT,
             model=cfg.model,
             preferred_node_id=cfg.preferred_node_id,
@@ -483,7 +484,8 @@ RECONCILIATION & GUARDRAILS:
     try:
         synthesis = gateway.generate_structured(
             schema=LandAppraisalSynthesis,
-            prompt=f"{system}\n\n{prompt}",
+            prompt=prompt,
+            system=system,
             task=TaskProfile.LAND_APPRAISAL_SYNTHESIS,
             model=cfg.model,
             preferred_node_id=cfg.preferred_node_id,

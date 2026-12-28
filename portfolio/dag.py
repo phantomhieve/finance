@@ -708,20 +708,19 @@ def run_stage_1a_allocation(
     logger.debug("[DAG] Executing Stage 1A: Allocation & Liquidity Node")
     quant = quant or compute_portfolio_quant_metrics(data, investor_profile)
     subset = _extract_allocation_slice(data, quant)
+    system = (
+        "You are an expert quantitative asset allocation analyst for Indian family wealth.\n"
+        "Use the pre-computed quant_allocation figures directly—do NOT recompute arithmetic by hand.\n\n"
+        "1. Asset Allocation vs Age Glide Path:\n"
+        "   - Compare growth vs stability split against the investor profile (age 25-35 norm: ~70-80% growth, ~20-30% stability).\n"
+        "2. Concentration & HHI:\n"
+        "   - Cite asset_hhi, equity_stock_hhi, stocks_over_5pct, stocks_over_10pct, and asset_classes_over_50pct.\n"
+        "   - Assess dual employer exposure (RSU value + salary dependency).\n"
+        "3. Liquidity Tiers & Emergency Floor:\n"
+        "   - Cite exact tier1_liquid_inr (excluding illiquid lent/given receivables), tier2_near_liquid_inr, tier3_illiquid_inr, and emergency_floor_ok.\n\n"
+        "Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects."
+    )
     prompt = f"""\
-You are an expert quantitative asset allocation analyst for Indian family wealth.
-Use the pre-computed quant_allocation figures directly—do NOT recompute arithmetic by hand.
-
-1. Asset Allocation vs Age Glide Path:
-   - Compare growth vs stability split against the investor profile (age 25-35 norm: ~70-80% growth, ~20-30% stability).
-2. Concentration & HHI:
-   - Cite asset_hhi, equity_stock_hhi, stocks_over_5pct, stocks_over_10pct, and asset_classes_over_50pct.
-   - Assess dual employer exposure (RSU value + salary dependency).
-3. Liquidity Tiers & Emergency Floor:
-   - Cite exact tier1_liquid_inr (excluding illiquid lent/given receivables), tier2_near_liquid_inr, tier3_illiquid_inr, and emergency_floor_ok.
-
-Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects.
-
 Investor Profile:
 {investor_profile}
 
@@ -731,6 +730,7 @@ Portfolio Slice:
     return gateway.generate_structured(
         schema=AllocationLensResult,
         prompt=prompt,
+        system=system,
         task=TaskProfile.PORTFOLIO_DAG_ALLOCATION,
     )
 
@@ -744,21 +744,20 @@ def run_stage_1b_quality(
     logger.debug("[DAG] Executing Stage 1B: Asset Quality & Audit Node")
     quant = quant or compute_portfolio_quant_metrics(data, investor_profile)
     subset = _extract_quality_slice(data, quant)
+    system = (
+        "You are a senior asset quality and fund portfolio manager for Indian family wealth.\n"
+        "Use the pre-computed quant_quality metrics (including full-universe loss_aversion_flags and fds_below_epf_hurdle).\n\n"
+        "1. Equity Quality & Behavioral Flags:\n"
+        "   - Cite top_gainers, worst_losers, and EVERY stock in loss_aversion_flags (pnl_pct <= -15%).\n"
+        "2. Legacy Mutual Fund Audit:\n"
+        "   - For EACH fund in mutual_funds_legacy, populate legacy_fund_audits with fund_name, action ('hold'|'merge'|'exit'), target_fund, and rationale.\n"
+        "3. Real Estate Micro-Market Quality:\n"
+        "   - Evaluate corridor catalysts, rental yield vs 2-4% norm, and CAGR vs 8-12% land benchmark. Distinguish INHERITED vs purchased properties.\n"
+        "4. Fixed Debt Quality:\n"
+        "   - Compare post-tax FD yields in fds_below_epf_hurdle against the 8.15% tax-free EPF hurdle.\n\n"
+        "Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects."
+    )
     prompt = f"""\
-You are a senior asset quality and fund portfolio manager for Indian family wealth.
-Use the pre-computed quant_quality metrics (including full-universe loss_aversion_flags and fds_below_epf_hurdle).
-
-1. Equity Quality & Behavioral Flags:
-   - Cite top_gainers, worst_losers, and EVERY stock in loss_aversion_flags (pnl_pct <= -15%).
-2. Legacy Mutual Fund Audit:
-   - For EACH fund in mutual_funds_legacy, populate legacy_fund_audits with fund_name, action ('hold'|'merge'|'exit'), target_fund, and rationale.
-3. Real Estate Micro-Market Quality:
-   - Evaluate corridor catalysts, rental yield vs 2-4% norm, and CAGR vs 8-12% land benchmark. Distinguish INHERITED vs purchased properties.
-4. Fixed Debt Quality:
-   - Compare post-tax FD yields in fds_below_epf_hurdle against the 8.15% tax-free EPF hurdle.
-
-Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects.
-
 Investor Profile:
 {investor_profile}
 
@@ -768,6 +767,7 @@ Portfolio Slice:
     return gateway.generate_structured(
         schema=QualityLensResult,
         prompt=prompt,
+        system=system,
         task=TaskProfile.PORTFOLIO_DAG_QUALITY,
     )
 
@@ -781,21 +781,20 @@ def run_stage_1c_macro(
     logger.debug("[DAG] Executing Stage 1C: Macro Regime & Stress Node")
     quant = quant or compute_portfolio_quant_metrics(data, investor_profile)
     subset = _extract_macro_stress_slice(data, quant)
+    system = (
+        "You are a macroeconomic strategist and risk analyst for Indian wealth management.\n"
+        "Use the exact pre-computed quant_stress drawdown numbers rather than estimating mental arithmetic.\n\n"
+        "1. Macro Valuation Regime:\n"
+        "   - Assess Nifty P/E vs historical median (20-22x fair value), RBI repo rate stance, and CPI inflation.\n"
+        "2. Crash Simulation (2020-Style -35% Equity Drawdown):\n"
+        "   - Cite exact equity_crash_35pct_loss_inr and post_crash_net_worth_inr from quant_stress.\n"
+        "3. Tech / Employer Shock:\n"
+        "   - Cite rsu_shock_30pct_loss_inr and evaluate combined RSU + tech slowdown vulnerability.\n"
+        "4. Trajectory Momentum:\n"
+        "   - Align trajectory_trend with quant_stress.trajectory_trend and six_month_net_worth_change_pct.\n\n"
+        "Assign a calibrated sub_score (0-100) and generate 2-3 candidate Insight objects."
+    )
     prompt = f"""\
-You are a macroeconomic strategist and risk analyst for Indian wealth management.
-Use the exact pre-computed quant_stress drawdown numbers rather than estimating mental arithmetic.
-
-1. Macro Valuation Regime:
-   - Assess Nifty P/E vs historical median (20-22x fair value), RBI repo rate stance, and CPI inflation.
-2. Crash Simulation (2020-Style -35% Equity Drawdown):
-   - Cite exact equity_crash_35pct_loss_inr and post_crash_net_worth_inr from quant_stress.
-3. Tech / Employer Shock:
-   - Cite rsu_shock_30pct_loss_inr and evaluate combined RSU + tech slowdown vulnerability.
-4. Trajectory Momentum:
-   - Align trajectory_trend with quant_stress.trajectory_trend and six_month_net_worth_change_pct.
-
-Assign a calibrated sub_score (0-100) and generate 2-3 candidate Insight objects.
-
 Investor Profile:
 {investor_profile}
 
@@ -805,6 +804,7 @@ Portfolio Slice:
     return gateway.generate_structured(
         schema=MacroStressLensResult,
         prompt=prompt,
+        system=system,
         task=TaskProfile.PORTFOLIO_DAG_MACRO,
     )
 
@@ -838,21 +838,20 @@ def run_stage_2_strategy(
         "stage1_macro_regime": macro.valuation_regime,
         "stage1_crash_drawdown": macro.crash_drawdown_amount,
     }
+    system = (
+        "You are a principal wealth planner synthesizing multi-lens findings into an actionable execution plan.\n"
+        "Use the Stage 1 analytical results, quant_strategy figures, and investor goals:\n\n"
+        "1. Tax Optimization (Indian FY 2026-27):\n"
+        f"   - LTCG harvesting: utilize Rs 1.25L Section 112A exemption per PAN (harvestable: INR {quant.sec_112a_harvestable_ltcg_inr:,.0f}).\n"
+        "   - Inherited Real Estate: evaluate Section 54/54EC exemptions and compare 12.5% without indexation vs 20% with indexation.\n"
+        "   - Old vs New Tax Regime optimization for deductions (80CCD(1B), EPF, HRA).\n"
+        "2. Capital Redeployment & Rebalancing Roadmap:\n"
+        f"   - Route proceeds from legacy fund exits (INR {quant.legacy_fund_total_inr:,.0f}) or sub-hurdle FDs into core active SIP funds or underfunded goals.\n"
+        "3. Goal Shortfall Closure:\n"
+        "   - Specify required monthly SIP adjustment or lump-sum allocation for at_risk_goals.\n\n"
+        "Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects."
+    )
     prompt = f"""\
-You are a principal wealth planner synthesizing multi-lens findings into an actionable execution plan.
-Use the Stage 1 analytical results, quant_strategy figures, and investor goals:
-
-1. Tax Optimization (Indian FY 2026-27):
-   - LTCG harvesting: utilize Rs 1.25L Section 112A exemption per PAN (harvestable: INR {quant.sec_112a_harvestable_ltcg_inr:,.0f}).
-   - Inherited Real Estate: evaluate Section 54/54EC exemptions and compare 12.5% without indexation vs 20% with indexation.
-   - Old vs New Tax Regime optimization for deductions (80CCD(1B), EPF, HRA).
-2. Capital Redeployment & Rebalancing Roadmap:
-   - Route proceeds from legacy fund exits (INR {quant.legacy_fund_total_inr:,.0f}) or sub-hurdle FDs into core active SIP funds or underfunded goals.
-3. Goal Shortfall Closure:
-   - Specify required monthly SIP adjustment or lump-sum allocation for at_risk_goals.
-
-Assign a calibrated sub_score (0-100) and generate 2-4 candidate Insight objects.
-
 Investor Profile:
 {investor_profile}
 
@@ -862,6 +861,7 @@ Synthesis Context:
     return gateway.generate_structured(
         schema=StrategyLensResult,
         prompt=prompt,
+        system=system,
         task=TaskProfile.PORTFOLIO_DAG_STRATEGY,
     )
 
@@ -986,19 +986,19 @@ def run_stage_3_terminal_synthesis(
         "candidate_insights": [i.model_dump(mode="json") for i in deduped_insights[:15]],
     }
 
+    system = (
+        "You are the executive editor finalizing the comprehensive Portfolio Insights Report.\n"
+        "Review the DAG stage outputs and produce the terminal PortfolioInsightsResponse:\n\n"
+        "MANDATORY REQUIREMENTS:\n"
+        "1. summary: Exactly 2-3 sentences. Lead with the portfolio's single greatest strength,\n"
+        "   followed by its most urgent vulnerability or redeployment priority. Cite actual total value and return %.\n"
+        f"2. score: MUST BE EXACTLY {grounded_score} (pre-calculated from the 4 DAG pillar sub-scores).\n"
+        "3. insights: Curate 8-14 high-impact Insight objects from candidate_insights (and supplement if needed to cover at least 5 distinct categories).\n"
+        "   Each must cite exact figures and specify an actionable recommendation.\n"
+        "4. market_context: 1-2 sentences summarizing today's macro environment (Nifty valuation, interest rates).\n"
+        "5. outlook: 2-3 sentences detailing immediate next steps for the investor over the upcoming quarter."
+    )
     prompt = f"""\
-You are the executive editor finalizing the comprehensive Portfolio Insights Report.
-Review the DAG stage outputs and produce the terminal PortfolioInsightsResponse:
-
-MANDATORY REQUIREMENTS:
-1. summary: Exactly 2-3 sentences. Lead with the portfolio's single greatest strength,
-   followed by its most urgent vulnerability or redeployment priority. Cite actual total value and return %.
-2. score: MUST BE EXACTLY {grounded_score} (pre-calculated from the 4 DAG pillar sub-scores).
-3. insights: Curate 8-14 high-impact Insight objects from candidate_insights (and supplement if needed to cover at least 5 distinct categories).
-   Each must cite exact figures and specify an actionable recommendation.
-4. market_context: 1-2 sentences summarizing today's macro environment (Nifty valuation, interest rates).
-5. outlook: 2-3 sentences detailing immediate next steps for the investor over the upcoming quarter.
-
 Investor Profile:
 {investor_profile}
 
@@ -1008,6 +1008,7 @@ DAG Compilation Brief:
     final_response = gateway.generate_structured(
         schema=PortfolioInsightsResponse,
         prompt=prompt,
+        system=system,
         task=TaskProfile.PORTFOLIO_DAG_SYNTHESIS,
     )
 
@@ -1377,8 +1378,8 @@ class PortfolioInsightsDAG:
             cached = cache.get(key)
             if isinstance(cached, dict):
                 return schema.model_validate(cached)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[DAG] Stage cache read failed for %s: %s", key, exc)
         return None
 
     def _set_cached_stage(self, key: str, value: BaseModel) -> None:
@@ -1388,8 +1389,8 @@ class PortfolioInsightsDAG:
             from django.core.cache import cache
 
             cache.set(key, value.model_dump(mode="json"), timeout=self.stage_cache_ttl)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[DAG] Stage cache write failed for %s: %s", key, exc)
 
     def _run_cached_stage(
         self,

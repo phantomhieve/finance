@@ -26,7 +26,6 @@ class BaseAIAdapter(ABC):
         **kwargs: Any,
     ) -> str:
         """Generate unstructured text from the model."""
-        pass
 
     @abstractmethod
     def generate_structured(
@@ -41,7 +40,6 @@ class BaseAIAdapter(ABC):
         **kwargs: Any,
     ) -> T:
         """Generate a validated Pydantic model instance from the model."""
-        pass
 
     def fetch_macro_grounding(
         self,

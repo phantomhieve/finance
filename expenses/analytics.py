@@ -94,10 +94,9 @@ def _canonical_merchant_key(raw_key: str | None) -> str:
     cleaned = re.sub(r'[^A-Z0-9]', '', (raw_key or '').strip().upper())[:60]
     if not cleaned:
         return ''
-    from . import parsing
+    from .parsing import canonical_merchant_key
 
-    fn = getattr(parsing, 'canonical_merchant_key', None)
-    return fn(cleaned) if callable(fn) else cleaned
+    return canonical_merchant_key(cleaned)
 
 
 def merchant_key_variants(merchant_key: str | None) -> set[str]:
@@ -379,26 +378,7 @@ def merchant_period_breakdown(
             else:
                 rec['total'] += net
                 rec['count'] += 1
-        elif (
-            e.direction == 'CREDIT'
-            and e.paired_expense_id is None
-            and e.refund_of_id is None
-            and not (cat and (cat.kind == 'TRANSFER' or cat.name in ('Credit Card Payment', 'Transfers')))
-            and not (
-                e.payment_source
-                and e.payment_source.kind == 'BANK_ACCOUNT'
-                and cat is None
-            )
-            and not (
-                e.payment_source
-                and e.payment_source.kind == 'CREDIT_CARD'
-                and (
-                    e.merchant in _CARD_ISSUER_MERCHANTS
-                    or 'credit card payment' in (e.merchant_raw or '').lower()
-                    or 'payment received' in (e.email_subject or '').lower()
-                )
-            )
-        ):
+        elif e.is_credit_refund and e.refund_of_id is None:
             credit_refunds += e.amount
 
     refunded_total = debit_refunds + credit_refunds
@@ -430,18 +410,6 @@ def _sum(qs: QuerySet[Expense]) -> Decimal:
     """Net spend accounting for refunds: sum(amount - min(amount, refunded_amount))."""
     res = qs.aggregate(t=Sum(_net_amount_expr()))['t']
     return res or ZERO
-
-
-def _daily(qs: QuerySet[Expense], days: int, start: datetime.date | None = None) -> list[Decimal]:
-    by_day = defaultdict(lambda: ZERO)
-    for d, amt, ref in qs.values_list('txn_date', 'amount', 'refunded_amount'):
-        if ref and ref >= amt:
-            continue
-        net = amt - (ref or ZERO)
-        idx = (d - start).days + 1 if start is not None else d.day
-        if 1 <= idx <= days:
-            by_day[idx] += net
-    return [by_day.get(d, ZERO) for d in range(1, days + 1)]
 
 
 def _spend(
@@ -830,10 +798,11 @@ def monthly_trend(
     today = today or timezone.localdate()
     sy, sm = shift_month(year, month, -(n - 1))
     _, end = month_bounds(year, month)
+    net_expr = _net_amount_expr()
     totals = {
-        (row['mo'].year, row['mo'].month): row['t']
+        (row['mo'].year, row['mo'].month): row['t'] or ZERO
         for row in _spend(group, datetime.date(sy, sm, 1), end, mail_only, hide_investments=hide_investments)
-        .annotate(mo=TruncMonth('txn_date')).values('mo').annotate(t=Sum('amount'))
+        .annotate(mo=TruncMonth('txn_date')).values('mo').annotate(t=Sum(net_expr))
     }
     out = []
     for i in range(n):
@@ -1208,7 +1177,7 @@ def subscription_summary(
 
     # Also inspect all live linked DEBIT expenses (even if recategorised) so manual subscriptions never double-count.
     if manual_subs:
-        for m_id, m_dt, m_src, m_dkey, m_amt, m_ref in Expense.objects.filter(
+        linked_qs = Expense.objects.filter(
             group=group,
             is_deleted=False,
             direction='DEBIT',
@@ -1216,7 +1185,12 @@ def subscription_summary(
             txn_date__lte=end,
         ).filter(
             Q(manual_subscription_id__in=[s.pk for s in manual_subs]) | Q(dedupe_key__startswith='msub:')
-        ).values_list('manual_subscription_id', 'txn_date', 'source', 'dedupe_key', 'amount', 'refunded_amount'):
+        )
+        if hide_investments:
+            linked_qs = linked_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        for m_id, m_dt, m_src, m_dkey, m_amt, m_ref in linked_qs.values_list(
+            'manual_subscription_id', 'txn_date', 'source', 'dedupe_key', 'amount', 'refunded_amount',
+        ):
             if m_dkey and m_dkey.startswith('msub:'):
                 logged_msub_keys.add(m_dkey)
             if m_id:

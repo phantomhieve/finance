@@ -1,8 +1,15 @@
 """Prompt definitions, investor profile loader, and system instructions for AI analysis."""
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+
+from django.core.exceptions import ObjectDoesNotExist
+
+from pftracker.utils import is_primary_household
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_INSTRUCTION = """\
 <role>
@@ -307,9 +314,7 @@ def _is_primary_group(group) -> bool:
     """Return True when group is None or is the primary/first AccountGroup in the deployment."""
     if group is None:
         return True
-    from tracker.models import AccountGroup
-    first_pk = AccountGroup.objects.order_by('pk').values_list('pk', flat=True).first()
-    return first_pk is None or group.pk == first_pk
+    return is_primary_household(group)
 
 
 def _load_investor_profile(group=None) -> str:
@@ -319,8 +324,8 @@ def _load_investor_profile(group=None) -> str:
             config = group.config
             if config.investor_profile and config.investor_profile.strip():
                 return config.investor_profile.strip()
-        except Exception:
-            pass
+        except (ObjectDoesNotExist, AttributeError) as exc:
+            logger.debug("HouseholdConfig missing for group %s: %s", getattr(group, "pk", None), exc)
         # Never leak the operator's local investor_profile.md into secondary households
         if not _is_primary_group(group):
             return (

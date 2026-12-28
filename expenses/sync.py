@@ -11,15 +11,15 @@ from django.utils import timezone
 from . import ai
 from .anomaly import ai_detect_anomalies_for_expenses
 from .gmail import GmailAuthError, GmailClient, GmailError, decode_body, message_parts
-from .models import CardStatement, Expense, GmailAccount, ProcessedEmail
+from .models import CardStatement, Expense, GmailAccount, ManualSubscription, ProcessedEmail
 from .parsing import (
     ParsedTransaction, classify, looks_like_card_statement, mask_sensitive, normalize_merchant,
     parse_card_payment, parse_date, parse_transaction, to_decimal,
 )
-from .services import ai_categorise_pending, build_expense, categories_by_name, settle_internal_movements
+from .services import build_expense, categories_by_name
 from .statements import (
-    auto_track_statement_payments, ingest_statement_email, reconcile_refunds, record_card_payment,
-    retry_failed_statements, retry_locked_statements,
+    ingest_statement_email, record_card_payment, retry_failed_statements, retry_locked_statements,
+    run_post_statement_pipeline,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ GMAIL_QUERY = (
     '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR statement '
     'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR "bill for your" OR ebill OR "e-bill" '
     'OR "postpaid bill" OR "mobile bill" OR "broadband bill" OR payment OR UPI OR purchase OR withdrawal) '
-    '"has been debited" "has been credited" "spent on your" "is debited" "is credited"} '
+    '"has been debited" "has been credited" "spent on your" "is debited" "is credited" "has been used for"} '
     '-category:social -category:promotions -in:chats'
 )
 OVERLAP_HOURS = 48
@@ -82,7 +82,7 @@ def _ai_parsed(subject, body, received_date):
     )
 
 
-def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(), fetch_pdf=None, cats=None):
+def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(), fetch_pdf=None, cats=None, subs=None):
     """Process one email. Returns (kind, expense_or_None). Idempotent per (account, message_id)."""
     group = account.group
     if ProcessedEmail.objects.filter(gmail_account=account, message_id=message_id).exists():
@@ -118,7 +118,7 @@ def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(
         if parsed:
             expense, _ = build_expense(
                 group, parsed, source='EMAIL', member=account.user, gmail_account=account,
-                message_id=message_id, subject=subject, dedupe_key=f'gm:{message_id}', cats=cats,
+                message_id=message_id, subject=subject, dedupe_key=f'gm:{message_id}', cats=cats, subs=subs,
             )
         else:
             kind = 'ERROR'
@@ -153,6 +153,11 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
         if account.last_synced_at or len(todo) <= 50:
             todo = list(reversed(todo))
         cats = categories_by_name(account.group)
+        subs = list(
+            ManualSubscription.objects.filter(group=account.group, is_active=True)
+            .exclude(match_keyword='')
+            .select_related('category')
+        )
         for message_id in todo:
             if time_budget and time.monotonic() - started > time_budget:
                 result.complete = False
@@ -166,6 +171,7 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
                     lambda pdf, mid=message_id: client.get_attachment(mid, pdf['attachment_id'])
                     if pdf.get('attachment_id') else decode_body(pdf.get('data') or ''),
                     cats,
+                    subs,
                 )
             except GmailAuthError:
                 raise
@@ -200,12 +206,14 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
     else:
         recovered = retry_locked_statements(account.group) + retry_failed_statements(account.group)
         if recovered:
-            reconcile_refunds(account.group)
-            settle_internal_movements(account.group, since.date())
-            auto_track_statement_payments(account.group)
-            from .categories import mark_ambiguous_upi_pending
-            mark_ambiguous_upi_pending(account.group, since_date=since.date())
-            ai_categorise_pending(account.group)
+            run_post_statement_pipeline(
+                account.group,
+                since.date(),
+                has_new_expenses=True,
+                reconcile_subs=False,
+                mark_upi_triage=True,
+                track_payments=True,
+            )
 
     account.last_sync_new = result.transactions
     account.last_error = ''
@@ -221,14 +229,15 @@ def _post_ingest(group, since_date, new_expense_ids=()):
         since_date = since_date.date()
     retry_locked_statements(group)
     retry_failed_statements(group)
-    reconcile_refunds(group)
-    from .subscriptions import reconcile_manual_subscriptions
-    reconcile_manual_subscriptions(group, since=since_date)
-    settled = settle_internal_movements(group, since_date)
-    auto_track_statement_payments(group)
-    from .categories import mark_ambiguous_upi_pending
-    mark_ambiguous_upi_pending(group, since_date=since_date)
-    ai_categorise_pending(group)
+    summary = run_post_statement_pipeline(
+        group,
+        since_date,
+        has_new_expenses=True,
+        reconcile_subs=True,
+        mark_upi_triage=True,
+        track_payments=True,
+    )
+    settled = summary['settled_ids']
     affected = list(
         Expense.objects.filter(pk__in=set(new_expense_ids) | set(settled))
         .select_related('category', 'payment_source')

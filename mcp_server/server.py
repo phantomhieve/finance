@@ -46,6 +46,7 @@ django.setup()
 # Now safe to import Django models and app code
 # ---------------------------------------------------------------------------
 from django.apps import apps as django_apps  # noqa: E402
+from django.core.exceptions import ObjectDoesNotExist  # noqa: E402
 from django.db import close_old_connections  # noqa: E402
 from django.db.models import Sum  # noqa: E402
 
@@ -74,7 +75,7 @@ from portfolio.services import (  # noqa: E402
     get_growth_data as _fetch_growth_data,
 )
 from portfolio.ai import build_prompt_data, call_gemini  # noqa: E402
-from pftracker.utils import fy_start_from_label  # noqa: E402
+from pftracker.utils import fy_start_from_label, get_household_config  # noqa: E402
 from mcp_server.models import MCPAuditLog  # noqa: E402
 from mcp_server.audit import (  # noqa: E402
     log_create, log_update, log_delete,
@@ -948,14 +949,12 @@ def get_ai_insight_status() -> str:
     is_debug = _settings.DEBUG
 
     # Per-household cooldown; fall back to global
-    cooldown_days = 30
+    cooldown_days = InsightGenerationSettings.get_solo().cooldown_days
     if group:
         try:
-            cooldown_days = group.config.ai_cooldown_days
-        except Exception:
-            pass
-    else:
-        cooldown_days = InsightGenerationSettings.get_solo().cooldown_days
+            cooldown_days = get_household_config(group).ai_cooldown_days
+        except ObjectDoesNotExist as exc:
+            logger.debug("Falling back to global AI cooldown for group %s: %s", group.pk, exc)
 
     qs = _group_qs(PortfolioInsight, group)
     latest = qs.order_by('-generated_at').first()
@@ -1028,17 +1027,18 @@ def trigger_ai_insights(force: bool = False) -> str:
     if not group:
         return _to_json({'status': 'error', 'message': 'No household group configured.'})
     try:
-        if not group.config.has_feature('ai_insights'):
+        if not get_household_config(group).has_feature('ai_insights'):
             return _to_json({'status': 'error', 'message': 'AI insights feature is disabled for this household.'})
-    except Exception:
-        pass
+    except ObjectDoesNotExist as exc:
+        logger.debug("HouseholdConfig missing during ai_insights feature check for group %s: %s", group.pk, exc)
 
     # ── Cooldown check (per-household) ──
     if not force:
         is_debug = _settings.DEBUG
         try:
-            cooldown_days = group.config.ai_cooldown_days
-        except Exception:
+            cooldown_days = get_household_config(group).ai_cooldown_days
+        except ObjectDoesNotExist as exc:
+            logger.debug("Falling back to global AI cooldown for group %s: %s", group.pk, exc)
             cooldown_days = InsightGenerationSettings.get_solo().cooldown_days
 
         latest = PortfolioInsight.objects.filter(group=group).order_by('-generated_at').first()
@@ -2206,7 +2206,7 @@ def add_us_stock(
     """
     import re
     clean_sym = (symbol or "").strip().upper()
-    if not re.fullmatch(r'[A-Z0-9.\-]{1,15}', clean_sym):
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9.\-]{0,14}', clean_sym) or '..' in clean_sym:
         return "Error: Invalid stock ticker symbol."
     group = _get_group()
     if not group:
@@ -2266,7 +2266,7 @@ def update_us_stock(
     old_data = serialize_instance(holding)
     if symbol:
         clean_sym = symbol.strip().upper()
-        if not re.fullmatch(r'[A-Z0-9.\-]{1,15}', clean_sym):
+        if not re.fullmatch(r'[A-Z0-9][A-Z0-9.\-]{0,14}', clean_sym) or '..' in clean_sym:
             return "Error: Invalid stock ticker symbol."
         holding.symbol = clean_sym
     if quantity is not None:

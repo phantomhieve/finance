@@ -11,7 +11,7 @@ from django.urls import reverse
 from tracker.models import AccountGroup, User
 
 from .categories import SYSTEM_CATEGORIES, categories_by_name, ensure_default_categories
-from .models import CardStatement, Expense, ExpenseCategory, MerchantRule, PaymentSource
+from .models import CardStatement, Expense, ExpenseCategory, ManualSubscription, MerchantRule, PaymentSource, StatementLine
 from .views._common import _collapse_transfer_legs
 
 
@@ -496,9 +496,9 @@ class TriageAndRuleUITests(TestCase):
         self.assertEqual(resp_triage.status_code, 200)
         self.assertEqual(resp_triage.context['row_count'], 1)
 
-    @mock.patch('expenses.views.statements.settle_internal_movements')
+    @mock.patch('expenses.ingestion.settle_internal_movements')
     @mock.patch('expenses.views.statements.reconcile', return_value=(1, 1))
-    @mock.patch('expenses.views.statements.ai_categorise_pending', return_value=0)
+    @mock.patch('expenses.categories.ai_categorise_pending', return_value=0)
     def test_statement_reconcile_triggers_settlement(self, _ai, _rec, settle_mock):
         st = CardStatement.objects.create(
             group=self.group,
@@ -866,5 +866,202 @@ class TriageAndRuleUITests(TestCase):
         self.assertEqual(amex_cr4.paired_expense_id, deb4.pk)
         self.assertEqual(deb4.category.name, 'Credit Card Payment')
         self.assertEqual(deb4.category_source, 'MATCH')
+
+    def test_account_holder_bulk_action_cannot_unlink_hidden_investment_pair(self):
+        """Security #3a: bulk categorise with raw IDs must not clear paired_expense on hidden Investments rows."""
+        visible_debit = Expense.objects.create(
+            group=self.group, amount=Decimal('1200.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Transfer Out',
+            category=self.cats['Transfers'], payment_source=self.bank, source='MANUAL',
+        )
+        visible_pair = Expense.objects.create(
+            group=self.group, amount=Decimal('1200.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Transfer In',
+            category=self.cats['Transfers'], payment_source=self.card, paired_expense=visible_debit,
+        )
+        hidden_inv = Expense.objects.create(
+            group=self.group, amount=Decimal('50000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 11), merchant='Zerodha', merchant_key='ZERODHA',
+            category=self.cats['Investments'], payment_source=self.bank, source='EMAIL',
+        )
+        inv_pair = Expense.objects.create(
+            group=self.group, amount=Decimal('50000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 11), merchant='Zerodha Credit',
+            category=self.cats['Transfers'], payment_source=self.card, paired_expense=hidden_inv,
+        )
+
+        self.client.force_login(self.spouse)
+        resp = self.client.post(reverse('expense_bulk_action'), {
+            'action': 'categorise',
+            'category': str(self.cats['Shopping'].pk),
+            'ids': f'{visible_debit.pk},{hidden_inv.pk}',
+        })
+        self.assertEqual(resp.status_code, 302)
+        visible_pair.refresh_from_db()
+        inv_pair.refresh_from_db()
+        hidden_inv.refresh_from_db()
+        self.assertIsNone(visible_pair.paired_expense_id)
+        self.assertEqual(inv_pair.paired_expense_id, hidden_inv.pk)
+        self.assertEqual(hidden_inv.category.name, 'Investments')
+
+    def test_account_holder_subscription_summary_hides_linked_investment_amounts(self):
+        """Security #3b: subscription_summary(hide_investments=True) must exclude Investments-categorised linked debits."""
+        from .analytics import subscription_summary
+
+        sub = ManualSubscription.objects.create(
+            group=self.group, name='Monthly Plan', amount=Decimal('1000.00'),
+            category=self.cats['Subscriptions'], frequency='MONTHLY',
+            payment_mode='ONLINE', start_date=datetime.date(2026, 4, 1), is_active=True,
+        )
+        Expense.objects.create(
+            group=self.group, amount=Decimal('25000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Zerodha SIP', merchant_key='ZERODHA',
+            category=self.cats['Investments'], manual_subscription=sub, source='EMAIL',
+        )
+
+        hidden_summary = subscription_summary(
+            self.group, 2026, today=datetime.date(2026, 12, 15), hide_investments=True,
+        )
+        hidden_sub = next(s for s in hidden_summary['manual_subscriptions'] if s.pk == sub.pk)
+        self.assertIsNone(hidden_sub.latest_linked_amount)
+        self.assertIsNone(hidden_sub.current_month_amount)
+        self.assertEqual(hidden_sub.current_month_status, 'PENDING')
+
+        primary_summary = subscription_summary(
+            self.group, 2026, today=datetime.date(2026, 12, 15), hide_investments=False,
+        )
+        primary_sub = next(s for s in primary_summary['manual_subscriptions'] if s.pk == sub.pk)
+        self.assertEqual(primary_sub.latest_linked_amount, Decimal('25000.00'))
+
+    def test_account_holder_settings_counts_and_source_merge_hide_investments(self):
+        """Security #3c: PaymentSource counts & source_merge flash omit hidden Investments while still moving them in DB."""
+        src_old = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='Old Bank', last4='1111', owner=self.user,
+        )
+        src_new = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='New Bank', last4='2222', owner=self.user,
+        )
+        vis_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Swiggy', merchant_key='SWIGGY',
+            category=self.cats['Eating Out'], payment_source=src_old, source='EMAIL',
+        )
+        inv_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('75000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 6), merchant='Zerodha', merchant_key='ZERODHA',
+            category=self.cats['Investments'], payment_source=src_old, source='EMAIL',
+        )
+
+        self.client.force_login(self.spouse)
+        resp_settings = self.client.get(reverse('expenses_settings'))
+        self.assertEqual(resp_settings.status_code, 200)
+        old_in_ctx = next(s for s in resp_settings.context['sources'] if s.pk == src_old.pk)
+        self.assertEqual(old_in_ctx.n, 1)
+
+        resp_merge = self.client.post(
+            reverse('expenses_source_merge', args=[src_old.pk]),
+            {'target_id': str(src_new.pk)},
+            follow=True,
+        )
+        self.assertEqual(resp_merge.status_code, 200)
+        msgs = [str(m) for m in resp_merge.context['messages']]
+        self.assertTrue(any('1 transaction' in m for m in msgs), msgs)
+        self.assertFalse(any('2 transactions' in m for m in msgs), msgs)
+        # Both rows moved safely in DB so Investments are never orphaned
+        vis_exp.refresh_from_db()
+        inv_exp.refresh_from_db()
+        self.assertEqual(vis_exp.payment_source_id, src_new.pk)
+        self.assertEqual(inv_exp.payment_source_id, src_new.pk)
+
+    def test_account_holder_statements_mask_investment_counts_and_unmatched_lines(self):
+        """Security #3d: statements list/detail/reconcile/resolve hide both linked & unmatched Investment lines."""
+        st = CardStatement.objects.create(
+            group=self.group, payment_source=self.card,
+            statement_date=datetime.date(2026, 12, 20), status='PARSED',
+            line_count=3, matched_count=2, added_count=0, review_count=1,
+        )
+        vis_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('800.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Swiggy', merchant_key='SWIGGY',
+            category=self.cats['Eating Out'], payment_source=self.card, source='EMAIL',
+        )
+        inv_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('40000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 11), merchant='Zerodha', merchant_key='ZERODHA',
+            category=self.cats['Investments'], payment_source=self.card, source='EMAIL',
+        )
+        StatementLine.objects.create(
+            statement=st, txn_date=datetime.date(2026, 12, 10), description='SWIGGY ORDER',
+            amount=Decimal('800.00'), matched_expense=vis_exp, match_method='RULE',
+        )
+        StatementLine.objects.create(
+            statement=st, txn_date=datetime.date(2026, 12, 11), description='ZERODHA BROKING',
+            amount=Decimal('40000.00'), matched_expense=inv_exp, match_method='RULE',
+        )
+        unmatched_inv_line = StatementLine.objects.create(
+            statement=st, txn_date=datetime.date(2026, 12, 12), description='GROWW MUTUAL FUND',
+            amount=Decimal('15000.00'), needs_review=True,
+        )
+
+        self.client.force_login(self.spouse)
+        resp_list = self.client.get(reverse('expenses_statements'))
+        self.assertEqual(resp_list.status_code, 200)
+        st_in_list = next(s for s in resp_list.context['statements'] if s.pk == st.pk)
+        self.assertEqual(st_in_list.line_count, 1)
+        self.assertEqual(st_in_list.matched_count, 1)
+        self.assertEqual(st_in_list.review_count, 0)
+
+        resp_detail = self.client.get(reverse('expenses_statement_detail', args=[st.pk]))
+        self.assertEqual(resp_detail.status_code, 200)
+        self.assertEqual(len(resp_detail.context['lines']), 1)
+        self.assertEqual(resp_detail.context['statement'].matched_count, 1)
+        self.assertEqual(resp_detail.context['statement'].review_count, 0)
+        self.assertNotContains(resp_detail, 'ZERODHA')
+        self.assertNotContains(resp_detail, 'GROWW')
+
+        # Resolving unmatched investment line must 404 for ACCOUNT_HOLDER
+        resp_resolve = self.client.post(
+            reverse('expenses_statement_line_resolve', args=[unmatched_inv_line.pk]),
+            {'action': 'add'},
+        )
+        self.assertEqual(resp_resolve.status_code, 404)
+
+        # Reconcile flash message must report masked visible counts (not raw 2 matched / 1 review)
+        with (
+            mock.patch('expenses.views.statements.reconcile', return_value=(2, 0)),
+            mock.patch('expenses.views.statements.run_post_statement_pipeline', return_value={}),
+        ):
+            resp_rec = self.client.post(
+                reverse('expenses_statement_reconcile', args=[st.pk]), follow=True,
+            )
+        msgs = [str(m) for m in resp_rec.context['messages']]
+        self.assertTrue(any('1 matched' in m for m in msgs), msgs)
+        self.assertFalse(any('2 matched' in m or 'confirmation' in m for m in msgs), msgs)
+
+    def test_anomaly_evaluate_hides_investments_oracle(self):
+        """Security #3e: evaluate(hide_investments=True) ignores prior Investments rows for new-merchant & duplicate rules."""
+        from .anomaly import evaluate
+
+        Expense.objects.create(
+            group=self.group, amount=Decimal('15000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Acme Broker', merchant_key='ACMEBROKER',
+            category=self.cats['Investments'], payment_source=self.bank, source='EMAIL',
+        )
+        new_spend = Expense.objects.create(
+            group=self.group, amount=Decimal('15000.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 11), merchant='Acme Broker', merchant_key='ACMEBROKER',
+            category=self.cats['Shopping'], payment_source=self.bank, source='EMAIL',
+        )
+
+        # For PRIMARY (hide_investments=False), prior Investments row suppresses "First-ever payment" and triggers duplicate
+        reasons_primary = evaluate(new_spend, hide_investments=False)
+        self.assertTrue(any('double charge' in r for r in reasons_primary), reasons_primary)
+        self.assertFalse(any('First-ever payment' in r for r in reasons_primary), reasons_primary)
+
+        # For ACCOUNT_HOLDER (hide_investments=True), prior Investments row is invisible: no duplicate oracle, treated as first-ever
+        reasons_hidden = evaluate(new_spend, hide_investments=True)
+        self.assertFalse(any('double charge' in r for r in reasons_hidden), reasons_hidden)
+        self.assertTrue(any('First-ever payment' in r for r in reasons_hidden), reasons_hidden)
+
 
 

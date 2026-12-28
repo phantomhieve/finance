@@ -11,12 +11,15 @@ import json
 import logging
 import os
 from unittest import mock
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
+from urllib.request import FileHandler, FTPHandler, Request
 
-from django.test import SimpleTestCase, TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
 from pftracker.concurrency import DjangoSafeThreadPoolExecutor
 from pftracker.logging_config import (
+    _LOKI_OPENER,
+    _NoRedirectHandler,
     JsonLogFormatter,
     LokiPushHandler,
     RequestObservabilityMiddleware,
@@ -30,6 +33,7 @@ from pftracker.logging_config import (
     parse_loki_labels,
     redact_log_text,
     reset_log_context,
+    resolve_client_ip,
     sanitize_request_id,
     set_log_actor,
     start_request_context,
@@ -304,7 +308,7 @@ class LokiUrlLabelsAndHandlerTests(SimpleTestCase):
         handler.addFilter(SecretRedactionFilter())
 
         try:
-            with mock.patch("pftracker.logging_config.urlopen", side_effect=fake_urlopen):
+            with mock.patch("pftracker.logging_config._loki_urlopen", side_effect=fake_urlopen):
                 for idx in range(3):
                     rec = logging.LogRecord(
                         name="expenses.sync",
@@ -360,7 +364,7 @@ class LokiUrlLabelsAndHandlerTests(SimpleTestCase):
         stderr_buf = io.StringIO()
         try:
             with (
-                mock.patch("pftracker.logging_config.urlopen", side_effect=URLError("connection refused")) as m_open,
+                mock.patch("pftracker.logging_config._loki_urlopen", side_effect=URLError("connection refused")) as m_open,
                 mock.patch("sys.stderr", stderr_buf),
             ):
                 rec1 = logging.LogRecord("portfolio", logging.ERROR, __file__, 1, "boom 1", (), None)
@@ -415,14 +419,14 @@ class LokiUrlLabelsAndHandlerTests(SimpleTestCase):
         try:
             # Simulate freshly forked child process
             handler._pid = os.getpid() - 999
-            with mock.patch("pftracker.logging_config.urlopen", side_effect=fake_urlopen):
+            with mock.patch("pftracker.logging_config._loki_urlopen", side_effect=fake_urlopen):
                 handler.emit(logging.LogRecord("pftracker", logging.INFO, __file__, 1, "after fork", (), None))
                 handler.flush(timeout=2.0)
             # Concurrent / back-to-back flush calls must all complete cleanly without racing
             handler.emit(logging.LogRecord("pftracker", logging.INFO, __file__, 2, "flush-race", (), None))
             import threading
             threads = [threading.Thread(target=handler.flush, kwargs={"timeout": 2.0}) for _ in range(3)]
-            with mock.patch("pftracker.logging_config.urlopen", side_effect=fake_urlopen):
+            with mock.patch("pftracker.logging_config._loki_urlopen", side_effect=fake_urlopen):
                 for t in threads:
                     t.start()
                 for t in threads:
@@ -681,3 +685,181 @@ class DjangoAndMCPMiddlewareLoggingTests(TestCase):
         self.assertEqual(observed_ctx.get("request_id"), "mcp-trace-77")
         self.assertEqual(observed_ctx.get("user_id"), user.pk)
         self.assertEqual(observed_ctx.get("group_id"), group.pk)
+
+
+class SecurityHardeningLoggingTests(SimpleTestCase):
+    def test_normalize_loki_url_rejects_embedded_credentials(self):
+        for bad in (
+            "http://user:pass@loki.internal:3100",
+            "https://user@loki.internal/loki/api/v1/push",
+            "https://:secret@loki.internal:3100",
+        ):
+            self.assertIsNone(normalize_loki_url(bad), f"Should reject credentials in {bad!r}")
+
+    def test_loki_opener_blocks_redirects_and_disallowed_schemes(self):
+        handlers = list(_LOKI_OPENER.handlers)
+        self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in handlers))
+        self.assertFalse(any(isinstance(h, (FTPHandler, FileHandler)) for h in handlers))
+
+        # Direct 3xx handling MUST raise HTTPError without following redirects or forwarding headers
+        no_redir = _NoRedirectHandler()
+        req = Request(
+            "https://loki.internal/loki/api/v1/push",
+            data=b"{}",
+            headers={"Authorization": "Bearer topsecret", "X-Scope-OrgID": "tenant-1"},
+            method="POST",
+        )
+        for code in (301, 302, 303, 307, 308):
+            with self.assertRaises(HTTPError) as ctx:
+                no_redir.http_error_302(req, io.BytesIO(b""), code, "Found", {"Location": "https://evil.example/steal"})
+            self.assertEqual(ctx.exception.code, code)
+            with self.assertRaises(HTTPError):
+                no_redir.redirect_request(req, io.BytesIO(b""), code, "Found", {}, "https://evil.example/steal")
+
+        # Non-HTTP schemes must fail closed
+        for bad_scheme in ("ftp://loki.internal/x", "file:///etc/hosts"):
+            with self.assertRaises(URLError):
+                _LOKI_OPENER.open(Request(bad_scheme), timeout=0.5)
+
+    def test_loki_send_batch_redacts_secrets_in_stderr_errors(self):
+        secret_key = "AIza" + "SyA9876543210abcdefghijklmno12345"
+        handler = LokiPushHandler(
+            url="http://loki.down.local:3100",
+            batch_size=1,
+            flush_interval=0.2,
+            compress=False,
+        )
+        handler.setFormatter(JsonLogFormatter())
+        stderr_buf = io.StringIO()
+        try:
+            with (
+                mock.patch(
+                    "pftracker.logging_config._loki_urlopen",
+                    side_effect=URLError(f"upstream rejected key={secret_key} password: MyRawPassword99"),
+                ),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                handler.emit(logging.LogRecord("pftracker", logging.ERROR, __file__, 1, "test", (), None))
+                handler.flush(timeout=2.0)
+            out = stderr_buf.getvalue()
+            self.assertNotIn(secret_key, out)
+            self.assertNotIn("MyRawPassword99", out)
+            self.assertIn("[GEMINI_KEY_REDACTED]", out)
+            self.assertIn("password: [REDACTED]", out)
+        finally:
+            handler.close()
+
+    def test_vault_specific_secret_keys_and_colon_unquoted_kv_redacted(self):
+        # Unquoted colon KV pairs + Vault-specific secret keys
+        raw_pairs = [
+            ("password: UnquotedColonPass99", "UnquotedColonPass99", "password: [REDACTED]"),
+            ("statement_password: HDFC0101PDF", "HDFC0101PDF", "statement_password: [REDACTED]"),
+            ("portfolio_password=VaultMasterPwd!", "VaultMasterPwd!", "portfolio_password=[REDACTED]"),
+            ("x-scope-orgid: homelab-secret-tenant", "homelab-secret-tenant", "x-scope-orgid: [REDACTED]"),
+            ('{"google_credentials_json": "raw_sa_blob_xyz"}', "raw_sa_blob_xyz", '"google_credentials_json": "[REDACTED]"'),
+        ]
+        for raw, secret, expected in raw_pairs:
+            cleaned = redact_log_text(raw)
+            self.assertNotIn(secret, cleaned)
+            self.assertIn(expected, cleaned)
+            self.assertEqual(redact_log_text(cleaned), cleaned)
+
+        # Structured extra keys + *_api_key / *_password suffixes
+        record = logging.LogRecord("pftracker.sec", logging.INFO, __file__, 1, "extra test", (), None)
+        record.statement_password = "StmtPass123"
+        record.portfolio_password = "PortPass456"
+        record.refresh_token_enc = "EncToken789"
+        record.google_credentials_json = '{"private_key": "abc"}'
+        record.custom_service_api_key = "CustomKey999"
+        record.x_scope_orgid = "TenantSecret"
+        record.safe_metric = 42
+
+        filt = SecretRedactionFilter()
+        self.assertTrue(filt.filter(record))
+        formatted = JsonLogFormatter().format(record)
+        for secret in ("StmtPass123", "PortPass456", "EncToken789", "CustomKey999", "TenantSecret"):
+            self.assertNotIn(secret, formatted)
+        data = json.loads(formatted)
+        for key in (
+            "statement_password",
+            "portfolio_password",
+            "refresh_token_enc",
+            "google_credentials_json",
+            "custom_service_api_key",
+            "x_scope_orgid",
+        ):
+            self.assertEqual(data[key], "[REDACTED]")
+        self.assertEqual(data["safe_metric"], 42)
+
+    def test_forwarded_ip_headers_require_trusted_proxy(self):
+        from pftracker.middleware import _extract_django_client_ip
+
+        # Direct untrusted public peer attempting to spoof CF-Connecting-IP and X-Forwarded-For
+        self.assertEqual(
+            resolve_client_ip(
+                "198.51.100.7",
+                cf_connecting_ip="127.0.0.1",
+                x_forwarded_for="10.0.0.1",
+                trust_cf_header=False,
+            ),
+            "198.51.100.7",
+        )
+        # Trusted private/loopback proxy honours CF-Connecting-IP and X-Forwarded-For
+        self.assertEqual(
+            resolve_client_ip(
+                "10.42.0.1",
+                cf_connecting_ip="203.0.113.9",
+                x_forwarded_for="198.51.100.1",
+                trust_cf_header=False,
+            ),
+            "203.0.113.9",
+        )
+        self.assertEqual(
+            resolve_client_ip("127.0.0.1", x_forwarded_for="203.0.113.5, 10.0.0.1", trust_cf_header=False),
+            "203.0.113.5",
+        )
+        # Explicit TRUST_CF_CONNECTING_IP=True honours CF-Connecting-IP even from non-RFC1918 peer
+        self.assertEqual(
+            resolve_client_ip("198.51.100.7", cf_connecting_ip="203.0.113.42", trust_cf_header=True),
+            "203.0.113.42",
+        )
+
+        # Django middleware helper enforces the same boundary
+        rf = RequestFactory()
+        untrusted_req = rf.get(
+            "/",
+            REMOTE_ADDR="198.51.100.7",
+            HTTP_CF_CONNECTING_IP="127.0.0.1",
+            HTTP_X_FORWARDED_FOR="10.0.0.5",
+        )
+        self.assertEqual(_extract_django_client_ip(untrusted_req), "198.51.100.7")
+
+        trusted_req = rf.get(
+            "/",
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_CF_CONNECTING_IP="203.0.113.11",
+        )
+        self.assertEqual(_extract_django_client_ip(trusted_req), "203.0.113.11")
+
+        with override_settings(TRUST_CF_CONNECTING_IP=True):
+            self.assertEqual(_extract_django_client_ip(untrusted_req), "127.0.0.1")
+
+    def test_multiworker_locmem_cache_check_warns_only_in_prod(self):
+        from pftracker.settings import _check_multiworker_locmem_cache
+
+        locmem = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+        filecache = {"default": {"BACKEND": "django.core.cache.backends.filebased.FileBasedCache"}}
+
+        with override_settings(DEBUG=True, CACHES=locmem), mock.patch.dict(os.environ, {"GUNICORN_WORKERS": "3"}):
+            self.assertEqual(_check_multiworker_locmem_cache(None), [])
+
+        with override_settings(DEBUG=False, CACHES=locmem), mock.patch.dict(os.environ, {"GUNICORN_WORKERS": "3"}):
+            warns = _check_multiworker_locmem_cache(None)
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(warns[0].id, "pftracker.W001")
+
+        with override_settings(DEBUG=False, CACHES=locmem), mock.patch.dict(os.environ, {"GUNICORN_WORKERS": "1"}):
+            self.assertEqual(_check_multiworker_locmem_cache(None), [])
+
+        with override_settings(DEBUG=False, CACHES=filecache), mock.patch.dict(os.environ, {"GUNICORN_WORKERS": "3"}):
+            self.assertEqual(_check_multiworker_locmem_cache(None), [])

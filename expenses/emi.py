@@ -12,6 +12,8 @@ import datetime
 from collections import defaultdict
 from decimal import Decimal
 
+from django.utils import timezone
+
 from .models import Expense
 
 ZERO = Decimal('0.00')
@@ -117,7 +119,7 @@ def _build_schedules(by_ref, today):
 
 def emi_schedules(group, today=None, hide_investments: bool = False):
     """Return one dict per active (or just-finished) EMI loan with its derived schedule."""
-    today = today or datetime.date.today()
+    today = today or timezone.localdate()
     schedules, _ = _build_schedules(_loans(group, hide_investments=hide_investments), today)
     return schedules
 
@@ -128,7 +130,7 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
     A projection is dropped when a real instalment for the same loan with an equal or higher
     number already exists in the window, so it never double-counts a posted debit.
     """
-    today = today or datetime.date.today()
+    today = today or timezone.localdate()
     schedules, unknown_tenure = _build_schedules(_loans(group, hide_investments=hide_investments), today)
     items = []
     projected_by_ref = {}
