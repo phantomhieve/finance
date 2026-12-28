@@ -518,7 +518,7 @@ def parse_instrument(text: str | None) -> str:
 
 
 _EMAIL_ADDR_RE = re.compile(
-    r'\b[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.[a-z]{2,}\b',
+    r'(?<![a-z0-9._%+\-])[a-z0-9._%+\-]++@[a-z0-9\-]++(?:\.[a-z0-9\-]++)*\.[a-z]{2,}\b',
     re.I,
 )
 
@@ -758,7 +758,10 @@ _MERCHANT_NOISE = re.compile(
 )
 
 
-_MASKED_VPA_RE = re.compile(r'^(?:vpa\s+|upi\s*[·\-]\s*)?[*xX]+([a-z0-9._\-]{2,}@[a-z0-9._\-]{2,})$', re.I)
+_MASKED_VPA_RE = re.compile(
+    r'^(?:vpa\s+|upi\s*[·\-]\s*)?[*xX]++([a-z0-9._\-]{2,}+@[a-z0-9._\-]{2,}+)$',
+    re.I,
+)
 
 # Known credit card bill payment VPAs & payees (including bank-masked handles like *****club@axisb).
 _CRED_VPA_RE = re.compile(
@@ -768,18 +771,17 @@ _CRED_VPA_RE = re.compile(
 )
 _CHEQ_VPA_RE = re.compile(r'(?:^|[\s*xX·\-])cheq(?:\.one|digital|pay)?@[a-z0-9]{2,}\b', re.I)
 _DIRECT_CC_VPA_RE = re.compile(
-    r'(?:^|[\s*xX·\-])(?:'
-    r'ccpay\.[a-z0-9._\-]+@[a-z0-9]{2,}'
-    r'|hdfc\.\d+@(?:hdfcbank|hdfc)'
-    r'|sbicard(?:\.\d+)?@[a-z0-9]{2,}'
-    r'|cc\.91\d+@axisbank'
-    r'|cc\.\d+@[a-z0-9]{2,}'
-    r'|aebc\d+@sc'
-    r'|onecard\.[a-z0-9._\-]+@[a-z0-9]{2,}'
-    r'|paytmcc[a-z0-9._\-]*@[a-z0-9]{2,}'
-    r'|(?:ccbill|creditcard|cardbill)[a-z0-9._\-]*@[a-z0-9]{2,}'
-    r'|[a-z0-9._\-]+\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,}'
-    r')\b',
+    r'(?:(?:^|[\s*xX·\-])(?:'
+    r'ccpay\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
+    r'|hdfc\.\d{1,32}@(?:hdfcbank|hdfc)'
+    r'|sbicard(?:\.\d{1,32})?@[a-z0-9]{2,}'
+    r'|cc\.91\d{1,32}@axisbank'
+    r'|cc\.\d{1,32}@[a-z0-9]{2,}'
+    r'|aebc\d{1,32}@sc'
+    r'|onecard\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
+    r'|paytmcc[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
+    r'|(?:ccbill|creditcard|cardbill)[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
+    r')|[a-z0-9._\-]\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,})\b',
     re.I,
 )
 _CC_BILL_KEYS = frozenset({
@@ -807,8 +809,9 @@ _MERCHANT_UPI_VPA_RE = re.compile(
     r'(?:'
     r'\bupi/p2m/'
     r'|(?:^|[\s*xX·\-])(?:paytmqr|paytm\.s[a-z0-9]|bharatpe[.\d]|vyapar[.\d]|gpay-\d+|q\d+@(?:ybl|ibl|axl)'
-    r'|rzp[._\-a-z0-9]*@|razorpay|cashfree|cf\.[a-z0-9]+@|billdesk|payu|pinelabs|ezetap|mswipe'
-    r'|pos\.[a-z0-9]+@|merchant\.[a-z0-9]+@|[a-z0-9._\-]+\.merch@)'
+    r'|rzp[._\-a-z0-9]{0,64}@|razorpay|cashfree|cf\.[a-z0-9]{1,64}@|billdesk|payu|pinelabs|ezetap|mswipe'
+    r'|pos\.[a-z0-9]{1,64}@|merchant\.[a-z0-9]{1,64}@)'
+    r'|[a-z0-9._\-]\.merch@'
     r'|@okbiz(?:axis|icici|hdfcbank|sbi)\b'
     r'|@(?:hdfcbankjd|icicimerchant|sbimerchant|axismerchant|mairtel)\b'
     r')',
@@ -1560,7 +1563,7 @@ _LINE_RE = re.compile(
     r'(?:\s*\(?\s*(Cr\.?|CR\.?|C|Dr\.?|DR\.?|D|\+)\s*\)?)?'
     r'(?:\s+[lI])?\s*$'
 )
-_TRAILING_REWARD_PTS = re.compile(r'\s+[+-]\s*\d{1,5}$')
+_TRAILING_REWARD_PTS = re.compile(r'(?<!\s)\s++[+-]\s*+\d{1,5}$')
 _SKIP_LINE = re.compile(
     r'(opening\s+balance|closing\s+balance|total\s+(?:amount\s+)?dues?|minimum\s+(?:amount\s+)?dues?|'
     r'credit\s+limit|available\s+limit|previous\s+balance|reward\s+points)',

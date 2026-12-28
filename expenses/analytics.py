@@ -600,12 +600,16 @@ _SUBSCRIPTION_BRANDS_BY_LEN: list[tuple[str, tuple[str, str]]] = sorted(
     SUBSCRIPTION_BRANDS.items(), key=lambda kv: len(kv[0]), reverse=True,
 )
 _WHOLE_WORD_SUB_KEYS: frozenset[str] = frozenset({'JIO', 'XAI', 'ZOOM', 'ZEE5', 'MEDIUM', 'SLACK', 'CANVA'})
-_TIER_SUFFIX_RE = re.compile(
-    r'(?:\s+(?:pro|plus|ultra|max|basic|standard|premium|team|enterprise|starter|'
-    r'plan|tier|monthly|annual|yearly|subscription|sub|renewal|add[\s-]?on|addon|top[\s-]?up|topup|'
-    r'billing|membership|₹?\d[\d,]*(?:\.\d+)?))+$',
-    re.I,
-)
+_TIER_SINGLE_TOKENS: frozenset[str] = frozenset({
+    'pro', 'plus', 'ultra', 'max', 'basic', 'standard', 'premium', 'team',
+    'enterprise', 'starter', 'plan', 'tier', 'monthly', 'annual', 'yearly',
+    'subscription', 'sub', 'renewal', 'add-on', 'addon', 'top-up', 'topup',
+    'billing', 'membership',
+})
+_TIER_TWO_WORD_TOKENS: frozenset[tuple[str, str]] = frozenset({
+    ('add', 'on'),
+    ('top', 'up'),
+})
 _PRICE_CHANGE_MIN_ABS = Decimal('10.00')
 _PRICE_CHANGE_MIN_RATIO = Decimal('0.02')
 
@@ -618,10 +622,60 @@ def _is_meaningful_price_change(prev_amt: Decimal, cur_amt: Decimal) -> bool:
     return diff > _PRICE_CHANGE_MIN_ABS and diff > (prev_amt * _PRICE_CHANGE_MIN_RATIO)
 
 
+def _is_tier_amount_token(token: str) -> bool:
+    """Return True when token is a trailing numeric/INR plan amount (e.g. '1800', '₹1,800.00')."""
+    s = token[1:] if token.startswith('₹') else token
+    if not s or not s[0].isdecimal():
+        return False
+    int_part, sep, frac_part = s.partition('.')
+    if sep and (not frac_part or not frac_part.isdecimal()):
+        return False
+    return all(ch.isdecimal() or ch == ',' for ch in int_part)
+
+
+def _prev_token_bounds(text: str, limit: int) -> tuple[int, int] | None:
+    """Return (start, end) of the last non-whitespace token strictly before index limit."""
+    end = limit
+    while end > 0 and text[end - 1].isspace():
+        end -= 1
+    if end == 0:
+        return None
+    start = end
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    return start, end
+
+
 def _strip_tier_suffix(name: str) -> str:
     """Strip trailing plan-tier qualifiers (e.g. 'Acme Pro'/'Acme Ultra' -> 'Acme') when a base name remains."""
-    cleaned = _TIER_SUFFIX_RE.sub('', (name or '').strip()).strip(' -·:')
-    return cleaned if len(cleaned) >= 2 else (name or '').strip()
+    raw = (name or '').strip()
+    if not raw:
+        return ''
+    # Backward O(N) token scan with O(1) memory avoids regex backtracking completely.
+    # Only tokens preceded by whitespace (start > 0) are eligible for stripping.
+    end = len(raw)
+    while True:
+        bounds = _prev_token_bounds(raw, end)
+        if bounds is None or bounds[0] == 0:
+            break
+        tok_start, tok_end = bounds
+        tok = raw[tok_start:tok_end].lower()
+        if tok in _TIER_SINGLE_TOKENS or _is_tier_amount_token(tok):
+            end = tok_start
+            continue
+        if tok in ('on', 'up'):
+            prev_bounds = _prev_token_bounds(raw, tok_start)
+            if (
+                prev_bounds is not None
+                and prev_bounds[0] > 0
+                and tok_start - prev_bounds[1] == 1
+                and (raw[prev_bounds[0]:prev_bounds[1]].lower(), tok) in _TIER_TWO_WORD_TOKENS
+            ):
+                end = prev_bounds[0]
+                continue
+        break
+    cleaned = raw[:end].rstrip().strip(' -·:')
+    return cleaned if len(cleaned) >= 2 else raw
 
 
 def _resolve_subscription_service(e: Expense) -> tuple[str, str]:

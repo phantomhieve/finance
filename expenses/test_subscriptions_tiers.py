@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import time
 from decimal import Decimal
 from unittest import mock
 
@@ -13,7 +14,7 @@ from tracker.models import AccountGroup, User
 
 from . import anomaly, parsing
 from .ai.prompts import ANOMALY_SYSTEM, CATEGORISE_SYSTEM
-from .analytics import _resolve_subscription_service, subscription_summary
+from .analytics import _resolve_subscription_service, _strip_tier_suffix, subscription_summary
 from .categories import (
     _recurring_hints,
     categories_by_name,
@@ -699,3 +700,66 @@ class SubscriptionTiersTestCase(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, 'Google Gemini')
         self.assertNotContains(resp, 'Secret SIP Plan')
+
+    def test_strip_tier_suffix_linear_time_and_correctness(self):
+        # Legitimate tier-suffix stripping (single, chained, two-word add-on/top-up, amounts, separators)
+        cases = [
+            ('Acme Pro', 'Acme'),
+            ('Acme Ultra', 'Acme'),
+            ('Acme Pro Monthly ₹1,800.00', 'Acme'),
+            ('Acme Plan Renewal 1800', 'Acme'),
+            ('Acme Add On', 'Acme'),
+            ('Acme Add-On', 'Acme'),
+            ('Acme Addon', 'Acme'),
+            ('Acme Top Up', 'Acme'),
+            ('Acme Top-Up', 'Acme'),
+            ('Acme Topup', 'Acme'),
+            ('Acme Sub Add On Pro ₹1,800', 'Acme'),
+            ('Acme - Pro', 'Acme'),
+            ('Acme: Monthly Membership', 'Acme'),
+            ('Acme  Cloud  Plus', 'Acme  Cloud'),
+            # Guards: keep single-word tier names, too-short base names, and non-tier suffixes intact
+            ('Pro', 'Pro'),
+            ('Add On', 'Add On'),
+            ('A Pro', 'A Pro'),
+            ('Acme Studio', 'Acme Studio'),
+            ('', ''),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(_strip_tier_suffix(raw), expected, raw)
+
+        # ReDoS timing regression (CodeQL py/redos alert #28 + polynomial backtracking guards)
+        adversarial_inputs = [
+            ' ' + 'addon' * 5000 + '!',
+            ' ' + 'addon ' * 5000 + '!',
+            ' ' + 'topup ' * 5000 + '!',
+            ' pro' * 5000 + '!',
+            'Acme ' + 'addon ' * 5000,
+            'Acme ' + 'add on ' * 5000 + '!',
+        ]
+        for payload in adversarial_inputs:
+            t0 = time.perf_counter()
+            result = _strip_tier_suffix(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            self.assertLess(elapsed_ms, 50.0, f'_strip_tier_suffix took {elapsed_ms:.1f}ms on {payload[:40]!r}')
+            if payload.startswith('Acme ') and not payload.endswith('!'):
+                self.assertEqual(result, 'Acme')
+
+    def test_expenses_regexes_linear_on_adversarial_inputs(self):
+        from . import categories as exp_categories
+
+        cases = [
+            ('parsing._EMAIL_ADDR_RE', parsing._EMAIL_ADDR_RE, 'a.' * 5000 + '!'),
+            ('parsing._MASKED_VPA_RE', parsing._MASKED_VPA_RE, 'x' * 5000 + '!'),
+            ('parsing._DIRECT_CC_VPA_RE (x)', parsing._DIRECT_CC_VPA_RE, 'x' * 5000 + '!'),
+            ('parsing._DIRECT_CC_VPA_RE (-ccpay.)', parsing._DIRECT_CC_VPA_RE, '-ccpay.' * 2000 + '!'),
+            ('parsing._MERCHANT_UPI_VPA_RE (x)', parsing._MERCHANT_UPI_VPA_RE, 'x' * 5000 + '!'),
+            ('parsing._MERCHANT_UPI_VPA_RE (-rzp)', parsing._MERCHANT_UPI_VPA_RE, '-rzp' * 2000 + '!'),
+            ('parsing._TRAILING_REWARD_PTS', parsing._TRAILING_REWARD_PTS, ' ' * 5000 + '!'),
+            ('categories._FALLBACK_COMMERCIAL_UPI_RE', exp_categories._FALLBACK_COMMERCIAL_UPI_RE, 'a.' * 5000 + '!'),
+        ]
+        for label, pat, payload in cases:
+            t0 = time.perf_counter()
+            pat.search(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            self.assertLess(elapsed_ms, 50.0, f'{label} took {elapsed_ms:.1f}ms')

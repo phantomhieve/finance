@@ -53,8 +53,8 @@ _FALLBACK_CC_BILL_RE = re.compile(
 )
 _FALLBACK_COMMERCIAL_UPI_RE = re.compile(
     r'(?:^|\b)(?:paytmqr|paytm\.s|bharatpe|vyapar|q\d+@(?:ybl|ibl|axl)|'
-    r'[a-z0-9._\-]+@okbiz[a-z0-9]*|gpay-\d+@okbiz|rzp|razorpay|cashfree|cf\.|'
-    r'billdesk|payu|pinelabs|pos\.|upi/p2m/)',
+    r'gpay-\d+@okbiz|rzp|razorpay|cashfree|cf\.|'
+    r'billdesk|payu|pinelabs|pos\.|upi/p2m/)|[a-z0-9._\-]@okbiz',
     re.I,
 )
 _FALLBACK_PERSONAL_VPA_RE = re.compile(
