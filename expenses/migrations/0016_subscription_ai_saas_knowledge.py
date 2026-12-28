@@ -109,7 +109,7 @@ def seed_ai_saas_subscriptions(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('expenses', '0014_expenses_overhaul'),
+        ('expenses', '0015_expenses_overhaul_data'),
     ]
 
     operations = [

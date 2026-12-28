@@ -3923,7 +3923,7 @@ class AmbiguousUpiTriageTests(ExpenseTestCase):
 
 
 class StreamlinedCategoryMigrationTests(TestCase):
-    """Verify 0014 lossless 25->13 remapping, collision handling, custom category preservation, and AI rule cleanup."""
+    """Verify 0015 lossless 25->13 remapping, collision handling, custom category preservation, and AI rule cleanup."""
 
     def test_0014_forward_migration_is_lossless_and_collision_safe(self):
         import importlib
@@ -3931,7 +3931,7 @@ class StreamlinedCategoryMigrationTests(TestCase):
         from tracker.models import AccountGroup
         from .models import BrandKnowledge, CategoryTemplate, KeywordKnowledge, ManualSubscription
 
-        mig = importlib.import_module('expenses.migrations.0014_expenses_overhaul')
+        mig = importlib.import_module('expenses.migrations.0015_expenses_overhaul_data')
 
         grp = AccountGroup.objects.create(name='Migration Audit Group')
         # Seed legacy categories alongside a pre-existing 'Eating Out' (collision test) and custom 'Pets'
