@@ -10,17 +10,30 @@
 </div>
 
 <label class="flex flex-col gap-1 sm:col-span-2">
-  <span class="text-xs font-semibold text-base-content/75">Category Name</span>
+  <span class="text-xs font-semibold text-base-content/75">Category Name{% if is_system %} <span class="opacity-55 font-normal">(locked for system category)</span>{% endif %}</span>
+  {% if is_system %}
+  <input type="hidden" name="name" value="{{ c.name }}">
+  <input type="text" value="{{ c.name }}" disabled
+         class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-200/70 opacity-75 rounded-lg text-base sm:text-sm cursor-not-allowed">
+  {% else %}
   <input type="text" name="name" required maxlength="50" value="{{ c.name|default:'' }}" placeholder="e.g. Coffee &amp; Cafes"
          class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-sm"
          oninput="syncCatPreview(this)">
+  {% endif %}
 </label>
 
 <label class="flex flex-col gap-1">
   <span class="text-xs font-semibold text-base-content/75">Classification</span>
+  {% if is_system %}
+  <input type="hidden" name="kind" value="{{ c.kind }}">
+  <select disabled class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-200/70 opacity-75 rounded-lg text-base sm:text-xs cursor-not-allowed">
+    {% for value, label in category_kinds %}<option value="{{ value }}" {% if c.kind == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select>
+  {% else %}
   <select name="kind" class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs">
     {% for value, label in category_kinds %}<option value="{{ value }}" {% if c.kind == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
   </select>
+  {% endif %}
 </label>
 
 <label class="flex flex-col gap-1">
@@ -40,17 +53,17 @@
            oninput="syncCatPreview(this)">
   </label>
   <div class="flex flex-wrap gap-1.5 pt-1" role="group" aria-label="Preset category icons">
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'restaurant')" title="restaurant" aria-label="Select restaurant icon"><span class="material-symbols-outlined text-base">restaurant</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'local_grocery_store')" title="local_grocery_store" aria-label="Select grocery icon"><span class="material-symbols-outlined text-base">local_grocery_store</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'shopping_basket')" title="shopping_basket" aria-label="Select groceries icon"><span class="material-symbols-outlined text-base">shopping_basket</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'restaurant')" title="restaurant" aria-label="Select eating out icon"><span class="material-symbols-outlined text-base">restaurant</span></button>
     <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'shopping_bag')" title="shopping_bag" aria-label="Select shopping bag icon"><span class="material-symbols-outlined text-base">shopping_bag</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'local_cafe')" title="local_cafe" aria-label="Select cafe icon"><span class="material-symbols-outlined text-base">local_cafe</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'flight')" title="flight" aria-label="Select flight icon"><span class="material-symbols-outlined text-base">flight</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'directions_car')" title="directions_car" aria-label="Select car icon"><span class="material-symbols-outlined text-base">directions_car</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'medical_services')" title="medical_services" aria-label="Select medical icon"><span class="material-symbols-outlined text-base">medical_services</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'local_gas_station')" title="local_gas_station" aria-label="Select fuel icon"><span class="material-symbols-outlined text-base">local_gas_station</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'flight')" title="flight" aria-label="Select travel icon"><span class="material-symbols-outlined text-base">flight</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'receipt_long')" title="receipt_long" aria-label="Select bills and utilities icon"><span class="material-symbols-outlined text-base">receipt_long</span></button>
     <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'subscriptions')" title="subscriptions" aria-label="Select subscriptions icon"><span class="material-symbols-outlined text-base">subscriptions</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'home')" title="home" aria-label="Select home icon"><span class="material-symbols-outlined text-base">home</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'child_care')" title="child_care" aria-label="Select kids icon"><span class="material-symbols-outlined text-base">child_care</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'cleaning_services')" title="cleaning_services" aria-label="Select househelp icon"><span class="material-symbols-outlined text-base">cleaning_services</span></button>
+    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'replay')" title="replay" aria-label="Select refunds icon"><span class="material-symbols-outlined text-base">replay</span></button>
     <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'bolt')" title="bolt" aria-label="Select utilities icon"><span class="material-symbols-outlined text-base">bolt</span></button>
-    <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'redeem')" title="redeem" aria-label="Select gift icon"><span class="material-symbols-outlined text-base">redeem</span></button>
     <button type="button" class="v-icon-btn btn btn-ghost btn-square !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 rounded-lg border border-[var(--v-hairline)] hover:border-primary/40 cursor-pointer" onclick="pickCatIcon(this, 'payments')" title="payments" aria-label="Select payments icon"><span class="material-symbols-outlined text-base">payments</span></button>
   </div>
 </div>

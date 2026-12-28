@@ -9,14 +9,14 @@ A household wealth management, multi-asset portfolio ledger, and automated expen
 - **Monthly Savings Tracker (`/`)** — Annual and monthly savings targets, mid-year salary step-ups (`GoalIncrement`), single-month adjustments (`MonthlyGoalAdjustment`), cumulative carry-forward pace tracking, and monthly commentary per Indian FY (April–March). Historical `HRAExpense` data and legacy FY `< 2026` HRA balance calculations remain preserved, while the user-facing `/hra/` pages have been retired.
 - **Automated Household Expense Intelligence (`/expenses/`)** — Automated household spend tracking and reconciliation:
   - **Multi-Inbox Gmail OAuth 2.0 Sync**: Connects household Gmail accounts (`gmail.readonly`) in parallel to ingest transaction alerts across 30+ Indian banks, credit cards, UPI apps, and recurring telecom/utility e-bills (e.g. Airtel, JioFiber, ACT Fibernet) with automatic bill-vs-receipt deduplication.
-  - **Fast Ledger Triage & Custom Date Ranges (`/expenses/`)**: 1-tap inline category reassignment, multi-select bulk actions (categorise, review, delete), custom `from`/`to` date ranges, amount/date sorting, and PC keyboard shortcuts (`/`, `n`, `Esc`).
-  - **Dedicated Subscriptions & Recurring Bills Hub (`/expenses/subscriptions/`)**: Unified tracker for auto-detected digital/telecom subscriptions and **Manual / Household Subscriptions** (`ManualSubscription` — e.g. Maid, Car Cleaning, Society Maintenance) supporting **Online auto-match** (VPA/keyword linking with zero double-counting) and **Cash / Untracked** mode (1-tap *Log Cash* and optional billing-day auto-logging).
+  - **Fast Ledger Triage & Custom Date Ranges (`/expenses/`)**: 1-tap inline category reassignment, 1-tap inline UPI **"Expense or Transfer?"** triage (`Needs Check` filter for opaque/ambiguous P2P VPAs so uncertain outflows are never silently hidden from spend), multi-select bulk actions (categorise, review, delete), custom `from`/`to` date ranges, amount/date sorting, and PC keyboard shortcuts (`/`, `n`, `Esc`).
+  - **Dedicated Subscriptions & Recurring Bills Hub (`/expenses/subscriptions/`)**: Unified tracker for auto-detected digital/AI/SaaS/telecom subscriptions and **Manual / Household Subscriptions** (`ManualSubscription` — e.g. Maid, Car Cleaning, Society Maintenance) supporting **Online auto-match** (VPA/keyword linking with zero double-counting and variable-tier renewal matching) and **Cash / Untracked** mode (1-tap *Log Cash* and optional billing-day auto-logging), plus **variable-tier plan-change intelligence** tracking upgrades/downgrades across amounts (e.g. Google Gemini ₹1,800 → ₹6,000), active monthly run-rate, chronological tier timelines, and exact per-month rupee pills in the 12-month cadence matrix.
   - **Encrypted Credit Card Statement Reconciliation (`/expenses/statements/`)**: Unlocks password-protected credit card PDF statements (`pypdf`), extracts line items, and executes a **3-Stage Reconciliation Pipeline** (Deterministic Rule Match → AI Candidate Disambiguation → Auto-Add & Refund Pairing) without double-counting email alerts or ingesting non-card bank e-statements.
-  - **Dual-Leg Transfer & Bill Settlement**: Pairs bank account debits (`Leg 1`) against credit card bill credits (`Leg 2`) or statement payments (`settle_internal_movements` & `_collapse_transfer_legs`), excluding internal movements from spend totals and rendering a single unified `Bank → Card` ledger row.
+  - **Dual-Leg Transfer & Bill Settlement**: Pairs bank account debits (`Leg 1`) against credit card bill credits (`Leg 2`, including CRED/Cheq/Paytm cashback or reward deltas via persistent `paired_expense` links), deduplicates 3rd-party bill-pay receipt emails against bank debits, and collapses paired legs (`settle_internal_movements` & `_collapse_transfer_legs`) into a single unified `Bank → Card` ledger row excluded from spend totals.
   - **Credit Card EMI & Loan Tracker**: Detects active EMIs from statement narrations, tracks installment progress (`emi_installment_num / emi_total_installments`), separates Principal vs. Interest components, and propagates tenure metadata across billing cycles.
   - **Net Spend & Refund Accounting**: Nets partial/full refunds (`refunded_amount`, `refund_of` links, and standalone credit reversals) to report true household burn.
   - **Annual FY Spend Review (`/expenses/year/`)**: Full April–March analytical matrix with Fixed vs. Discretionary split, YoY pace comparisons, category 12-month sparklines, a **12-Month Recurring Subscription Cadence Matrix**, and **AI Forensic Anomaly Auditing** (`ExpenseAuditRun`).
-  - **Self-Learning Categorization & Control Center (`/expenses/settings/`)**: 4-tier categorization waterfall (`Household MerchantRule` → `Global BrandKnowledge / KeywordKnowledge` → `Channel Heuristics` → `AI Batch Categorizer`) with inline rule editing, duplicate card/account merging, and one-click retrospective re-filing.
+  - **Streamlined Categorization, Conflict-Aware Rules & Control Center (`/expenses/settings/`)**: Streamlined 10-category core taxonomy (`Groceries`, `Eating Out`, `Shopping`, `Fuel`, `Travel`, `Bills & Utilities`, `Subscriptions`, `Kids`, `Househelp`, `Refunds`) plus 3 protected system `TRANSFER` categories (`Investments`, `Transfers`, `Credit Card Payment`). 4-tier categorization waterfall (`Household MerchantRule` → `Global BrandKnowledge / KeywordKnowledge` → `UPI/Channel Guards` → `AI Batch Categorizer`) where a user's first category override takes priority over AI/global rules and a second conflicting category on another transaction automatically pauses the rule (`Paused / Mixed` in Settings) so future charges ask the user instead of blindly auto-categorizing, plus inline rule editing, duplicate card/account merging, and one-click retrospective re-filing.
 - **Multi-Asset Portfolio Tracker (`/portfolio/`)** — Consolidated household net-worth and 11-asset-class ledger:
   - **Equities & Mutual Funds**: Multi-account Zerodha holdings (Direct Stocks, Index Funds, Active MFs) synced from Google Sheets with consolidated blotter views.
   - **Fixed Income & Retirement**: EPF ledger (Employee + Employer + Interest), PPF (`pf`), NPS state tracking, and Fixed Deposits (`SIMPLE`, `MONTHLY`, `QUARTERLY`, `ANNUAL` compounding).
@@ -230,6 +230,54 @@ Database backups run via `scripts/backup-all-dbs.sh` / `manage.py backup_db`.
 
 ---
 
+## Observability & Grafana Loki Logging
+
+Vault emits single-line structured JSON logs to `stdout` in production (`DJANGO_DEBUG=False`) and readable text logs in local development (`DJANGO_DEBUG=True`), with universal secret/PII scrubbing (`SecretRedactionFilter`), `X-Request-ID` request correlation across Django, FastMCP, and parallel `DjangoSafeThreadPoolExecutor` workers, and automatic `200 OK` `/healthz` suppression.
+
+### Mode 1 (Recommended in Homelab k3s): Stdout Scraping via Grafana Alloy / Promtail
+Leave `LOKI_URL` unset. Container pods (`deployment/vault`, `vault-migrate-*`, and CronJobs in namespace `vault`) emit structured JSON to `stdout` (`DJANGO_LOG_FORMAT=json`) with flat LogQL-ready fields (`timestamp`, `level`, `logger`, `message`, `service`, `env`, `component`, `request_id`, `method`, `path`, `status`, `duration_ms`, `user_id`, `group_id`, `exc_type`, `traceback`):
+
+```river
+// Grafana Alloy (or equivalent Promtail pipeline_stages) snippet for namespace="vault"
+loki.process "vault_json" {
+  stage.json {
+    expressions = {
+      level     = "level",
+      component = "component",
+      service   = "service",
+    }
+  }
+  stage.labels {
+    values = {
+      level     = "",
+      component = "",
+      service   = "",
+    }
+  }
+  forward_to = [loki.write.homelab.receiver]
+}
+```
+
+Example Grafana LogQL queries:
+```logql
+# All 5xx HTTP errors across web & MCP
+{namespace="vault", service="vault"} | json | logger="vault.access" | status >= 500
+
+# Trace a single request end-to-end (Django + AI DAG worker threads + MCP)
+{namespace="vault", service="vault"} | json | request_id="a1b2c3d4e5f60718"
+
+# AI Gateway latency & provider failovers
+{namespace="vault", service="vault"} | json | logger="pftracker.ai_gateway.gateway" | fallback_used="true"
+```
+
+### Mode 2 (Optional): Direct Loki Push API
+For direct push without a cluster log scraper (or from standalone VMs / CronJobs), configure `LOKI_URL` (and optional `LOKI_TENANT_ID`, `LOKI_AUTH_TOKEN`, `LOKI_LABELS`) in `vault-env` / `.env`. The stdlib `LokiPushHandler` batches asynchronously in a bounded, fork-safe daemon thread with short HTTP timeouts (`2s`), exponential backoff, strict low-cardinality stream labels (`service`, `env`, `component`, `level`, plus static `LOKI_LABELS`), and `atexit`/shutdown draining so Loki outages never slow or crash Vault.
+
+### Local Development Readability
+When `DJANGO_DEBUG=True`, `DJANGO_LOG_FORMAT` defaults to `text` (`[timestamp] LEVEL logger [rid=... u=... g=...] message`). Override with `DJANGO_LOG_FORMAT=json` to inspect production JSON locally. Stdio MCP (`python manage.py run_mcp_server`) automatically routes console logs to `stderr` so JSON-RPC frames on `stdout` remain clean.
+
+---
+
 ## Project Structure
 
 ```text
@@ -240,6 +288,8 @@ finance/
 │   ├── concurrency.py       # DjangoSafeThreadPoolExecutor & safe async/thread DB workers
 │   ├── context_processors.py# Global household_config & role template context
 │   ├── db_optimizations.py  # SQLite WAL & concurrency PRAGMA signal hooks
+│   ├── logging_config.py    # Structured JSON/text logging, secret/PII redaction, X-Request-ID & Loki Push API
+│   ├── middleware.py        # RequestContextMiddleware, SlidingSessionMiddleware & AdminUnfoldCSPMiddleware
 │   ├── settings.py          # Django 6.0, Unfold admin, CSP, OAuth2 PKCE & AI settings
 │   ├── urls.py              # Root URL routing, .well-known OAuth metadata & /vault-manage/
 │   └── utils.py             # Indian FY helpers (fy_start_year, fy_label) & Decimal pct helpers

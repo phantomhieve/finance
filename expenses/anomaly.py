@@ -43,6 +43,23 @@ def _history(expense: Expense):
 def _large_for_category(expense: Expense, history) -> str | None:
     if expense.category_id is None or expense.amount < LARGE_FLOOR:
         return None
+    # Legitimate subscription plan tier upgrades or monthly->annual switches (e.g. ₹1,800 -> ₹6,000)
+    # at an already-seen subscription merchant should not trigger false fraud alerts.
+    if expense.category.name == 'Subscriptions' and expense.merchant_key:
+        prior_sub_amounts = [
+            amt for amt in history.filter(
+                merchant_key=expense.merchant_key,
+                currency=expense.currency,
+            ).exclude(
+                txn_date__year=expense.txn_date.year,
+                txn_date__month=expense.txn_date.month,
+            ).values_list('amount', flat=True)
+            if amt and amt > 0
+        ]
+        if prior_sub_amounts:
+            max_prior = max(prior_sub_amounts)
+            if expense.amount <= max_prior * Decimal('15') and expense.amount <= Decimal('50000'):
+                return None
     amounts = [
         float(a)
         for a in history.filter(category_id=expense.category_id, currency=expense.currency).values_list(

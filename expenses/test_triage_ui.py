@@ -1,0 +1,660 @@
+"""Tests for Expenses UPI triage UX, rule-override/conflict UI, settings guards, and transfer leg collapsing."""
+from __future__ import annotations
+
+import datetime
+from decimal import Decimal
+from unittest import mock
+
+from django.test import TestCase
+from django.urls import reverse
+
+from tracker.models import AccountGroup, User
+
+from .categories import SYSTEM_CATEGORIES, categories_by_name, ensure_default_categories
+from .models import CardStatement, Expense, ExpenseCategory, MerchantRule, PaymentSource
+from .views._common import _collapse_transfer_legs
+
+
+class TriageAndRuleUITests(TestCase):
+    def setUp(self):
+        self.group = AccountGroup.objects.create(name='Triage UI Household')
+        self.group.config.feature_expenses = True
+        self.group.config.save()
+        self.user = User.objects.create_user(
+            username='primary_ui',
+            email='primary_ui@example.com',
+            password='pw',
+            user_type='PRIMARY',
+            group=self.group,
+        )
+        self.spouse = User.objects.create_user(
+            username='spouse_ui',
+            email='spouse_ui@example.com',
+            password='pw',
+            user_type='ACCOUNT_HOLDER',
+            group=self.group,
+        )
+        ensure_default_categories(self.group)
+        self.cats = categories_by_name(self.group)
+        self.bank = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='HDFC Bank', last4='4689', owner=self.user,
+        )
+        self.card = PaymentSource.objects.create(
+            group=self.group, kind='CREDIT_CARD', institution='HDFC Bank', last4='2555', owner=self.user,
+        )
+        self.client.force_login(self.user)
+
+    def test_triage_endpoint_transfer_and_expense_with_remember_flag(self):
+        upi1 = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('10.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='UPI · 9371@ybl',
+            merchant_raw='9371@ybl',
+            merchant_key='9371YBL',
+            channel='UPI',
+            payment_source=self.bank,
+            category=None,
+            category_source='NONE',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        upi2 = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('250.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 24),
+            merchant='UPI · 9371@ybl',
+            merchant_raw='9371@ybl',
+            merchant_key='9371YBL',
+            channel='UPI',
+            payment_source=self.bank,
+            category=None,
+            category_source='NONE',
+            review_reason='UPI_AMBIGUOUS',
+        )
+
+        # GET rejected (@require_POST)
+        self.assertEqual(self.client.get(reverse('expense_triage', args=[upi1.pk])).status_code, 405)
+
+        # Invalid decision returns 400 JSON
+        bad = self.client.post(
+            reverse('expense_triage', args=[upi1.pk]),
+            {'decision': 'bogus'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # 1-tap Not an Expense (Transfer) WITHOUT remember -> resolves only this row, no rule persisted
+        resp = self.client.post(
+            reverse('expense_triage', args=[upi1.pk]),
+            {'decision': 'transfer', 'remember': '0'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['decision'], 'transfer')
+        self.assertEqual(body['category']['name'], 'Transfers')
+        self.assertTrue(body['spend_changed'])
+        self.assertEqual(body['review_reason'], '')
+        self.assertFalse(body['needs_review'])
+
+        upi1.refresh_from_db()
+        upi2.refresh_from_db()
+        self.assertEqual(upi1.category, self.cats['Transfers'])
+        self.assertEqual(upi1.category_source, 'USER')
+        self.assertEqual(upi1.review_reason, '')
+        self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key='9371YBL').exists())
+        # Second row untouched because remember=0
+        self.assertIsNone(upi2.category)
+        self.assertEqual(upi2.review_reason, 'UPI_AMBIGUOUS')
+
+        # Now resolve second row as Expense -> Groceries WITH remember=1 -> creates USER rule
+        groc = self.cats['Groceries']
+        resp2 = self.client.post(
+            reverse('expense_triage', args=[upi2.pk]),
+            {'decision': 'expense', 'category': str(groc.pk), 'remember': '1'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp2.status_code, 200)
+        body2 = resp2.json()
+        self.assertTrue(body2['ok'])
+        self.assertEqual(body2['category']['name'], 'Groceries')
+        self.assertEqual(body2['review_reason'], '')
+        upi2.refresh_from_db()
+        self.assertEqual(upi2.category, groc)
+        self.assertEqual(upi2.review_reason, '')
+        self.assertTrue(
+            MerchantRule.objects.filter(
+                group=self.group, merchant_key='9371YBL', category=groc, source='USER', is_conflicted=False,
+            ).exists()
+        )
+
+    def test_triage_rbac_and_cross_tenant_isolation(self):
+        inv_cat = self.cats['Investments']
+        groc = self.cats['Groceries']
+        upi = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='UPI · friend@okaxis',
+            merchant_key='FRIENDOKAXIS',
+            channel='UPI',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        inv_exp = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('25000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='Zerodha',
+            merchant_key='ZERODHA',
+            category=inv_cat,
+            category_source='KEYWORD',
+        )
+
+        # ACCOUNT_HOLDER cannot assign Investments via /triage/ or touch an Investments expense
+        self.client.force_login(self.spouse)
+        r_inv_cat = self.client.post(
+            reverse('expense_triage', args=[upi.pk]),
+            {'decision': 'expense', 'category': str(inv_cat.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_inv_cat.status_code, 404)
+
+        r_inv_exp = self.client.post(
+            reverse('expense_triage', args=[inv_exp.pk]),
+            {'decision': 'transfer'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_inv_exp.status_code, 404)
+
+        # ACCOUNT_HOLDER can triage non-investment UPI row into Groceries
+        r_ok = self.client.post(
+            reverse('expense_triage', args=[upi.pk]),
+            {'decision': 'expense', 'category': str(groc.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_ok.status_code, 200)
+
+        # Cross-household isolation
+        other_group = AccountGroup.objects.create(name='Other Triage Group')
+        other_group.config.feature_expenses = True
+        other_group.config.save()
+        outsider = User.objects.create_user(
+            username='outsider_triage', password='pw', user_type='PRIMARY', group=other_group,
+        )
+        self.client.force_login(outsider)
+        r_cross = self.client.post(
+            reverse('expense_triage', args=[upi.pk]),
+            {'decision': 'transfer'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r_cross.status_code, 404)
+
+    def test_quick_category_learns_first_override_and_flags_second_conflict(self):
+        groc = self.cats['Groceries']
+        shop = self.cats['Shopping']
+        eat = self.cats['Eating Out']
+
+        # Pre-existing AI rule categorising merchant as Groceries
+        MerchantRule.objects.create(
+            group=self.group, merchant_key='BIGSTORE', merchant_label='Big Store',
+            category=groc, source='AI',
+        )
+        e1 = Expense.objects.create(
+            group=self.group, amount=Decimal('600.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Big Store', merchant_key='BIGSTORE',
+            category=groc, category_source='AI',
+        )
+        e2 = Expense.objects.create(
+            group=self.group, amount=Decimal('900.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 15), merchant='Big Store', merchant_key='BIGSTORE',
+            category=shop, category_source='RULE',
+        )
+
+        # 1st user edit (even without remember checked) learns Shopping and overrides AI rule
+        r1 = self.client.post(
+            reverse('expense_quick_category', args=[e1.pk]),
+            {'category': str(shop.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r1.status_code, 200)
+        b1 = r1.json()
+        self.assertTrue(b1['ok'])
+        self.assertEqual(b1['rule_status'], 'learned')
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='BIGSTORE')
+        self.assertEqual(rule.source, 'USER')
+        self.assertEqual(rule.category, shop)
+        self.assertFalse(rule.is_conflicted)
+
+        # 2nd edit on a DIFFERENT transaction to Eating Out triggers conflict
+        r2 = self.client.post(
+            reverse('expense_quick_category', args=[e2.pk]),
+            {'category': str(eat.pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(r2.status_code, 200)
+        b2 = r2.json()
+        self.assertTrue(b2['ok'])
+        self.assertEqual(b2['rule_status'], 'conflicted')
+        self.assertIn('Shopping', b2['conflict_categories'])
+        self.assertIn('Eating Out', b2['conflict_categories'])
+
+        rule.refresh_from_db()
+        self.assertTrue(rule.is_conflicted)
+
+    def test_settings_conflicted_rule_reenable_and_investments_isolation(self):
+        groc = self.cats['Groceries']
+        shop = self.cats['Shopping']
+        inv = self.cats['Investments']
+
+        conflicted = MerchantRule.objects.create(
+            group=self.group,
+            merchant_key='MULTI',
+            merchant_label='Multi Store',
+            category=shop,
+            source='USER',
+            is_conflicted=True,
+            conflict_categories=['Groceries', 'Shopping'],
+        )
+        inv_conflicted = MerchantRule.objects.create(
+            group=self.group,
+            merchant_key='MIXEDBROKER',
+            merchant_label='Mixed Broker',
+            category=shop,
+            source='USER',
+            is_conflicted=True,
+            conflict_categories=['Investments', 'Shopping'],
+        )
+        past_row = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('450.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 12),
+            merchant='Multi Store',
+            merchant_key='MULTI',
+            category=None,
+            category_source='NONE',
+            review_reason='RULE_CONFLICT',
+        )
+
+        # PRIMARY sees both conflicted rules in settings with Paused badge & count
+        resp = self.client.get(reverse('expenses_settings'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['conflicted_rules_count'], 2)
+        self.assertContains(resp, 'Paused / Mixed')
+        self.assertContains(resp, 'Multi Store')
+        self.assertContains(resp, 'Mixed Broker')
+        self.assertContains(resp, 'Re-enable')
+
+        # ACCOUNT_HOLDER must NOT see, edit, or delete a rule mentioning Investments in conflict_categories
+        self.client.force_login(self.spouse)
+        resp_sp = self.client.get(reverse('expenses_settings'))
+        self.assertEqual(resp_sp.status_code, 200)
+        self.assertEqual(resp_sp.context['conflicted_rules_count'], 1)
+        self.assertContains(resp_sp, 'Multi Store')
+        self.assertNotContains(resp_sp, 'Mixed Broker')
+        self.assertEqual(
+            self.client.post(reverse('expenses_rule_edit', args=[inv_conflicted.pk]), {'category': str(groc.pk)}).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(reverse('expenses_rule_delete', args=[inv_conflicted.pk])).status_code,
+            404,
+        )
+        self.assertTrue(MerchantRule.objects.filter(pk=inv_conflicted.pk).exists())
+
+        # PRIMARY re-enables conflicted rule and re-files past row (clearing review_reason)
+        self.client.force_login(self.user)
+        resp_re = self.client.post(
+            reverse('expenses_rule_edit', args=[conflicted.pk]),
+            {'category': str(groc.pk), 'apply_past': '1'},
+        )
+        self.assertEqual(resp_re.status_code, 302)
+        conflicted.refresh_from_db()
+        past_row.refresh_from_db()
+        self.assertFalse(conflicted.is_conflicted)
+        self.assertEqual(conflicted.conflict_categories, [])
+        self.assertEqual(conflicted.category, groc)
+        self.assertEqual(past_row.category, groc)
+        self.assertEqual(past_row.review_reason, '')
+        self.assertEqual(inv.name, 'Investments')
+
+    def test_system_categories_protected_from_delete_and_rename(self):
+        for name in SYSTEM_CATEGORIES:
+            cat = self.cats[name]
+            resp_del = self.client.post(reverse('expenses_category_delete', args=[cat.pk]))
+            self.assertEqual(resp_del.status_code, 302)
+            self.assertTrue(ExpenseCategory.objects.filter(pk=cat.pk).exists(), f'{name} must not be deleted')
+
+            resp_ren = self.client.post(
+                reverse('expenses_category_edit', args=[cat.pk]),
+                {'name': f'Renamed {name}', 'kind': 'SPEND', 'icon': cat.icon, 'hue': cat.hue},
+            )
+            self.assertEqual(resp_ren.status_code, 302)
+            cat.refresh_from_db()
+            self.assertEqual(cat.name, name)
+            self.assertEqual(cat.kind, 'TRANSFER')
+
+            # Customizing icon/hue while keeping name & kind succeeds
+            resp_icon = self.client.post(
+                reverse('expenses_category_edit', args=[cat.pk]),
+                {'name': name, 'kind': 'TRANSFER', 'icon': 'sync_alt', 'hue': 200},
+            )
+            self.assertEqual(resp_icon.status_code, 302)
+            cat.refresh_from_db()
+            self.assertEqual(cat.icon, 'sync_alt')
+            self.assertEqual(cat.hue, 200)
+
+        # Settings page renders System badge for protected categories
+        resp = self.client.get(reverse('expenses_settings'))
+        self.assertContains(resp, 'Protected system category')
+
+    def test_collapse_transfer_legs_cashback_delta_paired_fk_and_duplicate_credits(self):
+        cc_cat = self.cats['Credit Card Payment']
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2026, 12, 31)
+
+        # Scenario A: Explicit paired_expense with ₹20 CRED cashback delta (Dec 26 screenshot)
+        debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('143858.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='CRED',
+            merchant_raw='*****club@axisb',
+            merchant_key='CRED',
+            channel='UPI',
+            payment_source=self.bank,
+            category=cc_cat,
+            category_source='MATCH',
+        )
+        credit_email = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('143878.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='MATCH',
+            paired_expense=debit,
+        )
+        # Duplicate statement credit leg for the same payment (without paired_expense set)
+        credit_dup = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('143878.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 27),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='KEYWORD',
+        )
+
+        collapsed = _collapse_transfer_legs([debit, credit_email, credit_dup], self.group, start, end)
+        self.assertEqual([e.pk for e in collapsed], [debit.pk])
+        self.assertEqual(collapsed[0].paired_source, self.card)
+        self.assertEqual(collapsed[0].cashback_delta, Decimal('20.00'))
+
+        # Scenario B: Fuzzy fallback when paired_expense is NOT set yet
+        credit_email.paired_expense = None
+        credit_email.save(update_fields=['paired_expense'])
+        debit_fresh = Expense.objects.select_related('category', 'payment_source').get(pk=debit.pk)
+        credit_fresh = Expense.objects.select_related('category', 'payment_source').get(pk=credit_email.pk)
+        collapsed_fuzzy = _collapse_transfer_legs([debit_fresh, credit_fresh], self.group, start, end)
+        self.assertEqual([e.pk for e in collapsed_fuzzy], [debit.pk])
+        self.assertEqual(collapsed_fuzzy[0].paired_source, self.card)
+        self.assertEqual(collapsed_fuzzy[0].cashback_delta, Decimal('20.00'))
+
+    def test_home_renders_upi_triage_strip_cashback_and_muted_unpaired_cc_credit(self):
+        cc_cat = self.cats['Credit Card Payment']
+        ref_cat = self.cats['Refunds']
+
+        # Ambiguous UPI row
+        Expense.objects.create(
+            group=self.group,
+            amount=Decimal('10.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='UPI · 9371@ybl',
+            merchant_key='9371YBL',
+            channel='UPI',
+            payment_source=self.bank,
+            category=None,
+            category_source='NONE',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        # Paired CC payment with ₹20 cashback
+        cc_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('143858.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='CRED',
+            merchant_key='CRED',
+            channel='UPI',
+            payment_source=self.bank,
+            category=cc_cat,
+            category_source='MATCH',
+        )
+        Expense.objects.create(
+            group=self.group,
+            amount=Decimal('143878.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='MATCH',
+            paired_expense=cc_debit,
+        )
+        # Standalone unpaired CC payment credit on another day -> must render muted, NOT green -₹
+        Expense.objects.create(
+            group=self.group,
+            amount=Decimal('5000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 10),
+            merchant='HDFC Bank',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='KEYWORD',
+        )
+        # Genuine Amazon Refund credit -> renders green -₹205
+        Expense.objects.create(
+            group=self.group,
+            amount=Decimal('205.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='Amazon',
+            merchant_key='AMAZON',
+            category=ref_cat,
+            category_source='KEYWORD',
+        )
+
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2026, 12, 27)):
+            resp = self.client.get(reverse('expenses_home') + '?m=2026-12')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['triage_count'], 1)
+        self.assertEqual(resp.context['upi_triage_count'], 1)
+        self.assertContains(resp, 'Needs Check')
+        self.assertContains(resp, 'Is this an expense or a transfer?')
+        self.assertContains(resp, 'Not an Expense')
+        self.assertContains(resp, '+₹20 cashback')
+        self.assertContains(resp, '→ HDFC ••2555')
+        # Unpaired CC payment credit should NOT have green "-₹5,000" refund formatting
+        self.assertNotContains(resp, '-₹5,000')
+        # Genuine refund DOES have "-₹205"
+        self.assertContains(resp, '-₹205')
+
+        # ?triage=1 filters down to the 1 ambiguous UPI item
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2026, 12, 27)):
+            resp_triage = self.client.get(reverse('expenses_home') + '?m=2026-12&triage=1')
+        self.assertEqual(resp_triage.status_code, 200)
+        self.assertEqual(resp_triage.context['row_count'], 1)
+
+    @mock.patch('expenses.views.statements.settle_internal_movements')
+    @mock.patch('expenses.views.statements.reconcile', return_value=(1, 1))
+    @mock.patch('expenses.views.statements.ai_categorise_pending', return_value=0)
+    def test_statement_reconcile_triggers_settlement(self, _ai, _rec, settle_mock):
+        st = CardStatement.objects.create(
+            group=self.group,
+            payment_source=self.card,
+            statement_date=datetime.date(2026, 12, 20),
+            status='PARSED',
+        )
+        resp = self.client.post(reverse('expenses_statement_reconcile', args=[st.pk]))
+        self.assertEqual(resp.status_code, 302)
+        settle_mock.assert_called_once()
+
+    def test_collapse_transfer_legs_never_swallows_retail_spend_or_tiny_upi_debits(self):
+        cc_cat = self.cats['Credit Card Payment']
+        groc = self.cats['Groceries']
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2026, 12, 31)
+
+        # Case 1: Unpaired ₹60 CC credit must NOT collapse onto ₹10 UPI debit
+        tiny_upi = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('10.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='UPI · 9371@ybl',
+            merchant_key='9371YBL',
+            channel='UPI',
+            payment_source=self.bank,
+            category=None,
+            category_source='NONE',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        small_cc_credit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('60.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 26),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='KEYWORD',
+        )
+        res1 = _collapse_transfer_legs([tiny_upi, small_cc_credit], self.group, start, end)
+        self.assertEqual({e.pk for e in res1}, {tiny_upi.pk, small_cc_credit.pk})
+        self.assertFalse(hasattr(tiny_upi, 'paired_source'))
+
+        # Case 2: Unpaired ₹5,000 CC credit must NOT collapse onto ₹4,800 Groceries UPI debit
+        groc_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('4800.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='Local Mart',
+            merchant_key='LOCALMART',
+            channel='UPI',
+            payment_source=self.bank,
+            category=groc,
+            category_source='AI',
+        )
+        cc_credit_5k = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('5000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 20),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='KEYWORD',
+        )
+        res2 = _collapse_transfer_legs([groc_debit, cc_credit_5k], self.group, start, end)
+        self.assertEqual({e.pk for e in res2}, {groc_debit.pk, cc_credit_5k.pk})
+
+        # Case 3: Exact-amount CC credit must NOT collapse onto a known retail (Swiggy) / USER SPEND debit
+        swiggy_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('1500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 15),
+            merchant='Swiggy',
+            merchant_raw='SWIGGY',
+            merchant_key='SWIGGY',
+            channel='UPI',
+            payment_source=self.bank,
+            category=None,
+            category_source='NONE',
+        )
+        cc_credit_1500 = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('1500.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 15),
+            merchant='Credit Card Bill Payment',
+            payment_source=self.card,
+            category=cc_cat,
+            category_source='KEYWORD',
+        )
+        res3 = _collapse_transfer_legs([swiggy_debit, cc_credit_1500], self.group, start, end)
+        self.assertEqual({e.pk for e in res3}, {swiggy_debit.pk, cc_credit_1500.pk})
+
+    def test_rule_edit_rejects_income_and_preserves_credit_refunds_on_apply_past(self):
+        shop = self.cats['Shopping']
+        groc = self.cats['Groceries']
+        refunds = self.cats['Refunds']
+
+        rule = MerchantRule.objects.create(
+            group=self.group,
+            merchant_key='AMAZON',
+            merchant_label='Amazon',
+            category=shop,
+            source='USER',
+        )
+        past_debit = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('1200.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 5),
+            merchant='Amazon',
+            merchant_key='AMAZON',
+            category=shop,
+            category_source='AI',
+        )
+        past_refund = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('205.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 6),
+            merchant='Amazon',
+            merchant_key='AMAZON',
+            category=refunds,
+            category_source='KEYWORD',
+        )
+
+        # Settings rule editor select omits INCOME (Refunds)
+        resp_get = self.client.get(reverse('expenses_settings'))
+        self.assertEqual(resp_get.status_code, 200)
+        html = resp_get.content.decode('utf-8')
+        form_idx = html.index(f'id="ruleEditForm-{rule.pk}"')
+        form_end = html.index('</form>', form_idx)
+        self.assertNotIn(f'value="{refunds.pk}"', html[form_idx:form_end])
+
+        # POSTing an INCOME category to rule_edit is rejected cleanly
+        resp_bad = self.client.post(
+            reverse('expenses_rule_edit', args=[rule.pk]),
+            {'category': str(refunds.pk)},
+        )
+        self.assertEqual(resp_bad.status_code, 302)
+        rule.refresh_from_db()
+        self.assertEqual(rule.category, shop)
+
+        # apply_past=1 re-files DEBIT rows only and leaves CREDIT refunds untouched
+        resp_ok = self.client.post(
+            reverse('expenses_rule_edit', args=[rule.pk]),
+            {'category': str(groc.pk), 'apply_past': '1'},
+        )
+        self.assertEqual(resp_ok.status_code, 302)
+        past_debit.refresh_from_db()
+        past_refund.refresh_from_db()
+        self.assertEqual(past_debit.category, groc)
+        self.assertEqual(past_refund.category, refunds)
+

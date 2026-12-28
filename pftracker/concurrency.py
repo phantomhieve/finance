@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 from functools import wraps
 import logging
 from typing import Any, Callable, Iterable, TypeVar
@@ -44,8 +45,9 @@ class DjangoSafeThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
     """
 
     def submit(self, fn: Callable[..., R], *args: Any, **kwargs: Any) -> concurrent.futures.Future[R]:
+        ctx = contextvars.copy_context()
         wrapped = safe_db_worker(fn)
-        return super().submit(wrapped, *args, **kwargs)
+        return super().submit(ctx.run, wrapped, *args, **kwargs)
 
 
 async def safe_async_to_thread(fn: Callable[..., R], *args: Any, **kwargs: Any) -> R:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import calendar
 import datetime
+import re
 from collections import defaultdict
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -20,11 +21,18 @@ if TYPE_CHECKING:
 
 ZERO = Decimal('0')
 RISER_FLOOR = Decimal('500')
-# Fixed monthly costs are left out of "day-to-day" figures so rent doesn't drown everything else.
-FIXED_CATEGORIES = ('Rent & Housing', 'EMI & Loans', 'Insurance')
+# Fixed monthly costs are left out of "day-to-day" figures so bills/subscriptions/househelp/EMIs don't distort daily burn.
+FIXED_CATEGORIES = ('Bills & Utilities', 'Subscriptions', 'Househelp')
 # Investment debits reveal the portfolio, so they are only shown to people who can see it.
 INVESTMENT_CATEGORY = 'Investments'
 STACK_CATEGORIES = 5
+
+_CARD_ISSUER_MERCHANTS = (
+    'Credit Card Bill Payment', 'Unknown merchant', 'Unknown',
+    'HDFC Bank', 'ICICI Bank', 'SBI Card', 'SBI', 'Axis Bank', 'Kotak Bank',
+    'American Express', 'IDFC First Bank', 'IndusInd Bank', 'Yes Bank',
+    'AU Bank', 'RBL Bank', 'HSBC', 'Standard Chartered', 'OneCard', 'BOB Card', 'Federal Bank',
+)
 
 
 def spend_q() -> Q:
@@ -36,9 +44,12 @@ def credit_refunds_q() -> Q:
     """Filter Q for incoming CREDIT transactions that qualify as refunds (excludes transfers and card bill payments)."""
     return (
         Q(direction='CREDIT')
+        & Q(paired_expense__isnull=True)
         & ~Q(category__kind='TRANSFER')
         & ~Q(category__name__in=('Credit Card Payment', 'Transfers'))
-        & ~Q(payment_source__kind='CREDIT_CARD', merchant__in=('Credit Card Bill Payment', 'Unknown merchant', 'Unknown'))
+        & ~Q(payment_source__kind='CREDIT_CARD', merchant__in=_CARD_ISSUER_MERCHANTS)
+        & ~Q(payment_source__kind='CREDIT_CARD', merchant_raw__icontains='credit card payment')
+        & ~Q(payment_source__kind='CREDIT_CARD', email_subject__icontains='payment received')
     )
 
 
@@ -277,12 +288,12 @@ def _period_summary(
         .order_by('-total')[:8]
     )
     risers = [c for c in categories if c['delta'] >= RISER_FLOOR]
-    flexible = spend_qs.exclude(category__name__in=FIXED_CATEGORIES)
+    flexible = spend_qs.exclude(category__name__in=FIXED_CATEGORIES).exclude(is_emi=True)
     frequent = (flexible.exclude(merchant='').values('merchant').annotate(total=Sum('amount'), count=Count('id'))
                 .filter(count__gte=2).order_by('-count', '-total').first())
 
     flexible_q = (
-        Q(currency='INR', direction='DEBIT')
+        Q(currency='INR', direction='DEBIT', is_emi=False)
         & (Q(category__isnull=True) | (Q(category__kind='SPEND') & ~Q(category__name__in=FIXED_CATEGORIES)))
     )
     summary_aggs = month_all.aggregate(
@@ -502,29 +513,55 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'HOTSTAR': ('Disney+ Hotstar', 'tv'),
     'JIOHOTSTAR': ('JioHotstar', 'tv'),
     'YOUTUBE': ('YouTube Premium', 'smart_display'),
+    'GOOGLEGEMINI': ('Google Gemini', 'smart_toy'),
+    'GEMINIADVANCED': ('Google Gemini', 'smart_toy'),
+    'GEMINIPRO': ('Google Gemini', 'smart_toy'),
+    'GEMINIULTRA': ('Google Gemini', 'smart_toy'),
+    'GEMINIPLUS': ('Google Gemini', 'smart_toy'),
+    'GEMINIAI': ('Google Gemini', 'smart_toy'),
+    'GEMINIPLAN': ('Google Gemini', 'smart_toy'),
+    'GOOGLEAI': ('Google Gemini', 'smart_toy'),
+    'GOOGLEAIPRO': ('Google Gemini', 'smart_toy'),
+    'GOOGLEAIULTRA': ('Google Gemini', 'smart_toy'),
+    'GOOGLEAIPLUS': ('Google Gemini', 'smart_toy'),
+    'GOOGLEONE': ('Google One', 'cloud'),
+    'GOOGLEWORKSPACE': ('Google Workspace', 'cloud'),
+    'GOOGLECLOUD': ('Google Cloud', 'cloud'),
     'GOOGLEPLAY': ('Google Play', 'play_arrow'),
+    'APPLECOMBILL': ('Apple', 'phone_iphone'),
     'APPLECOM': ('Apple', 'phone_iphone'),
+    'APPLEONE': ('Apple One', 'phone_iphone'),
     'ITUNES': ('Apple', 'music_note'),
+    'ICLOUD': ('Apple iCloud', 'cloud'),
     'OPENAI': ('OpenAI', 'smart_toy'),
     'CHATGPT': ('OpenAI', 'smart_toy'),
+    'CLAUDE': ('Claude', 'smart_toy'),
+    'ANTHROPIC': ('Claude', 'smart_toy'),
+    'PERPLEXITY': ('Perplexity', 'smart_toy'),
+    'CURSOR': ('Cursor', 'code'),
+    'MIDJOURNEY': ('Midjourney', 'palette'),
+    'GITHUBCOPILOT': ('GitHub', 'terminal'),
+    'GITHUB': ('GitHub', 'terminal'),
+    'JETBRAINS': ('JetBrains', 'code'),
+    'ELEVENLABS': ('ElevenLabs', 'graphic_eq'),
+    'REPLIT': ('Replit', 'code'),
+    'SUPERGROK': ('Grok', 'smart_toy'),
+    'XAI': ('Grok', 'smart_toy'),
     'AMAZONPRIME': ('Amazon Prime', 'video_camera_front'),
     'PRIMEVIDEO': ('Prime Video', 'video_camera_front'),
-    'ICLOUD': ('Apple iCloud', 'cloud'),
+    'MICROSOFT365': ('Microsoft 365', 'laptop_mac'),
+    'OFFICE365': ('Microsoft 365', 'laptop_mac'),
     'MICROSOFT': ('Microsoft 365', 'laptop_mac'),
     'SONYLIV': ('SonyLIV', 'tv'),
     'ZEE5': ('ZEE5', 'tv'),
     'AUDIBLE': ('Audible', 'auto_stories'),
+    'MEDIUMCOM': ('Medium', 'article'),
     'MEDIUM': ('Medium', 'article'),
-    'GITHUB': ('GitHub', 'terminal'),
-    'CLAUDE': ('Claude', 'smart_toy'),
-    'ANTHROPIC': ('Claude', 'smart_toy'),
-    'CURSOR': ('Cursor', 'code'),
-    'GOOGLEWORKSPACE': ('Google Workspace', 'cloud'),
-    'GOOGLEONE': ('Google One', 'cloud'),
     'ADOBE': ('Adobe', 'brush'),
     'CANVA': ('Canva', 'palette'),
     'NOTION': ('Notion', 'description'),
     'FIGMA': ('Figma', 'design_services'),
+    'LINKEDINPREMIUM': ('LinkedIn Premium', 'work'),
     'LINKEDIN': ('LinkedIn Premium', 'work'),
     'DROPBOX': ('Dropbox', 'cloud'),
     'ZOOM': ('Zoom', 'videocam'),
@@ -533,6 +570,17 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'DIGITALOCEAN': ('DigitalOcean', 'dns'),
     'VERCEL': ('Vercel', 'cloud'),
     'YOUSTABLE': ('YouStable', 'dns'),
+    'DUOLINGO': ('Duolingo', 'school'),
+    'SUBSTACK': ('Substack', 'article'),
+    'GRAMMARLY': ('Grammarly', 'edit_note'),
+    'PROTONMAIL': ('Proton', 'shield'),
+    'PROTONVPN': ('Proton', 'vpn_lock'),
+    'NORDVPN': ('NordVPN', 'vpn_lock'),
+    'EXPRESSVPN': ('ExpressVPN', 'vpn_lock'),
+    '1PASSWORD': ('1Password', 'password'),
+    'TIMESPRIME': ('Times Prime', 'loyalty'),
+    'SWIGGYONE': ('Swiggy One', 'loyalty'),
+    'ZOMATOGOLD': ('Zomato Gold', 'loyalty'),
     'CULTFIT': ('Cult.fit', 'fitness_center'),
     'STRAVA': ('Strava', 'directions_run'),
     'AIRTEL': ('Airtel', 'cell_tower'),
@@ -548,30 +596,133 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'VODAFONEIDEA': ('Vi', 'cell_tower'),
 }
 
+_SUBSCRIPTION_BRANDS_BY_LEN: list[tuple[str, tuple[str, str]]] = sorted(
+    SUBSCRIPTION_BRANDS.items(), key=lambda kv: len(kv[0]), reverse=True,
+)
+_WHOLE_WORD_SUB_KEYS: frozenset[str] = frozenset({'JIO', 'XAI', 'ZOOM', 'ZEE5', 'MEDIUM', 'SLACK', 'CANVA'})
+_TIER_SINGLE_TOKENS: frozenset[str] = frozenset({
+    'pro', 'plus', 'ultra', 'max', 'basic', 'standard', 'premium', 'team',
+    'enterprise', 'starter', 'plan', 'tier', 'monthly', 'annual', 'yearly',
+    'subscription', 'sub', 'renewal', 'add-on', 'addon', 'top-up', 'topup',
+    'billing', 'membership',
+})
+_TIER_TWO_WORD_TOKENS: frozenset[tuple[str, str]] = frozenset({
+    ('add', 'on'),
+    ('top', 'up'),
+})
+_PRICE_CHANGE_MIN_ABS = Decimal('10.00')
+_PRICE_CHANGE_MIN_RATIO = Decimal('0.02')
+
+
+def _is_meaningful_price_change(prev_amt: Decimal, cur_amt: Decimal) -> bool:
+    """Return True when two monthly amounts differ beyond small forex/GST rounding jitter."""
+    if prev_amt <= ZERO or cur_amt <= ZERO:
+        return False
+    diff = abs(cur_amt - prev_amt)
+    return diff > _PRICE_CHANGE_MIN_ABS and diff > (prev_amt * _PRICE_CHANGE_MIN_RATIO)
+
+
+def _is_tier_amount_token(token: str) -> bool:
+    """Return True when token is a trailing numeric/INR plan amount (e.g. '1800', '₹1,800.00')."""
+    s = token[1:] if token.startswith('₹') else token
+    if not s or not s[0].isdecimal():
+        return False
+    int_part, sep, frac_part = s.partition('.')
+    if sep and (not frac_part or not frac_part.isdecimal()):
+        return False
+    return all(ch.isdecimal() or ch == ',' for ch in int_part)
+
+
+def _prev_token_bounds(text: str, limit: int) -> tuple[int, int] | None:
+    """Return (start, end) of the last non-whitespace token strictly before index limit."""
+    end = limit
+    while end > 0 and text[end - 1].isspace():
+        end -= 1
+    if end == 0:
+        return None
+    start = end
+    while start > 0 and not text[start - 1].isspace():
+        start -= 1
+    return start, end
+
+
+def _strip_tier_suffix(name: str) -> str:
+    """Strip trailing plan-tier qualifiers (e.g. 'Acme Pro'/'Acme Ultra' -> 'Acme') when a base name remains."""
+    raw = (name or '').strip()
+    if not raw:
+        return ''
+    # Backward O(N) token scan with O(1) memory avoids regex backtracking completely.
+    # Only tokens preceded by whitespace (start > 0) are eligible for stripping.
+    end = len(raw)
+    while True:
+        bounds = _prev_token_bounds(raw, end)
+        if bounds is None or bounds[0] == 0:
+            break
+        tok_start, tok_end = bounds
+        tok = raw[tok_start:tok_end].lower()
+        if tok in _TIER_SINGLE_TOKENS or _is_tier_amount_token(tok):
+            end = tok_start
+            continue
+        if tok in ('on', 'up'):
+            prev_bounds = _prev_token_bounds(raw, tok_start)
+            if (
+                prev_bounds is not None
+                and prev_bounds[0] > 0
+                and tok_start - prev_bounds[1] == 1
+                and (raw[prev_bounds[0]:prev_bounds[1]].lower(), tok) in _TIER_TWO_WORD_TOKENS
+            ):
+                end = prev_bounds[0]
+                continue
+        break
+    cleaned = raw[:end].rstrip().strip(' -·:')
+    return cleaned if len(cleaned) >= 2 else raw
+
 
 def _resolve_subscription_service(e: Expense) -> tuple[str, str]:
     """Resolve normalized service display name and icon for a subscription expense."""
-    m_key = (e.merchant_key or '').upper()
+    from .parsing import _is_google_gemini_descriptor
+
+    m_key = (e.merchant_key or '').strip().upper()
     if m_key in SUBSCRIPTION_BRANDS:
         return SUBSCRIPTION_BRANDS[m_key]
 
     raw_text = f'{e.merchant} {e.merchant_raw}'.upper()
-    for brand_key, (name, icon) in SUBSCRIPTION_BRANDS.items():
-        if brand_key in raw_text:
+    words = set(re.findall(r'[A-Z0-9]+', raw_text))
+    compact_raw = re.sub(r'[^A-Z0-9]', '', raw_text)
+
+    for brand_key, (name, icon) in _SUBSCRIPTION_BRANDS_BY_LEN:
+        if len(brand_key) <= 4 or brand_key in _WHOLE_WORD_SUB_KEYS:
+            if brand_key in words or m_key == brand_key:
+                return name, icon
+        elif brand_key in m_key or brand_key in compact_raw:
             return name, icon
 
-    if 'DISNEY' in raw_text:
+    if 'DISNEY' in words:
         return 'Disney+ Hotstar', 'tv'
-    if 'APPLE' in raw_text:
-        return 'Apple', 'phone_iphone'
-    if 'GOOGLE' in raw_text and 'WORKSPACE' in raw_text:
+    if 'GOOGLE' in words and ('GEMINI' in words or 'AI' in words):
+        return 'Google Gemini', 'smart_toy'
+    if _is_google_gemini_descriptor(m_key or compact_raw, words):
+        return 'Google Gemini', 'smart_toy'
+    if 'GOOGLE' in words and 'WORKSPACE' in words:
         return 'Google Workspace', 'cloud'
-    if 'GOOGLE' in raw_text and ('PLAY' in raw_text or 'STORAGE' in raw_text or 'ONE' in raw_text):
+    if 'GOOGLE' in words and 'CLOUD' in words:
+        return 'Google Cloud', 'cloud'
+    if 'GOOGLE' in words and ('ONE' in words or 'STORAGE' in words):
         return 'Google One', 'cloud'
+    if 'GOOGLE' in words and 'PLAY' in words:
+        return 'Google Play', 'play_arrow'
+    if 'APPLE' in words and 'ONE' in words:
+        return 'Apple One', 'phone_iphone'
+    if 'APPLE' in words and 'ICLOUD' in words:
+        return 'Apple iCloud', 'cloud'
+    if 'APPLE' in words:
+        return 'Apple', 'phone_iphone'
 
     name = e.merchant.strip() if e.merchant else ''
     if not name and e.merchant_raw:
         name = e.merchant_raw.strip()
+    if name and e.category_id and e.category and 'subscription' in e.category.name.lower():
+        name = _strip_tier_suffix(name)
     if not name:
         name = 'Subscription'
     icon = e.icon or 'subscriptions'
@@ -587,7 +738,11 @@ def subscription_q() -> Q:
         | Q(manual_subscription__isnull=False)
     )
     for term in (
-        'netflix', 'spotify', 'hotstar', 'youtube', 'openai', 'chatgpt',
+        'netflix', 'spotify', 'hotstar', 'jiohotstar', 'youtube', 'openai', 'chatgpt',
+        'google gemini', 'google one', 'google ai', 'google workspace', 'google cloud',
+        'claude', 'anthropic', 'perplexity', 'cursor', 'midjourney',
+        'icloud', 'apple one', 'microsoft 365', 'sonyliv', 'zee5', 'audible',
+        'swiggy one', 'zomato gold', 'times prime',
         'prime video', 'amazon prime', 'airtel', 'jiofiber', 'act fibernet', 'tata play',
     ):
         q |= Q(merchant__icontains=term)
@@ -628,8 +783,12 @@ def subscription_summary(
         'count': 0,
         'latest_amount': ZERO,
         'by_month': defaultdict(lambda: ZERO),
+        'actual_by_month': defaultdict(lambda: ZERO),
+        'charges_by_month': defaultdict(list),
+        'merchants_seen': set(),
         'is_manual': False,
         'manual_id': None,
+        'manual_sub': None,
         'category_name': '',
         'frequency_label': '',
         'logged_months': set(),
@@ -639,6 +798,7 @@ def subscription_summary(
     total_count = 0
     logged_msub_keys: set[str] = set()
     linked_msub_months: dict[tuple[int, int, int], str] = {}
+    linked_msub_amounts: dict[int, dict[tuple[int, int], Decimal]] = defaultdict(lambda: defaultdict(lambda: ZERO))
 
     for e in sub_expenses:
         net = max(ZERO, e.amount - (e.refunded_amount or ZERO))
@@ -649,6 +809,7 @@ def subscription_summary(
         key = (e.txn_date.year, e.txn_date.month)
         if e.manual_subscription_id:
             linked_msub_months[(e.manual_subscription_id, key[0], key[1])] = 'CASH' if e.source == 'MANUAL' else 'ONLINE'
+            linked_msub_amounts[e.manual_subscription_id][key] += net
             svc_name = e.manual_subscription.name
             svc_icon = e.manual_subscription.icon
         else:
@@ -676,6 +837,16 @@ def subscription_summary(
         rec['count'] += 1
         rec['latest_amount'] = net
         rec['by_month'][key] += net
+        rec['actual_by_month'][key] += net
+        rec['charges_by_month'][key].append({
+            'id': e.pk,
+            'amount': net,
+            'day_label': item['day_label'],
+            'merchant': e.merchant,
+            'is_scheduled': False,
+        })
+        if e.merchant:
+            rec['merchants_seen'].add(e.merchant)
         if e.category and not rec['category_name']:
             rec['category_name'] = e.category.name
         rec['logged_months'].add(key)
@@ -689,7 +860,7 @@ def subscription_summary(
 
     # Also inspect all live linked DEBIT expenses (even if recategorised) so manual subscriptions never double-count.
     if manual_subs:
-        for m_id, m_dt, m_src, m_dkey in Expense.objects.filter(
+        for m_id, m_dt, m_src, m_dkey, m_amt, m_ref in Expense.objects.filter(
             group=group,
             is_deleted=False,
             direction='DEBIT',
@@ -697,11 +868,16 @@ def subscription_summary(
             txn_date__lte=end,
         ).filter(
             Q(manual_subscription_id__in=[s.pk for s in manual_subs]) | Q(dedupe_key__startswith='msub:')
-        ).values_list('manual_subscription_id', 'txn_date', 'source', 'dedupe_key'):
+        ).values_list('manual_subscription_id', 'txn_date', 'source', 'dedupe_key', 'amount', 'refunded_amount'):
             if m_dkey and m_dkey.startswith('msub:'):
                 logged_msub_keys.add(m_dkey)
             if m_id:
-                linked_msub_months.setdefault((m_id, m_dt.year, m_dt.month), 'CASH' if m_src == 'MANUAL' else 'ONLINE')
+                ym_k = (m_dt.year, m_dt.month)
+                linked_msub_months.setdefault((m_id, ym_k[0], ym_k[1]), 'CASH' if m_src == 'MANUAL' else 'ONLINE')
+                if ym_k not in linked_msub_amounts[m_id]:
+                    net_m = max(ZERO, (m_amt or ZERO) - (m_ref or ZERO))
+                    if net_m > ZERO:
+                        linked_msub_amounts[m_id][ym_k] = net_m
 
     needs_candidates = any(
         msub.is_active
@@ -737,6 +913,16 @@ def subscription_summary(
             now_status = 'CASH'
         msub.current_month_status = now_status or 'PENDING'
         msub.logged_this_month = bool(now_status)
+        msub_actuals = linked_msub_amounts.get(msub.pk, {})
+        ordered_actual_months = [ym for ym in month_keys if msub_actuals.get(ym, ZERO) > ZERO]
+        latest_linked = msub_actuals[ordered_actual_months[-1]] if ordered_actual_months else None
+        msub.latest_linked_amount = latest_linked
+        msub.current_month_amount = msub_actuals.get(cur_ym) if cur_ym in msub_actuals else None
+        msub.has_amount_change = bool(
+            latest_linked is not None and _is_meaningful_price_change(msub.amount, latest_linked)
+        )
+        msub.amount_delta = (latest_linked - msub.amount) if msub.has_amount_change and latest_linked is not None else ZERO
+        msub.amount_delta_abs = abs(msub.amount_delta)
         msub.link_candidates = (
             find_link_candidates(msub, today.year, today.month, month_expenses=cur_month_debits, hide_investments=hide_investments)
             if (msub.is_active and not now_status and msub.due_in_month(today.year, today.month))
@@ -749,6 +935,7 @@ def subscription_summary(
         rec['icon'] = msub.icon
         rec['is_manual'] = True
         rec['manual_id'] = msub.pk
+        rec['manual_sub'] = msub
         rec['category_name'] = msub.category.name if msub.category else (rec['category_name'] or 'Subscriptions')
         rec['frequency_label'] = msub.get_frequency_display()
         if rec['latest_amount'] == ZERO:
@@ -780,8 +967,17 @@ def subscription_summary(
             total_count += 1
             rec['total'] += msub.amount
             rec['count'] += 1
-            rec['latest_amount'] = msub.amount
+            # Never overwrite an actual linked charge's latest_amount with an unlogged scheduled placeholder.
+            if not rec['actual_by_month']:
+                rec['latest_amount'] = msub.amount
             rec['by_month'][key] += msub.amount
+            rec['charges_by_month'][key].append({
+                'id': None,
+                'amount': msub.amount,
+                'day_label': sched_date.strftime('%d %b'),
+                'merchant': msub.name,
+                'is_scheduled': True,
+            })
 
     months = []
     for y, m in month_keys:
@@ -804,32 +1000,160 @@ def subscription_summary(
     started_months = [m for m in months if m['started']]
     active_months_count = max(1, len(started_months))
     avg_month = (total_spend / Decimal(str(active_months_count))).quantize(Decimal('0.01')) if started_months else ZERO
+    recent_month_keys = {
+        (m['year'], m['month']) for m in started_months[-2:]
+    } if started_months else set()
+
+    def _compute_search_query(svc_name: str, merchants_seen: set[str], msub_obj: ManualSubscription | None) -> str:
+        if not merchants_seen:
+            return (msub_obj.match_keyword or svc_name) if msub_obj else svc_name
+        low_svc = svc_name.lower()
+        if all(low_svc in m.lower() for m in merchants_seen):
+            return svc_name
+        if len(merchants_seen) == 1:
+            return next(iter(merchants_seen))
+        token_sets = [set(re.findall(r'[a-z0-9]+', m.lower())) for m in merchants_seen]
+        common = set.intersection(*token_sets) if token_sets else set()
+        meaningful_common = [w for w in sorted(common, key=len, reverse=True) if len(w) >= 3]
+        if meaningful_common:
+            return meaningful_common[0]
+        if msub_obj and msub_obj.match_keyword:
+            return msub_obj.match_keyword
+        return svc_name
 
     services = []
     for svc_name, rec in sorted(by_service.items(), key=lambda kv: -kv[1]['total']):
         months_data = []
         months_active = 0
+        prev_actual_amt: Decimal | None = None
+        actual_series: list[tuple[str, str, Decimal, str]] = []
+        all_paid_series: list[tuple[str, str, Decimal, str]] = []
+
         for y, m in month_keys:
             amt = rec['by_month'].get((y, m), ZERO)
+            actual_amt = rec['actual_by_month'].get((y, m), ZERO)
             is_paid = amt > ZERO
+            is_scheduled = is_paid and actual_amt == ZERO
             if is_paid:
                 months_active += 1
             first = datetime.date(y, m, 1)
+            mo_label = first.strftime('%b')
+            mo_param = f'{y:04d}-{m:02d}'
+
+            changed_from_prev = ''
+            prev_amount: Decimal | None = None
+            delta_from_prev: Decimal | None = None
+            if is_paid and not is_scheduled:
+                if prev_actual_amt is not None and _is_meaningful_price_change(prev_actual_amt, amt):
+                    changed_from_prev = 'up' if amt > prev_actual_amt else 'down'
+                    prev_amount = prev_actual_amt
+                    delta_from_prev = amt - prev_actual_amt
+                prev_actual_amt = amt
+                actual_series.append((mo_label, mo_param, amt, changed_from_prev))
+            if is_paid:
+                all_paid_series.append((mo_label, mo_param, amt, changed_from_prev))
+
+            charges = rec['charges_by_month'].get((y, m), [])
             months_data.append({
                 'year': y,
                 'month': m,
-                'param': f'{y:04d}-{m:02d}',
-                'label': first.strftime('%b'),
+                'param': mo_param,
+                'label': mo_label,
                 'amount': amt,
                 'paid': is_paid,
                 'started': first <= today,
+                'is_scheduled': is_scheduled,
+                'charge_count': len(charges),
+                'changed_from_prev': changed_from_prev,
+                'prev_amount': prev_amount,
+                'delta_from_prev': delta_from_prev,
+                'delta_from_prev_abs': abs(delta_from_prev) if delta_from_prev is not None else ZERO,
             })
+
+        # Compute variable-tier / plan-change metrics strictly from actual paid months when present.
+        series = actual_series or all_paid_series
+        latest_amount = series[-1][2] if series else rec['latest_amount']
+        latest_month_label = series[-1][0] if series else ''
+        min_amount = min((amt for _, _, amt, _ in series), default=latest_amount)
+        max_amount = max((amt for _, _, amt, _ in series), default=latest_amount)
+
+        previous_amount: Decimal | None = None
+        for _, _, amt, _ in reversed(series[:-1]):
+            if _is_meaningful_price_change(amt, latest_amount):
+                previous_amount = amt
+                break
+
+        price_delta: Decimal | None = None
+        price_delta_abs = ZERO
+        price_delta_pct: int | None = None
+        change_direction = ''
+        if previous_amount is not None:
+            price_delta = latest_amount - previous_amount
+            price_delta_abs = abs(price_delta)
+            price_delta_pct = int((price_delta * Decimal('100') / previous_amount).quantize(Decimal('1')))
+            change_direction = 'up' if price_delta > ZERO else 'down'
+
+        has_price_change = bool(change_direction) or _is_meaningful_price_change(min_amount, max_amount)
+
+        # Build run-length compressed plan timeline (e.g. Oct ₹1,800 -> Nov ₹6,000 or Apr-Jul ₹1,800 -> Aug-Nov ₹6,000)
+        tier_runs: list[dict[str, Any]] = []
+        for mo_lbl, mo_param, amt, chg in series:
+            if tier_runs and not _is_meaningful_price_change(tier_runs[-1]['amount'], amt):
+                run = tier_runs[-1]
+                run['end_label'] = mo_lbl
+                run['months_label'] = f"{run['start_label']}–{mo_lbl}"
+                run['count'] += 1
+                run['amount'] = amt
+            else:
+                tier_runs.append({
+                    'start_label': mo_lbl,
+                    'end_label': mo_lbl,
+                    'months_label': mo_lbl,
+                    'param': mo_param,
+                    'amount': amt,
+                    'count': 1,
+                    'changed': chg,
+                })
+
+        avg_active_month = (
+            (rec['total'] / Decimal(str(months_active))).quantize(Decimal('0.01'))
+            if months_active
+            else ZERO
+        )
+        msub_obj = rec['manual_sub']
+        if msub_obj is not None:
+            if msub_obj.frequency == 'QUARTERLY':
+                run_rate_monthly = (latest_amount / Decimal('3')).quantize(Decimal('0.01'))
+            elif msub_obj.frequency == 'YEARLY':
+                run_rate_monthly = (latest_amount / Decimal('12')).quantize(Decimal('0.01'))
+            else:
+                run_rate_monthly = latest_amount
+        else:
+            is_recently_active = any(
+                (mv['year'], mv['month']) in recent_month_keys and mv['paid']
+                for mv in months_data
+            )
+            run_rate_monthly = latest_amount if (is_recently_active or len(started_months) <= 2) else ZERO
+
         services.append({
             'name': svc_name,
             'icon': rec['icon'],
             'total': rec['total'],
             'count': rec['count'],
-            'latest_amount': rec['latest_amount'],
+            'latest_amount': latest_amount,
+            'latest_month_label': latest_month_label,
+            'previous_amount': previous_amount,
+            'price_delta': price_delta,
+            'price_delta_abs': price_delta_abs,
+            'price_delta_pct': price_delta_pct,
+            'change_direction': change_direction,
+            'has_price_change': has_price_change,
+            'min_amount': min_amount,
+            'max_amount': max_amount,
+            'avg_active_month': avg_active_month,
+            'tier_runs': tier_runs,
+            'run_rate_monthly': run_rate_monthly,
+            'search_query': _compute_search_query(svc_name, rec['merchants_seen'], msub_obj),
             'months_active': months_active,
             'months_data': months_data,
             'is_manual': rec['is_manual'],
@@ -838,11 +1162,16 @@ def subscription_summary(
             'frequency_label': rec['frequency_label'],
         })
 
+    price_changed_count = sum(1 for s in services if s['has_price_change'])
+    current_monthly_run_rate = sum((s['run_rate_monthly'] for s in services), ZERO)
+
     return {
         'total': total_spend,
         'count': total_count,
         'services_count': len(services),
         'avg_month': avg_month,
+        'current_monthly_run_rate': current_monthly_run_rate,
+        'price_changed_count': price_changed_count,
         'months': months,
         'services': services,
         'auto_services': [s for s in services if not s['is_manual']],
@@ -1005,7 +1334,7 @@ def fy_summary(
         stack.append({'label': 'Everything else', 'hue': None, 'values': rest})
 
     # Annual highlight insights (day-to-day burn, biggest buy, most visited, top riser)
-    flexible = qs.exclude(category__name__in=FIXED_CATEGORIES)
+    flexible = qs.exclude(category__name__in=FIXED_CATEGORIES).exclude(is_emi=True)
     elapsed_days = max(1, (min(end, today) - start).days + 1) if today >= start else 1
     per_day = (_sum(flexible) / Decimal(str(elapsed_days))) if total > ZERO else ZERO
     biggest = (

@@ -7,6 +7,8 @@ from asgiref.sync import sync_to_async
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 
+from pftracker.logging_config import set_log_actor
+
 logger = logging.getLogger(__name__)
 
 # Context variable binding the authenticated OAuth user to the current async request.
@@ -77,6 +79,7 @@ def get_token_scopes(token_string: str):
     user, scopes = _resolve_token_user_and_scopes(token_string)
     if scopes is not None:
         current_mcp_user.set(user)
+        set_log_actor(getattr(user, "pk", None), getattr(user, "group_id", None))
     return scopes
 
 

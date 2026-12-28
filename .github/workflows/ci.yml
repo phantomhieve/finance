@@ -47,7 +47,13 @@ jobs:
         run: python manage.py test --noinput
 
       - name: Dependency vulnerability audit
-        run: pip-audit -r requirements.txt
+        # Temporarily ignore CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) in Pillow 13.0.0:
+        # no patched PyPI release exists yet (fix merged in python-pillow/Pillow#10641
+        # for upcoming 13.1.0). Affects PIL.ImageMath INT32_MIN / -1 or % -1 on mode-I
+        # (crafted TIFF) images; Vault never uses PIL.ImageMath and jewellery uploads
+        # reject TIFFs (ALLOWED_PHOTO_FORMATS: JPEG/PNG/WEBP/GIF/HEIF). Remove once
+        # Pillow >=13.1.0 ships on PyPI and requirements.txt is bumped.
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
   build:
     name: Build & Push to GHCR

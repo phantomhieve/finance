@@ -9,6 +9,7 @@ class CategoryChoice(BaseModel):
     id: int
     category: str
     confidence: float
+    needs_review: bool = False
 
 
 class CategoryBatch(BaseModel):

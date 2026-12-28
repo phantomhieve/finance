@@ -81,12 +81,14 @@ from mcp_server.audit import (  # noqa: E402
     serialize_instance, revert_entry,
 )
 
-# Logging — write to stderr, never stdout (stdio transport uses stdout)
-logging.basicConfig(
-    level=logging.DEBUG,
-    format='[%(asctime)s] %(levelname)s %(name)s %(message)s',
-    stream=sys.stderr,
-)
+# Logging — write to stderr when invoked standalone (stdio transport uses stdout);
+# when imported under Django/ASGI, preserve Django's structured LOGGING dictConfig.
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format='[%(asctime)s] %(levelname)s %(name)s %(message)s',
+        stream=sys.stderr,
+    )
 logger = logging.getLogger('mcp_server')
 
 # ---------------------------------------------------------------------------

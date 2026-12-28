@@ -5,6 +5,8 @@ from urllib.parse import urlparse
 import dj_database_url
 from django.utils.csp import CSP
 
+from pftracker.logging_config import build_django_logging
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Dev-only fallback; production must set DJANGO_SECRET_KEY in .env
@@ -182,6 +184,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'pftracker.middleware.RequestContextMiddleware',
     'pftracker.middleware.SlidingSessionMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -400,49 +403,10 @@ if not DEBUG:
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
 
-# Logging — emit Django request errors and exceptions to the gunicorn error log
-# (stderr / GUNICORN_ERROR_LOG). Without this, 500s produce no traceback anywhere.
-LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'verbose': {
-            'format': '[{asctime}] {levelname} {name} {message}',
-            'style': '{',
-        },
-    },
-    'handlers': {
-        'console': {
-            'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
-        },
-    },
-    'loggers': {
-        # Logs all unhandled request exceptions (the 500 traceback)
-        'django.request': {
-            'handlers': ['console'],
-            'level': 'ERROR',
-            'propagate': False,
-        },
-        # Logs database queries at DEBUG level (disable in production if noisy)
-        'django.security': {
-            'handlers': ['console'],
-            'level': 'WARNING',
-            'propagate': False,
-        },
-        # Silence noisy pypdf CFF Type1 fontTools warnings on Indian bank statement PDFs
-        'pypdf._cmap': {
-            'handlers': ['console'],
-            'level': 'ERROR',
-            'propagate': False,
-        },
-        # App-level logger — use logger = logging.getLogger(__name__) in views
-        '': {
-            'handlers': ['console'],
-            'level': 'WARNING',
-        },
-    },
-}
+# Logging — structured JSON to stdout in production (k3s Grafana Alloy / Promtail native),
+# readable text in local dev (DJANGO_LOG_FORMAT=json|text), universal secret/PII redaction,
+# and optional non-blocking direct Grafana Loki Push API when LOKI_URL is set.
+LOGGING = build_django_logging(debug=DEBUG)
 
 # OAuth 2.0 Provider
 OAUTH2_PROVIDER = {

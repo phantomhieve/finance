@@ -17,6 +17,25 @@
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.get_full_path }}">
 
+      {# Ambiguous UPI Triage Box #}
+      <div id="expTriageBox" class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs hidden flex-col gap-2.5 text-amber-200">
+        <div class="flex items-start gap-2">
+          <span class="material-symbols-outlined text-base text-amber-400 shrink-0 mt-0.5">help</span>
+          <div class="flex-1 min-w-0">
+            <p class="font-bold text-amber-300">Expense or Transfer?</p>
+            <p class="text-xs opacity-85 mt-0.5">Confirm whether this UPI outflow is an expense (pick a category below) or a non-expense transfer.</p>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 text-xs gap-1 cursor-pointer justify-center" onclick="var c=document.getElementById('expCategory');if(c)c.focus();">
+            <span class="material-symbols-outlined text-sm">receipt_long</span>Pick Expense
+          </button>
+          <button type="button" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 text-xs gap-1 cursor-pointer justify-center" onclick="Expenses.submitModalTriage('transfer')">
+            <span class="material-symbols-outlined text-sm text-secondary">swap_horiz</span>Not an Expense
+          </button>
+        </div>
+      </div>
+
       {# Unusual Flag Alert #}
       <div id="expFlagBox" class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs hidden items-start gap-2.5 text-amber-200">
         <span class="material-symbols-outlined text-base text-amber-400 shrink-0 mt-0.5">flag</span>
@@ -127,9 +146,12 @@
       </div>
 
       {# Remember category row #}
-      <label class="flex items-center gap-2.5 cursor-pointer hidden p-3 min-h-11 rounded-xl bg-primary/8 border border-primary/20" id="expRememberRow">
-        <input type="checkbox" name="remember" id="expRemember" class="checkbox checkbox-sm checkbox-primary shrink-0 cursor-pointer rounded">
-        <span class="text-xs leading-snug text-base-content/85">Also apply this category to past and future transactions for <strong id="expRememberName" class="text-primary font-bold">this merchant</strong></span>
+      <label class="flex items-start gap-2.5 cursor-pointer hidden p-3 min-h-11 rounded-xl bg-primary/8 border border-primary/20" id="expRememberRow">
+        <input type="checkbox" name="remember" id="expRemember" class="checkbox checkbox-sm checkbox-primary shrink-0 cursor-pointer rounded mt-0.5">
+        <span class="text-xs leading-snug text-base-content/85">
+          Also re-file past transactions for <strong id="expRememberName" class="text-primary font-bold">this merchant</strong>
+          <span class="block text-xs text-base-content/55 mt-0.5">Future transactions learn from your edit automatically.</span>
+        </span>
       </label>
 
       {# Payment Source & Member Grid #}

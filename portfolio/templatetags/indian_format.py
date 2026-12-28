@@ -84,3 +84,20 @@ def inr_short(value):
     else:
         body = f'{n:.0f}'
     return f'{sign}₹{body}'
+
+
+@register.filter(name='inr_compact')
+def inr_compact(value):
+    """Compact INR preserving exact rupees below ₹10,000 so ₹1,800 never rounds to ₹2K."""
+    n = _to_float(value)
+    sign, n = ('−' if n < 0 else ''), abs(n)
+    if n >= 1e7:
+        body = f'{n / 1e7:.2f}Cr'
+    elif n >= 1e5:
+        body = f'{n / 1e5:.1f}L'
+    elif n >= 1e4:
+        k = n / 1e3
+        body = f'{k:.0f}K' if abs(k - round(k)) < 0.05 else f'{k:.1f}K'
+    else:
+        body = _format_indian(str(round(n)))
+    return f'{sign}₹{body}'

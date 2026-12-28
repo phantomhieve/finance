@@ -67,14 +67,21 @@
     </div>
 
     <div class="v-lead-sub max-w-2xl">
-      Vault monitors bank and card alert emails in read-only mode, reconciles PDF statements using encrypted passwords, and classifies transactions with <span class="tabular-nums font-semibold text-base-content/85">{{ user_rules_count }}</span> custom rule{{ user_rules_count|pluralize }} and <span class="tabular-nums font-semibold text-base-content/85">{{ ai_rules_count }}</span> AI-learned pattern{{ ai_rules_count|pluralize }}.
+      Vault monitors bank and card alert emails in read-only mode, reconciles PDF statements using encrypted passwords, and classifies transactions with <span class="tabular-nums font-semibold text-base-content/85">{{ user_rules_count }}</span> custom rule{{ user_rules_count|pluralize }}, <span class="tabular-nums font-semibold text-base-content/85">{{ ai_rules_count }}</span> AI-learned pattern{{ ai_rules_count|pluralize }}{% if conflicted_rules_count %}, and <span class="tabular-nums font-semibold text-amber-300">{{ conflicted_rules_count }}</span> paused mixed rule{{ conflicted_rules_count|pluralize }}{% endif %}.
     </div>
 
     {% if rules %}
     <div class="v-horizon">
       <div class="v-horizon-bar">
+        {% if user_rules_count %}
         <span class="v-horizon-seg" style="width: {% widthratio user_rules_count rules|length 100 %}%; background: var(--v-primary);" title="User rules: {{ user_rules_count }}"></span>
+        {% endif %}
+        {% if ai_rules_count %}
         <span class="v-horizon-seg" style="width: {% widthratio ai_rules_count rules|length 100 %}%; background: #a855f7;" title="AI rules: {{ ai_rules_count }}"></span>
+        {% endif %}
+        {% if conflicted_rules_count %}
+        <span class="v-horizon-seg" style="width: {% widthratio conflicted_rules_count rules|length 100 %}%; background: var(--v-caution);" title="Paused / Mixed rules: {{ conflicted_rules_count }}"></span>
+        {% endif %}
       </div>
       <div class="v-horizon-legend">
         <div class="v-horizon-item">
@@ -87,6 +94,13 @@
           <span>AI Learned:</span>
           <span class="v-horizon-amount tabular-nums">{{ ai_rules_count }}</span>
         </div>
+        {% if conflicted_rules_count %}
+        <div class="v-horizon-item">
+          <span class="v-horizon-dot" style="background: var(--v-caution);"></span>
+          <span>Paused / Mixed:</span>
+          <span class="v-horizon-amount tabular-nums text-amber-300">{{ conflicted_rules_count }}</span>
+        </div>
+        {% endif %}
       </div>
     </div>
     {% endif %}
@@ -113,13 +127,13 @@
     <a href="#categories" onclick="selectSettingsTab('categories', event)" class="v-stat-cell no-underline text-inherit group hover:bg-[var(--v-hover)] transition-colors cursor-pointer">
       <div class="v-stat-label">Categories</div>
       <div class="v-stat-value text-amber-400 tabular-nums">{{ categories|length }} active</div>
-      <div class="v-stat-sub truncate">Spend, Transfer &amp; Income</div>
+      <div class="v-stat-sub truncate">Spend, Transfer &amp; Refunds</div>
     </a>
 
     <a href="#rules" onclick="selectSettingsTab('rules', event)" class="v-stat-cell no-underline text-inherit group hover:bg-[var(--v-hover)] transition-colors cursor-pointer">
       <div class="v-stat-label">Learned Rules</div>
       <div class="v-stat-value text-emerald-400 tabular-nums">{{ rules|length }} rule{{ rules|length|pluralize }}</div>
-      <div class="v-stat-sub truncate tabular-nums">{{ user_rules_count }} yours · {{ ai_rules_count }} AI</div>
+      <div class="v-stat-sub truncate tabular-nums">{{ user_rules_count }} yours · {{ ai_rules_count }} AI{% if conflicted_rules_count %} · <span class="text-amber-300 font-semibold">{{ conflicted_rules_count }} paused</span>{% endif %}</div>
     </a>
   </div>
 </section>
@@ -357,11 +371,16 @@
             <h2 class="v-panel-title">Learned Rules</h2>
             <p class="text-xs opacity-55">
               <span class="text-primary font-bold">You</span> rules always win;
-              <span class="opacity-75 font-semibold">AI</span> rules are predictive guesses
+              <span class="text-amber-300 font-semibold">Paused</span> rules ask you when a merchant spans multiple categories
             </p>
           </div>
         </div>
-        <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-[var(--v-hairline)] opacity-75 self-start sm:self-auto tabular-nums">{{ rules|length }} rule{{ rules|length|pluralize }}</span>
+        <div class="flex items-center gap-1.5 self-start sm:self-auto">
+          {% if conflicted_rules_count %}
+          <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25 tabular-nums">{{ conflicted_rules_count }} paused</span>
+          {% endif %}
+          <span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-base-300/70 border border-[var(--v-hairline)] opacity-75 tabular-nums">{{ rules|length }} rule{{ rules|length|pluralize }}</span>
+        </div>
       </div>
 
       <div class="v-panel-body">
@@ -372,6 +391,11 @@
             <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 is-active rule-filter-btn cursor-pointer" data-source="ALL" onclick="filterSettingsRules('ALL', this)">
               All <span class="opacity-70 tabular-nums">({{ rules|length }})</span>
             </button>
+            {% if conflicted_rules_count %}
+            <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 rule-filter-btn cursor-pointer" data-source="CONFLICTED" onclick="filterSettingsRules('CONFLICTED', this)">
+              <span class="material-symbols-outlined text-xs text-amber-400">call_split</span>Paused / Mixed <span class="opacity-70 tabular-nums">({{ conflicted_rules_count }})</span>
+            </button>
+            {% endif %}
             <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 rule-filter-btn cursor-pointer" data-source="USER" onclick="filterSettingsRules('USER', this)">
               You <span class="opacity-70 tabular-nums">({{ user_rules_count }})</span>
             </button>
@@ -392,16 +416,39 @@
 
         <div class="divide-y divide-[var(--v-hairline-subtle)] max-h-[480px] overflow-y-auto pr-0.5 scrollbar-thin" id="settingsRulesList">
           {% for r in rules %}
-          <div class="py-2 first:pt-0 last:pb-0 settings-rule-item"
-               data-source="{{ r.source }}"
-               data-search="{{ r.merchant_label|default:r.merchant_key|lower }} {{ r.category.name|lower }}">
+          <div class="py-2.5 first:pt-0 last:pb-0 settings-rule-item {% if r.is_conflicted %}bg-amber-500/5 -mx-2 px-2 rounded-lg{% endif %}"
+               data-source="{% if r.is_conflicted %}CONFLICTED{% else %}{{ r.source }}{% endif %}"
+               data-search="{{ r.merchant_label|default:r.merchant_key|lower }} {{ r.category.name|lower }}{% for cc in r.conflict_categories %} {{ cc|lower }}{% endfor %}">
             <div class="flex items-center gap-2">
+              {% if r.is_conflicted %}
+              <span class="text-xs font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25 shrink-0" title="Auto-categorisation paused due to conflicting categories">
+                Paused
+              </span>
+              {% else %}
               <span class="text-xs font-bold px-1.5 py-0.5 rounded {% if r.source == 'USER' %}bg-primary/20 text-primary border border-primary/30{% else %}bg-base-content/10 opacity-75{% endif %} w-10 text-center shrink-0">
                 {% if r.source == 'USER' %}You{% else %}AI{% endif %}
               </span>
-              <span class="text-xs sm:text-sm font-semibold truncate flex-1 min-w-0">{{ r.merchant_label|default:r.merchant_key }}</span>
+              {% endif %}
+              <div class="flex-1 min-w-0">
+                <span class="text-xs sm:text-sm font-semibold truncate block">{{ r.merchant_label|default:r.merchant_key }}</span>
+                {% if r.is_conflicted %}
+                <span class="text-xs text-amber-300/85 block truncate">
+                  Mixed{% if r.conflict_categories %}: {{ r.conflict_categories|join:" · " }}{% endif %} — asks on new txns
+                </span>
+                {% endif %}
+              </div>
+              {% if r.is_conflicted %}
               <button type="button"
-                      class="inline-flex items-center gap-1 px-2 py-1 min-h-10 lg:min-h-7 rounded-lg bg-base-200/80 border border-[var(--v-hairline-strong)] hover:border-primary/40 text-xs font-medium truncate max-w-[42%] shrink-0 cursor-pointer transition-colors"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 !min-h-11 lg:!min-h-7 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:bg-amber-500/25 text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+                      onclick="toggleRuleEditor({{ r.pk }})"
+                      title="Pick a fixed category to re-enable this rule"
+                      aria-label="Re-enable rule for {{ r.merchant_label|default:r.merchant_key }}">
+                <span class="material-symbols-outlined text-xs shrink-0">play_arrow</span>
+                <span>Re-enable</span>
+              </button>
+              {% else %}
+              <button type="button"
+                      class="inline-flex items-center gap-1 px-2 py-1 !min-h-11 lg:!min-h-7 rounded-lg bg-base-200/80 border border-[var(--v-hairline-strong)] hover:border-primary/40 text-xs font-medium truncate max-w-[42%] shrink-0 cursor-pointer transition-colors"
                       onclick="toggleRuleEditor({{ r.pk }})"
                       title="Change category for this rule"
                       aria-label="Edit category for {{ r.merchant_label|default:r.merchant_key }}">
@@ -409,6 +456,7 @@
                 <span class="truncate">{{ r.category.name }}</span>
                 <span class="material-symbols-outlined text-xs opacity-55 shrink-0">edit</span>
               </button>
+              {% endif %}
               <form method="post" action="{% url 'expenses_rule_delete' r.pk %}" class="shrink-0">{% csrf_token %}
                 <button type="submit" class="v-icon-btn v-btn v-btn-ghost !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 p-1 opacity-65 hover:opacity-100 hover:text-rose-400 cursor-pointer" title="Forget rule" aria-label="Forget rule for {{ r.merchant_label|default:r.merchant_key }}">
                   <span class="material-symbols-outlined text-base">close</span>
@@ -421,14 +469,16 @@
               <select name="category" aria-label="New category for {{ r.merchant_label|default:r.merchant_key }}"
                       class="v-input select select-bordered min-h-11 lg:min-h-8 flex-1 bg-base-100 rounded-xl text-base sm:text-xs">
                 {% for c in categories %}
+                {% if c.kind != 'INCOME' %}
                 <option value="{{ c.pk }}" {% if c.pk == r.category_id %}selected{% endif %}>{{ c.name }}</option>
+                {% endif %}
                 {% endfor %}
               </select>
-              <label class="flex items-center gap-1.5 text-xs text-base-content/75 cursor-pointer min-h-9 px-1 shrink-0">
+              <label class="flex items-center gap-1.5 text-xs text-base-content/75 cursor-pointer min-h-11 lg:min-h-8 px-1 shrink-0">
                 <input type="checkbox" name="apply_past" value="1" class="checkbox checkbox-xs checkbox-primary rounded">
                 <span>Re-file past</span>
               </label>
-              <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold shrink-0 cursor-pointer">Save</button>
+              <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold shrink-0 cursor-pointer">{% if r.is_conflicted %}Save &amp; Re-enable{% else %}Save{% endif %}</button>
             </form>
           </div>
           {% endfor %}
@@ -471,7 +521,7 @@
             <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 is-active cat-filter-btn cursor-pointer" data-kind="ALL" onclick="filterSettingsCategories('ALL', this)">All</button>
             <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 cat-filter-btn cursor-pointer" data-kind="SPEND" onclick="filterSettingsCategories('SPEND', this)">Spend</button>
             <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 cat-filter-btn cursor-pointer" data-kind="TRANSFER" onclick="filterSettingsCategories('TRANSFER', this)">Transfer</button>
-            <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 cat-filter-btn cursor-pointer" data-kind="INCOME" onclick="filterSettingsCategories('INCOME', this)">Income</button>
+            <button type="button" class="filter-pill !min-h-11 lg:!min-h-8 cat-filter-btn cursor-pointer" data-kind="INCOME" onclick="filterSettingsCategories('INCOME', this)">Refunds</button>
           </div>
           <div class="relative sm:w-52">
             <span class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none opacity-50 z-10">
@@ -508,7 +558,12 @@
                 <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
               </span>
               <div class="flex-1 min-w-0">
-                <p class="font-bold text-xs sm:text-sm truncate">{{ c.name }}</p>
+                <div class="flex items-center gap-1.5">
+                  <p class="font-bold text-xs sm:text-sm truncate">{{ c.name }}</p>
+                  {% if c.name in system_categories %}
+                  <span class="text-xs font-semibold px-1.5 py-0 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 shrink-0">System</span>
+                  {% endif %}
+                </div>
                 <div class="flex items-center gap-1.5 mt-0.5">
                   <span class="text-xs font-semibold px-1.5 py-0.5 rounded {% if c.kind == 'TRANSFER' %}bg-violet-500/15 text-violet-400{% elif c.kind == 'INCOME' %}bg-emerald-500/15 text-emerald-400{% else %}bg-base-content/10 opacity-75{% endif %}">
                     {{ c.get_kind_display }}
@@ -520,16 +575,28 @@
             </summary>
             <form method="post" action="{% url 'expenses_category_edit' c.pk %}" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2 pb-2 pt-3 border-t border-[var(--v-hairline)]">
               {% csrf_token %}
-              {% include 'expenses/_category_fields.html' with c=c %}
+              {% if c.name in system_categories %}
+                {% include 'expenses/_category_fields.html' with c=c is_system=True %}
+              {% else %}
+                {% include 'expenses/_category_fields.html' with c=c is_system=False %}
+              {% endif %}
               <div class="sm:col-span-2 flex items-center justify-between pt-1">
+                {% if c.name in system_categories %}
+                <span class="text-xs opacity-60 inline-flex items-center gap-1">
+                  <span class="material-symbols-outlined text-sm text-sky-400">shield</span>Protected system category
+                </span>
+                {% else %}
                 <button type="button" class="v-btn v-btn-ghost !min-h-11 lg:!min-h-9 text-xs text-rose-400 gap-1 px-2.5 cursor-pointer"
                         onclick="confirmDelete('catDel{{ c.pk }}', 'Delete {{ c.name|escapejs }}? Its {{ c.n }} transaction{{ c.n|pluralize }} will become uncategorised.')">
                   <span class="material-symbols-outlined text-sm">delete</span>Delete
                 </button>
+                {% endif %}
                 <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 text-xs gap-1 px-3.5 cursor-pointer"><span class="material-symbols-outlined text-sm">check</span>Save</button>
               </div>
             </form>
+            {% if c.name not in system_categories %}
             <form method="post" action="{% url 'expenses_category_delete' c.pk %}" id="catDel{{ c.pk }}" class="hidden">{% csrf_token %}</form>
+            {% endif %}
           </details>
           {% endfor %}
         </div>

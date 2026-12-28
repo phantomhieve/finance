@@ -8,7 +8,7 @@ from itertools import groupby
 from django.contrib import messages
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -19,6 +19,7 @@ from pftracker.utils import fy_start_year, safe_redirect
 from tracker.services import parse_fy_param
 
 from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
+from ..categories import SYSTEM_CATEGORIES, categories_by_name, learn_category_detailed
 from ..emi import emi_projection
 from ..forms import ExpenseForm
 from ..models import CardStatement, GmailAccount, PaymentSource
@@ -27,7 +28,6 @@ from ..services import (
     available_fys,
     ensure_default_categories,
     fy_summary,
-    learn_category,
     manual_merchant,
     month_summary,
     monthly_trend,
@@ -85,6 +85,7 @@ def expenses_home(request):
     f_member = request.GET.get('member', '')
     f_source = request.GET.get('source', '')
     f_flagged = request.GET.get('flagged') == '1'
+    f_triage = request.GET.get('triage') == '1'
     f_refunds = request.GET.get('refunds') == '1'
     f_emis = request.GET.get('emis') == '1'
     f_subs = request.GET.get('subs') == '1'
@@ -92,11 +93,18 @@ def expenses_home(request):
     raw_sort = request.GET.get('sort', 'date').strip()
     f_sort = raw_sort if raw_sort in ('date', 'amount_desc', 'amount_asc') else 'date'
 
-    qs = (
+    period_qs = (
         _expenses(request)
         .filter(is_deleted=False, refund_of__isnull=True, txn_date__gte=summary['start'], txn_date__lte=summary['end'])
-        .select_related('category', 'payment_source', 'member', 'manual_subscription')
     )
+    triage_stats = period_qs.aggregate(
+        triage_count=Count('id', filter=~Q(review_reason='')),
+        upi_triage_count=Count('id', filter=Q(review_reason='UPI_AMBIGUOUS')),
+    )
+    triage_count = triage_stats['triage_count'] or 0
+    upi_triage_count = triage_stats['upi_triage_count'] or 0
+
+    qs = period_qs.select_related('category', 'payment_source', 'member', 'manual_subscription', 'paired_expense')
     if f_cat == 'none':
         qs = qs.filter(category__isnull=True)
     elif f_cat.isdigit():
@@ -107,6 +115,8 @@ def expenses_home(request):
         qs = qs.filter(source=f_source)
     if f_flagged:
         qs = qs.filter(is_flagged=True, flag_reviewed=False)
+    if f_triage:
+        qs = qs.exclude(review_reason='')
     if f_refunds:
         qs = qs.filter(all_refunds_q())
     if f_emis:
@@ -145,6 +155,7 @@ def expenses_home(request):
     edit_tmpl = reverse('expense_edit', args=[0])
     delete_tmpl = reverse('expense_delete', args=[0])
     review_tmpl = reverse('expense_review', args=[0])
+    triage_tmpl = reverse('expense_triage', args=[0])
     emi_plan = emi_projection(
         group, summary['start'], summary['end'], today=today,
         ongoing=summary['emi_summary']['ongoing'], hide_investments=hide_inv,
@@ -156,7 +167,7 @@ def expenses_home(request):
         'pending_subs': pending_subs,
         'days': days,
         'row_count': len(rows),
-        'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl) for e in rows},
+        'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl, triage_tmpl) for e in rows},
         'month_param': f'{year:04d}-{month:02d}',
         'period_query': period_query,
         'is_custom_range': is_custom_range,
@@ -177,11 +188,20 @@ def expenses_home(request):
         'dues': dues,
         'total_dues_amount': total_dues_amount,
         'pending_passwords': pending_passwords,
-        'f_cat': f_cat, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged,
+        'f_cat': f_cat, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged, 'f_triage': f_triage,
         'f_refunds': f_refunds, 'f_emis': f_emis, 'f_subs': f_subs, 'f_query': f_query, 'f_sort': f_sort,
-        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
+        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_triage or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
+        'triage_count': triage_count,
+        'upi_triage_count': upi_triage_count,
         'quick_categories': [
-            {'id': c.pk, 'name': c.name, 'icon': c.icon or 'category', 'hue': c.hue, 'kind': c.kind}
+            {
+                'id': c.pk,
+                'name': c.name,
+                'icon': c.icon or 'category',
+                'hue': c.hue,
+                'kind': c.kind,
+                'is_system': c.name in SYSTEM_CATEGORIES,
+            }
             for c in categories
         ],
         'today': today,
@@ -260,18 +280,32 @@ def _save_expense(request, form, previous_category=None, creating=False):
             is_emi=True, emi_reference=obj.emi_reference
         ).exclude(pk=obj.pk).update(emi_total_installments=obj.emi_total_installments)
     if new_category and (creating or new_category.pk != previous_category or remember):
-        learned = learn_category(obj, new_category, request.user, apply_to_similar=remember)
-        if learned:
-            messages.info(request, f'Learned: {obj.merchant} → {new_category.name} (re-filed {learned} past '
-                                   f'transaction{"s" if learned != 1 else ""}).')
-    elif new_category and obj.category_source == 'NONE':
+        res = learn_category_detailed(obj, new_category, request.user, apply_to_similar=bool(remember), learn_rule=True)
+        if res.rule_status == 'conflicted':
+            cats_str = ' / '.join(res.conflict_categories[:4])
+            detail = f' ({cats_str})' if cats_str else ''
+            messages.info(
+                request,
+                f'Mixed categories for {obj.merchant}{detail} — auto-categorisation paused; future transactions will ask you.',
+            )
+        elif res.refiled:
+            messages.info(
+                request,
+                f'Learned: {obj.merchant} → {new_category.name} (re-filed {res.refiled} past '
+                f'transaction{"s" if res.refiled != 1 else ""}).',
+            )
+        elif res.rule_status == 'learned':
+            messages.info(request, f'Remembered: {obj.merchant} → {new_category.name} for future transactions.')
+    elif new_category and (obj.category_source == 'NONE' or obj.review_reason):
         obj.category_source = 'USER'
         obj.category_confidence = 1.0
-        obj.save(update_fields=['category_source', 'category_confidence', 'updated_at'])
+        obj.review_reason = ''
+        obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
     elif not new_category and not creating and previous_category:
         obj.category_source = 'USER'
         obj.category_confidence = None
-        obj.save(update_fields=['category_source', 'category_confidence', 'updated_at'])
+        obj.review_reason = ''
+        obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
     apply_flags(obj)
     if obj.direction == 'CREDIT' or (obj.category and obj.category.name in ('Credit Card Payment', 'Transfers')):
         auto_track_statement_payments(obj.group)
@@ -319,11 +353,14 @@ def expense_quick_category(request, pk):
     )
 
     learned = 0
+    rule_status = 'unchanged'
+    conflict_categories: list[str] = []
     if not cat_raw:
         expense.category = None
         expense.category_source = 'USER'
         expense.category_confidence = None
-        expense.save(update_fields=['category', 'category_source', 'category_confidence', 'updated_at'])
+        expense.review_reason = ''
+        expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
         cat_payload = None
     else:
         if not cat_raw.isdigit():
@@ -332,7 +369,10 @@ def expense_quick_category(request, pk):
             messages.error(request, 'Invalid category.')
             return safe_redirect(request, 'expenses_home')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
-        learned = learn_category(expense, category, request.user, apply_to_similar=remember)
+        res = learn_category_detailed(expense, category, request.user, apply_to_similar=remember, learn_rule=True)
+        learned = res.refiled
+        rule_status = res.rule_status
+        conflict_categories = list(res.conflict_categories or [])
         if category.name in ('Credit Card Payment', 'Transfers'):
             auto_track_statement_payments(expense.group)
         cat_payload = {
@@ -350,15 +390,138 @@ def expense_quick_category(request, pk):
             'category': cat_payload,
             'category_source': expense.get_category_source_display(),
             'learned_count': learned,
+            'rule_status': rule_status,
+            'conflict_categories': conflict_categories,
+            'review_reason': expense.review_reason,
+            'needs_review': expense.needs_review,
             'merchant': expense.merchant,
         })
     if cat_payload:
         msg = f'Moved {expense.merchant} to {cat_payload["name"]}.'
-        if learned:
+        if rule_status == 'conflicted':
+            msg += ' Mixed categories detected — auto-categorisation paused for this merchant.'
+        elif learned:
             msg += f' Also updated {learned} matching transaction{"s" if learned != 1 else ""}.'
         messages.success(request, msg)
     else:
         messages.success(request, f'Cleared category on {expense.merchant}.')
+    return safe_redirect(request, 'expenses_home')
+
+
+@_require_expenses
+@require_POST
+def expense_triage(request, pk):
+    """1-tap triage for ambiguous UPI outflows and review-flagged rows (Expense vs Transfer vs CC Payment)."""
+    expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    decision = (request.POST.get('decision') or '').strip().lower()
+    cat_raw = (request.POST.get('category') or '').strip()
+    remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
+    wants_json = (
+        request.headers.get('x-requested-with') == 'XMLHttpRequest'
+        or 'application/json' in request.headers.get('accept', '')
+    )
+
+    if decision not in ('expense', 'transfer', 'cc_payment'):
+        if wants_json:
+            return JsonResponse({'ok': False, 'error': 'Invalid triage decision.'}, status=400)
+        messages.error(request, 'Invalid triage decision.')
+        return safe_redirect(request, 'expenses_home')
+
+    prev_is_spend = expense.is_spend
+    category = None
+    if decision == 'transfer':
+        cats = categories_by_name(expense.group)
+        category = cats.get('Transfers') or _visible_categories(request, kind='TRANSFER').filter(name='Transfers').first()
+        if category is None:
+            if wants_json:
+                return JsonResponse({'ok': False, 'error': 'Transfers category is not configured.'}, status=400)
+            messages.error(request, 'Transfers category is not configured.')
+            return safe_redirect(request, 'expenses_home')
+    elif decision == 'cc_payment':
+        cats = categories_by_name(expense.group)
+        category = cats.get('Credit Card Payment') or _visible_categories(request, kind='TRANSFER').filter(name='Credit Card Payment').first()
+        if category is None:
+            if wants_json:
+                return JsonResponse({'ok': False, 'error': 'Credit Card Payment category is not configured.'}, status=400)
+            messages.error(request, 'Credit Card Payment category is not configured.')
+            return safe_redirect(request, 'expenses_home')
+    elif cat_raw:
+        if not cat_raw.isdigit():
+            if wants_json:
+                return JsonResponse({'ok': False, 'error': 'Invalid category.'}, status=400)
+            messages.error(request, 'Invalid category.')
+            return safe_redirect(request, 'expenses_home')
+        category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
+
+    learned = 0
+    rule_status = 'unchanged'
+    conflict_categories: list[str] = []
+    if category is not None:
+        res = learn_category_detailed(
+            expense,
+            category,
+            request.user,
+            apply_to_similar=remember,
+            learn_rule=remember,
+        )
+        learned = res.refiled
+        rule_status = res.rule_status
+        conflict_categories = list(res.conflict_categories or [])
+        if expense.review_reason:
+            expense.review_reason = ''
+            expense.save(update_fields=['review_reason', 'updated_at'])
+    else:
+        # Marked as Expense without choosing a specific category yet: clear triage & non-spend tag
+        if expense.category and expense.category.kind != 'SPEND':
+            expense.category = None
+        expense.category_source = 'USER'
+        expense.category_confidence = None
+        expense.review_reason = ''
+        expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
+
+    if decision in ('transfer', 'cc_payment') or (category and category.name in ('Credit Card Payment', 'Transfers')):
+        auto_track_statement_payments(expense.group)
+
+    cat_payload = (
+        {
+            'id': category.pk,
+            'name': category.name,
+            'icon': category.icon or 'category',
+            'hue': category.hue,
+            'kind': category.kind,
+        }
+        if category is not None
+        else None
+    )
+    spend_changed = prev_is_spend != expense.is_spend
+
+    if wants_json:
+        return JsonResponse({
+            'ok': True,
+            'id': expense.pk,
+            'decision': decision,
+            'category': cat_payload,
+            'category_source': expense.get_category_source_display(),
+            'learned_count': learned,
+            'rule_status': rule_status,
+            'conflict_categories': conflict_categories,
+            'review_reason': expense.review_reason,
+            'needs_review': expense.needs_review,
+            'spend_changed': spend_changed,
+            'merchant': expense.merchant,
+        })
+
+    if decision == 'transfer':
+        msg = f'Marked {expense.merchant} as Transfer (excluded from spend).'
+    elif decision == 'cc_payment':
+        msg = f'Marked {expense.merchant} as Credit Card Payment.'
+    elif cat_payload:
+        msg = f'Marked {expense.merchant} as Expense ({cat_payload["name"]}).'
+    else:
+        msg = f'Marked {expense.merchant} as Expense.'
+    if learned:
+        msg += f' Updated {learned} similar transaction{"s" if learned != 1 else ""}.'
+    messages.success(request, msg)
     return safe_redirect(request, 'expenses_home')
 
 
@@ -391,6 +554,7 @@ def expense_bulk_action(request):
             category=category,
             category_source='USER',
             category_confidence=1.0,
+            review_reason='',
             updated_at=timezone.now(),
         )
         messages.success(
@@ -398,7 +562,7 @@ def expense_bulk_action(request):
             f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',
         )
     elif action == 'review':
-        updated = qs.update(flag_reviewed=True, updated_at=timezone.now())
+        updated = qs.update(flag_reviewed=True, review_reason='', updated_at=timezone.now())
         messages.success(
             request,
             f'Marked {updated} transaction{"s" if updated != 1 else ""} as reviewed.',
@@ -440,7 +604,11 @@ def expense_delete(request, pk):
 def expense_review(request, pk):
     expense = get_object_or_404(_expenses(request), pk=pk)
     expense.flag_reviewed = request.POST.get('action') != 'reopen'
-    expense.save(update_fields=['flag_reviewed', 'updated_at'])
+    update_fields = ['flag_reviewed', 'updated_at']
+    if expense.flag_reviewed and expense.review_reason:
+        expense.review_reason = ''
+        update_fields.append('review_reason')
+    expense.save(update_fields=update_fields)
     messages.success(request, 'Marked as fine.' if expense.flag_reviewed else 'Flag reopened.')
     return safe_redirect(request, 'expenses_home')
 

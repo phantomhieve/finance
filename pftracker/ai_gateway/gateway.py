@@ -295,6 +295,21 @@ class AIGateway:
                     )
                     self.circuit_breaker.record_success(node)
                     latency = (time.time() - start_time) * 1000.0
+                    logger.info(
+                        "AI gateway text completed (%s via %s/%s in %.1fms)",
+                        task_type.value,
+                        node.id,
+                        exec_model,
+                        latency,
+                        extra={
+                            "ai_node": node.id,
+                            "ai_provider": node.provider,
+                            "ai_model": exec_model,
+                            "ai_task": task_type.value,
+                            "duration_ms": round(latency, 2),
+                            "fallback_used": fallback_used,
+                        },
+                    )
 
                     res = GatewayResult(
                         node_id=node.id,
@@ -404,13 +419,21 @@ class AIGateway:
             use_boundary_tags=use_boundary_tags,
         )
 
+        start_time = time.time()
         attempted_errors: list[str] = []
+        fallback_used = False
+        first_node_id: str | None = None
 
         for node, active_key in self.router.plan_execution_nodes(
             task=task_type,
             preferred_node_id=preferred_node_id,
             cascade_fallback=True,
         ):
+            if first_node_id is None:
+                first_node_id = node.id
+            elif node.id != first_node_id:
+                fallback_used = True
+
             adapter = ProviderRegistry.get(node.provider)
             if not adapter:
                 logger.warning("No adapter registered for provider '%s' on node '%s'", node.provider, node.id)
@@ -439,6 +462,23 @@ class AIGateway:
                         **kwargs,
                     )
                     self.circuit_breaker.record_success(node)
+                    latency = (time.time() - start_time) * 1000.0
+                    logger.info(
+                        "AI gateway structured completed (%s via %s/%s in %.1fms)",
+                        task_type.value,
+                        node.id,
+                        exec_model,
+                        latency,
+                        extra={
+                            "ai_node": node.id,
+                            "ai_provider": node.provider,
+                            "ai_model": exec_model,
+                            "ai_task": task_type.value,
+                            "ai_schema": schema.__name__,
+                            "duration_ms": round(latency, 2),
+                            "fallback_used": fallback_used,
+                        },
+                    )
                     if cache_key and cache_ttl:
                         from django.core.cache import cache
 
