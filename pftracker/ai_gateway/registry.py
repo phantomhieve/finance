@@ -156,6 +156,8 @@ class NodeRegistry:
                     model_overrides={
                         TaskType.REASONING: shakti_model,
                         TaskType.FAST: shakti_model,
+                        TaskType.EXTRACTION: shakti_model,
+                        TaskType.RESEARCH: shakti_model,
                     },
                     headers={"id": shakti_client_id} if shakti_client_id else {},
                     priority=shakti_priority,
@@ -187,6 +189,15 @@ class NodeRegistry:
         )
 
         gemini_priority = 1 if pref_provider == "gemini" else 2
+        raw_gemini_timeout = os.environ.get("GEMINI_TIMEOUT") or getattr(settings, "GEMINI_TIMEOUT", None)
+        try:
+            gemini_timeout = (
+                max(5.0, float(raw_gemini_timeout))
+                if raw_gemini_timeout not in (None, "")
+                else 60.0
+            )
+        except (TypeError, ValueError):
+            gemini_timeout = 60.0
 
         if gemini_keys:
             gemini_node = AINode(
@@ -201,7 +212,7 @@ class NodeRegistry:
                     TaskType.RESEARCH: gemini_model_fast,
                 },
                 priority=gemini_priority,
-                timeout=60.0,
+                timeout=gemini_timeout,
                 max_retries=2,
             )
             self.register(gemini_node)

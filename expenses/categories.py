@@ -11,17 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Count, F
 from django.utils import timezone
 
 from . import ai
 from .analytics import INVESTMENT_CATEGORY, SUBSCRIPTION_BRANDS
+from .knowledge import MULTI_CATEGORY_PLATFORM_KEYS
 from .models import Expense, ExpenseCategory, ManualSubscription, MerchantRule
 from .parsing import (
     NON_SUBSCRIPTION_RETAIL_KEYS,
     _GEMINI_RETAIL_EXCLUSIONS,
     _is_google_gemini_descriptor,
     brand_category,
+    canonical_merchant_key,
 )
 
 if TYPE_CHECKING:
@@ -38,17 +40,136 @@ SYSTEM_CATEGORIES: frozenset[str] = frozenset({
 
 _GENERIC_MERCHANT_KEYS: frozenset[str] = frozenset({'', 'UNKNOWN', 'UNKNOWNMERCHANT', 'UNKNOWNPAYEE'})
 
+# Bare payment gateways / wallets that proxy arbitrary underlying merchants — never auto-cache AI rules
+# or collapse distinct transactions under one bucket.
+_BARE_GATEWAY_KEYS: frozenset[str] = frozenset({
+    'RAZORPAY', 'RZP', 'PAYU', 'PYU', 'CASHFREE', 'BILLDESK', 'CCAVENUE',
+    'JUSPAY', 'EASEBUZZ', 'PINELABS', 'PAYTM', 'PHONEPE', 'GPAY',
+    'GOOGLEPAY', 'BHARATPE', 'INSTAMOJO', 'STRIPE', 'MOBIKWIK', 'FREECHARGE',
+})
+
+_PERSONAL_VPA_KEY_SUFFIXES: tuple[str, ...] = (
+    'OKHDFCBANK', 'OKICICI', 'OKAXIS', 'OKSBI', 'PTHDFC', 'PTAXIS',
+    'PTSBI', 'PTYES', 'AIRTEL', 'PAYTM', 'YBL', 'IBL', 'AXL', 'UPI', 'APL', 'JIO',
+)
+
+_GENERIC_SUBJECT_PHRASES: frozenset[str] = frozenset({
+    'update on your hdfc bank credit card',
+    'update on your hdfc bank debit card',
+    'update on your hdfc bank account',
+    'hdfc bank instaalert',
+    'icici bank credit card transaction alert',
+    'icici bank transaction alert',
+    'sbi card transaction alert',
+    'axis bank transaction alert',
+    'kotak bank transaction alert',
+    'transaction alert',
+    'debit alert',
+    'credit alert',
+    'account update',
+    'card alert',
+})
+
+_GENERIC_SUBJECT_PREFIXES: tuple[str, ...] = (
+    'update on your ',
+    'transaction alert on your ',
+    'transaction alert for your ',
+    'debit alert on your ',
+    'credit alert on your ',
+)
+
+_SUBJECT_PREFIX_RE = re.compile(
+    r'^(?:fwd|fw|re|alert|important|notification|update|instaalert)\s*[:\-–—]\s*',
+    re.I,
+)
+
+
+def _is_masked_or_personal_vpa(label: str, key: str) -> bool:
+    """Return True for masked/personal UPI VPA labels or numeric-suffix VPA keys (strictly O(N))."""
+    low = (label or '').strip().lower()
+    if low.startswith('upi · ') or '@' in low:
+        return True
+    k = (key or '').strip().upper()
+    for suffix in _PERSONAL_VPA_KEY_SUFFIXES:
+        if k.endswith(suffix) and len(k) > len(suffix):
+            prefix = k[:-len(suffix)]
+            if len(prefix) >= 3 and prefix[-3:].isdigit():
+                return True
+    return False
+
+
+def _compact_subject(subject: str | None) -> str:
+    """Strip standard bank alert boilerplate from email_subject and cap at 100 chars (strictly O(N))."""
+    s = ' '.join((subject or '').split()).strip()
+    if not s:
+        return ''
+    for _ in range(2):
+        nxt = _SUBJECT_PREFIX_RE.sub('', s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    low = s.lower()
+    if not low or low in _GENERIC_SUBJECT_PHRASES:
+        return ''
+    if any(low.startswith(p) and len(low) <= len(p) + 22 for p in _GENERIC_SUBJECT_PREFIXES):
+        return ''
+    return s[:100]
+
 _CC_BILL_CREDIT_KEYWORDS = (
     'credit card bill', 'credit card payment', 'card payment',
     'bill payment', 'payment received', 'auto-debit', 'autopay', 'vpa club@axisb',
 )
-_REFUND_CREDIT_KEYWORDS = ('refund', 'reversal', 'cashback', 'return', 'reversed')
+_REFUND_CREDIT_KEYWORDS = (
+    'refund', 'reversal', 'cashback', 'chargeback', 'reversed', 'credit note', 'credit-note',
+)
+# Strictly linear O(N) cue detector for genuine refunds/reversals/cashback (avoids false hits on "investment returns").
+_REFUND_CREDIT_RE = re.compile(
+    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|cash[\s\-]?back|charge[\s\-]?back'
+    r'|credit[\s\-]?note|(?:order|item|product|purchase)\s+return)\b',
+    re.I,
+)
+_HUF_MARKER_RE = re.compile(r'\bhuf\b', re.I)
+_ALPHA_WORD_RE = re.compile(r'[a-z]+')
+
+
+def _has_refund_credit_cue(
+    merchant: str = '',
+    merchant_raw: str = '',
+    email_subject: str = '',
+    notes: str = '',
+) -> bool:
+    """Return True when a credit carries an explicit refund, cashback, reversal, chargeback, or credit-note cue."""
+    combined = f'{merchant or ""} {merchant_raw or ""} {email_subject or ""} {notes or ""}'
+    return bool(_REFUND_CREDIT_RE.search(combined))
+
+
+def _is_household_member_or_huf_credit(expense: Expense) -> bool:
+    """Return True when a non-card CREDIT sender matches an HUF or a household member's full name."""
+    raw = f'{expense.merchant or ""} {expense.merchant_raw or ""}'.strip()
+    if not raw:
+        return False
+    if _HUF_MARKER_RE.search(raw):
+        return True
+    if not expense.group_id:
+        return False
+    sender_words = set(_ALPHA_WORD_RE.findall(raw.lower()))
+    if not sender_words:
+        return False
+    for first_name, last_name in expense.group.members.values_list('first_name', 'last_name'):
+        f_tokens = [w for w in _ALPHA_WORD_RE.findall((first_name or '').lower()) if len(w) >= 3]
+        l_tokens = [w for w in _ALPHA_WORD_RE.findall((last_name or '').lower()) if len(w) >= 3]
+        if f_tokens and l_tokens:
+            if all(tok in sender_words for tok in f_tokens) and all(tok in sender_words for tok in l_tokens):
+                return True
+        elif len(f_tokens) >= 2 and all(tok in sender_words for tok in f_tokens):
+            return True
+    return False
 
 # Fallback UPI payee detectors used if parsing.classify_upi_payee / is_cc_bill_payment is unavailable.
 _FALLBACK_CC_BILL_RE = re.compile(
-    r'\b(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
-    r'bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
-    r'cc\.\d+@axisbank|aebc\d+@sc)\b',
+    r'(?:^|[\s*xX·\-])(?:club@axisb|cred\.club@|cred@|dreamplug|cheq@|ccpay\.|sbicard\.|onecard\.|paytmcc|'
+    r'excc@|amexcc|amex\.|aebc|bppy|upicc|credit\s+card\s+(?:bill|payment)|cc\s+payment|hdfc\.\d+@hdfcbank|'
+    r'cc\.\d+@axisbank)\b',
     re.I,
 )
 _FALLBACK_COMMERCIAL_UPI_RE = re.compile(
@@ -70,7 +191,7 @@ class LearnResult:
     """Outcome of a user category assignment on an Expense and its MerchantRule."""
 
     refiled: int = 0
-    rule_status: str = 'unchanged'  # 'learned' | 'updated' | 'conflicted' | 'unchanged' | 'skipped'
+    rule_status: str = 'unchanged'  # 'learned' | 'updated' | 'conflicted' | 'txn_only' | 'unchanged' | 'skipped'
     conflict_categories: list[str] = field(default_factory=list)
 
 
@@ -268,6 +389,9 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
     cats = cats or categories_by_name(expense.group)
 
     if expense.direction == 'DEBIT':
+        mkey = (expense.merchant_key or '').strip().upper()
+        canon_key = canonical_merchant_key(mkey)
+        is_multi_platform = mkey in MULTI_CATEGORY_PLATFORM_KEYS or canon_key in MULTI_CATEGORY_PLATFORM_KEYS
         rule = _rule_for(expense.group, expense.merchant_key)
         if rule:
             if rule.is_conflicted:
@@ -276,16 +400,19 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
                 expense.category_confidence = None
                 expense.review_reason = 'RULE_CONFLICT'
                 return
-            expense.category = rule.category
-            expense.category_source = 'RULE' if rule.source == 'USER' else 'AI'
-            expense.category_confidence = 1.0 if rule.source == 'USER' else None
-            expense.review_reason = ''
-            MerchantRule.objects.filter(pk=rule.pk).update(hits=F('hits') + 1)
-            return
+            if not (rule.source == 'AI' and is_multi_platform):
+                expense.category = rule.category
+                expense.category_source = 'RULE' if rule.source == 'USER' else 'AI'
+                expense.category_confidence = 1.0 if rule.source == 'USER' else None
+                expense.review_reason = ''
+                MerchantRule.objects.filter(pk=rule.pk).update(hits=F('hits') + 1)
+                return
 
-        name = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
-        if not name and _is_cc_bill_payment(expense):
+        is_card_spend = bool(expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD')
+        if not is_card_spend and _is_cc_bill_payment(expense):
             name = 'Credit Card Payment'
+        else:
+            name = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
 
         if name and name in cats:
             expense.category = cats[name]
@@ -298,7 +425,6 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
         # — active OR conflicted — exists and no brand/keyword matched). Handles variable-tier
         # renewals (e.g. ₹1,800 -> ₹6,000) for smaller/custom SaaS tools that were previously
         # categorized under Subscriptions without hijacking multi-purpose retail stores.
-        mkey = (expense.merchant_key or '').strip().upper()
         if (
             mkey
             and mkey not in _GENERIC_MERCHANT_KEYS
@@ -329,26 +455,40 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
                     expense.review_reason = ''
         return
 
-    # CREDIT direction: never apply a DEBIT spend rule; distinguish refunds vs card bill payments cleanly.
-    combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
-    is_refund_kw = any(kw in combined for kw in _REFUND_CREDIT_KEYWORDS)
+    # CREDIT direction: never apply a DEBIT spend rule; distinguish genuine refunds,
+    # credit card bill payments, and bank/HUF/P2P transfers cleanly.
     name: str | None = None
-    if is_refund_kw:
+    if expense.refund_of_id is not None:
         name = 'Refunds'
-    elif expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD':
-        name = 'Credit Card Payment'
-        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-            expense.merchant = 'Credit Card Bill Payment'
-    elif _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS):
-        name = 'Credit Card Payment'
-        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-            expense.merchant = 'Credit Card Bill Payment'
     else:
+        combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
+        is_refund_kw = _has_refund_credit_cue(
+            expense.merchant, expense.merchant_raw, expense.email_subject, expense.notes,
+        )
+        is_explicit_cc = _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS)
+        is_card = bool(expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD')
         brand_hit = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
-        if brand_hit and brand_hit in cats and cats[brand_hit].kind == 'TRANSFER':
-            name = brand_hit
-        else:
+        if is_refund_kw:
             name = 'Refunds'
+        elif is_explicit_cc:
+            name = 'Credit Card Payment'
+            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+                expense.merchant = 'Credit Card Bill Payment'
+        elif not is_card and _is_household_member_or_huf_credit(expense):
+            name = 'Transfers'
+        elif brand_hit and brand_hit in cats:
+            # Transfer/investment brands (CRED/Cheq/Zerodha/Groww) keep their transfer category;
+            # known retail/spend brands (Amazon, Meesho, Flipkart, Swiggy, Zomato, Blinkit, MakeMyTrip, ...)
+            # are Refunds on both cards and bank accounts.
+            name = brand_hit if cats[brand_hit].kind == 'TRANSFER' else 'Refunds'
+        elif is_card:
+            name = 'Credit Card Payment'
+            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+                expense.merchant = 'Credit Card Bill Payment'
+        else:
+            # Bank account / HUF / P2P / NEFT / IMPS / RTGS / salary / dividend deposits without a
+            # refund cue, refund_of link, or known retail SPEND brand are Transfers (never Refunds).
+            name = 'Transfers'
 
     if name and name in cats:
         expense.category = cats[name]
@@ -358,24 +498,54 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
 
 
 def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
-    """Collect recent non-conflicted user-confirmed merchant → category examples for few-shot AI."""
+    """Collect recent non-conflicted user-confirmed SPEND merchant → category examples for few-shot AI."""
     examples: list[list[str]] = []
     seen_keys: set[str] = set()
     conflicted_keys = set(
         MerchantRule.objects.filter(group=group, is_conflicted=True).values_list('merchant_key', flat=True)
     )
+    multi_user_cat_keys = set(
+        Expense.objects.filter(
+            group=group,
+            is_deleted=False,
+            direction='DEBIT',
+            category_source='USER',
+            category__isnull=False,
+        )
+        .exclude(merchant_key='')
+        .values('merchant_key')
+        .annotate(n_cats=Count('category_id', distinct=True))
+        .filter(n_cats__gt=1)
+        .values_list('merchant_key', flat=True)
+    )
+    conflicted_keys |= multi_user_cat_keys
 
     rules = (
-        MerchantRule.objects.filter(group=group, source='USER', is_conflicted=False)
+        MerchantRule.objects.filter(
+            group=group,
+            source='USER',
+            is_conflicted=False,
+            category__kind='SPEND',
+        )
         .select_related('category')
-        .order_by('-updated_at')[:limit]
+        .order_by('-updated_at')[:limit * 2]
     )
     for r in rules:
-        key = r.merchant_key or (r.merchant_label or '').strip().upper()
-        if not key or key in seen_keys or key in conflicted_keys:
+        key = (r.merchant_key or (r.merchant_label or '').strip().upper()).strip().upper()
+        label = (r.merchant_label or r.merchant_key or '').strip()
+        if (
+            not key
+            or key in seen_keys
+            or key in conflicted_keys
+            or key in _GENERIC_MERCHANT_KEYS
+            or key in _BARE_GATEWAY_KEYS
+            or _is_masked_or_personal_vpa(label, key)
+        ):
             continue
         seen_keys.add(key)
-        examples.append([r.merchant_label or r.merchant_key, r.category.name])
+        examples.append([label, r.category.name])
+        if len(examples) >= limit:
+            return examples
 
     if len(examples) < limit:
         manual_rows = (
@@ -385,14 +555,26 @@ def _user_examples(group: AccountGroup, limit: int = 40) -> list[list[str]]:
                 direction='DEBIT',
                 category_source='USER',
                 category__isnull=False,
+                category__kind='SPEND',
             )
             .exclude(merchant='')
             .select_related('category')
-            .order_by('-updated_at')[:limit * 2]
+            .order_by('-updated_at')[:limit * 3]
         )
         for e in manual_rows:
-            key = e.merchant_key or e.merchant.strip().upper()
-            if not key or key in seen_keys or key in conflicted_keys:
+            key = (e.merchant_key or e.merchant.strip().upper()).strip().upper()
+            canon_key = canonical_merchant_key(key)
+            if (
+                not key
+                or key in seen_keys
+                or key in conflicted_keys
+                or canon_key in conflicted_keys
+                or key in _GENERIC_MERCHANT_KEYS
+                or key in _BARE_GATEWAY_KEYS
+                or key in MULTI_CATEGORY_PLATFORM_KEYS
+                or canon_key in MULTI_CATEGORY_PLATFORM_KEYS
+                or _is_masked_or_personal_vpa(e.merchant, key)
+            ):
                 continue
             seen_keys.add(key)
             examples.append([e.merchant, e.category.name])
@@ -555,19 +737,33 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
     cats = categories_by_name(group)
     examples = _user_examples(group)
     recurrence_hints = _recurring_hints(group, eligible, _GENERIC_MERCHANT_KEYS)
-    by_key: dict[tuple[str, str], list[Expense]] = {}
-    payload_by_bucket: dict[tuple[str, str], dict[str, Any]] = {}
+    by_key: dict[tuple[str, ...], list[Expense]] = {}
+    payload_by_bucket: dict[tuple[str, ...], dict[str, Any]] = {}
+    bucket_by_item_id: dict[int, tuple[str, ...]] = {}
     items: list[dict[str, Any]] = []
 
     for e in eligible:
-        has_real_key = bool(e.merchant_key and e.merchant_key not in _GENERIC_MERCHANT_KEYS)
-        bucket_key = (e.merchant_key, e.direction) if has_real_key else (f'#{e.pk}', e.direction)
+        mkey_u = (e.merchant_key or '').strip().upper()
+        is_cacheable_key = bool(
+            mkey_u
+            and mkey_u not in _GENERIC_MERCHANT_KEYS
+            and mkey_u not in _BARE_GATEWAY_KEYS
+            and not _is_masked_or_personal_vpa(e.merchant or '', mkey_u)
+        )
+        compact_subj = _compact_subject(e.email_subject)
+        manual_notes = ' '.join((e.notes or '').split()).strip()[:100] if e.source == 'MANUAL' else ''
+        bucket_key: tuple[str, ...] = (
+            (mkey_u, e.direction, compact_subj.lower(), manual_notes.lower())
+            if is_cacheable_key
+            else (f'#{e.pk}', e.direction)
+        )
         if bucket_key in by_key:
             by_key[bucket_key].append(e)
             if e.pk in recurrence_hints and 'recurring_hint' not in payload_by_bucket[bucket_key]:
                 payload_by_bucket[bucket_key]['recurring_hint'] = recurrence_hints[e.pk]
             continue
         by_key[bucket_key] = [e]
+        bucket_by_item_id[e.pk] = bucket_key
         payload: dict[str, Any] = {
             'id': e.pk,
             'merchant': e.merchant or e.merchant_raw or '(unknown)',
@@ -576,6 +772,10 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             'direction': e.direction,
             'channel': e.channel,
         }
+        if compact_subj:
+            payload['subject'] = compact_subj
+        if manual_notes:
+            payload['notes'] = manual_notes
         if e.pk in recurrence_hints:
             payload['recurring_hint'] = recurrence_hints[e.pk]
         payload_by_bucket[bucket_key] = payload
@@ -597,8 +797,17 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             ai_needs_review = False
 
         lead = eligible_by_id[item['id']]
-        has_real_key = bool(lead.merchant_key and lead.merchant_key not in _GENERIC_MERCHANT_KEYS)
-        bucket_key = (lead.merchant_key, lead.direction) if has_real_key else (f'#{lead.pk}', lead.direction)
+        lead_key = (lead.merchant_key or '').strip().upper()
+        lead_canon_key = canonical_merchant_key(lead_key)
+        has_real_key = bool(
+            lead_key
+            and lead_key not in _GENERIC_MERCHANT_KEYS
+            and lead_key not in _BARE_GATEWAY_KEYS
+            and lead_key not in MULTI_CATEGORY_PLATFORM_KEYS
+            and lead_canon_key not in MULTI_CATEGORY_PLATFORM_KEYS
+            and not _is_masked_or_personal_vpa(lead.merchant or '', lead_key)
+        )
+        bucket_key = bucket_by_item_id[item['id']]
         group_rows = by_key[bucket_key]
         row_pks = [e.pk for e in group_rows]
 
@@ -652,12 +861,12 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
                 e.review_reason = row_review_reason
             updated += changed
 
-        # Only cache high-confidence AI rules for DEBIT SPEND categories on non-conflicted real merchants.
+        # Only cache high-confidence (>=0.85) AI rules for DEBIT SPEND on non-gateway, non-platform, non-VPA merchants.
         if (
             has_real_key
             and lead.direction == 'DEBIT'
             and target_cat.kind == 'SPEND'
-            and confidence >= 0.75
+            and confidence >= 0.85
             and not ai_needs_review
             and lead.merchant_key not in conflicted_keys
         ):
@@ -792,6 +1001,13 @@ def learn_category_detailed(
         )
         status = 'updated' if was_existing else 'learned'
         return LearnResult(refiled=refiled, rule_status=status)
+
+    # Multi-category platforms (Blinkit, Zepto, Meesho, Amazon, Flipkart, etc.) keep their platform
+    # default (or explicit household USER rule) on single-transaction edits so moving one order to
+    # another category never hijacks or conflicts future orders on that platform.
+    canon_key = canonical_merchant_key(mkey)
+    if mkey in MULTI_CATEGORY_PLATFORM_KEYS or canon_key in MULTI_CATEGORY_PLATFORM_KEYS:
+        return LearnResult(refiled=0, rule_status='txn_only')
 
     # Normal single-transaction user override (apply_to_similar=False): never mutates past expenses.
     other_user_qs = (

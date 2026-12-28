@@ -22,16 +22,21 @@ from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
 from ..categories import SYSTEM_CATEGORIES, categories_by_name, learn_category_detailed
 from ..emi import emi_projection
 from ..forms import ExpenseForm
-from ..models import CardStatement, GmailAccount, PaymentSource
+from ..models import CardStatement, Expense, GmailAccount, PaymentSource
+from ..parsing import is_cc_bill_payment
 from ..services import (
+    _canonical_merchant_key,
     all_refunds_q,
     available_fys,
     ensure_default_categories,
     fy_summary,
     manual_merchant,
+    merchant_key_variants,
+    merchant_period_breakdown,
     month_summary,
     monthly_trend,
     range_summary,
+    settle_internal_movements,
     shift_month,
     subscription_q,
 )
@@ -82,6 +87,7 @@ def expenses_home(request):
         period_query = f'm={year:04d}-{month:02d}'
 
     f_cat = request.GET.get('cat', '')
+    f_merchant = _canonical_merchant_key(request.GET.get('merchant', ''))
     f_member = request.GET.get('member', '')
     f_source = request.GET.get('source', '')
     f_flagged = request.GET.get('flagged') == '1'
@@ -109,6 +115,8 @@ def expenses_home(request):
         qs = qs.filter(category__isnull=True)
     elif f_cat.isdigit():
         qs = qs.filter(category_id=int(f_cat))
+    if f_merchant:
+        qs = qs.filter(merchant_key__in=merchant_key_variants(f_merchant))
     if f_member.isdigit():
         qs = qs.filter(member_id=int(f_member))
     if f_source in ('EMAIL', 'STATEMENT', 'MANUAL'):
@@ -127,6 +135,14 @@ def expenses_home(request):
         qs = qs.filter(Q(merchant__icontains=f_query) | Q(notes__icontains=f_query) | Q(merchant_raw__icontains=f_query))
 
     rows = _collapse_transfer_legs(list(qs), group, summary['start'], summary['end'], hide_investments=hide_inv)
+    filtered_spend_rows = [e for e in rows if e.is_spend and e.currency == 'INR']
+    filtered_spend_total = sum((e.net_amount for e in filtered_spend_rows), Decimal('0.00'))
+    filtered_spend_count = len(filtered_spend_rows)
+    merchant_summary = (
+        merchant_period_breakdown(period_qs, f_merchant, period_total=summary['total'])
+        if f_merchant
+        else None
+    )
     if f_sort in ('amount_desc', 'amount_asc'):
         rows.sort(key=lambda e: (e.net_amount, e.txn_date, e.pk), reverse=(f_sort == 'amount_desc'))
         direction_lbl = 'Highest amount first' if f_sort == 'amount_desc' else 'Lowest amount first'
@@ -188,9 +204,12 @@ def expenses_home(request):
         'dues': dues,
         'total_dues_amount': total_dues_amount,
         'pending_passwords': pending_passwords,
-        'f_cat': f_cat, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged, 'f_triage': f_triage,
+        'f_cat': f_cat, 'f_merchant': f_merchant, 'f_member': f_member, 'f_source': f_source, 'f_flagged': f_flagged, 'f_triage': f_triage,
         'f_refunds': f_refunds, 'f_emis': f_emis, 'f_subs': f_subs, 'f_query': f_query, 'f_sort': f_sort,
-        'is_filtered': bool(f_cat or f_member or f_source or f_flagged or f_triage or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
+        'merchant_summary': merchant_summary,
+        'filtered_spend_total': filtered_spend_total,
+        'filtered_spend_count': filtered_spend_count,
+        'is_filtered': bool(f_cat or f_merchant or f_member or f_source or f_flagged or f_triage or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
         'triage_count': triage_count,
         'upi_triage_count': upi_triage_count,
         'quick_categories': [
@@ -258,6 +277,39 @@ def expenses_year(request):
     })
 
 
+def _settle_if_transfer_or_credit(expense: Expense) -> list[int]:
+    """Run scoped internal-movement settlement immediately when a user adds/edits/triages a transfer, CC payment, or credit."""
+    is_transfer_cat = bool(
+        expense.category_id
+        and (expense.category.kind == 'TRANSFER' or expense.category.name in ('Credit Card Payment', 'Transfers'))
+    )
+    if not (
+        expense.direction == 'CREDIT'
+        or is_transfer_cat
+        or is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject)
+    ):
+        return []
+    settled = settle_internal_movements(expense.group, expense.txn_date, until=expense.txn_date)
+    auto_track_statement_payments(expense.group)
+    return settled
+
+
+def _unlink_stale_pair_if_non_transfer(expense: Expense) -> None:
+    """Clear stale paired_expense links when the user explicitly moves a leg out of Transfers / CC Payment."""
+    if expense.direction == 'DEBIT' and expense.category_id and expense.category.kind == 'SPEND':
+        Expense.objects.filter(group=expense.group, paired_expense=expense).update(
+            paired_expense=None, updated_at=timezone.now(),
+        )
+    elif (
+        expense.direction == 'CREDIT'
+        and expense.category_id
+        and expense.category.kind == 'INCOME'
+        and expense.paired_expense_id
+    ):
+        expense.paired_expense = None
+        expense.save(update_fields=['paired_expense', 'updated_at'])
+
+
 def _save_expense(request, form, previous_category=None, creating=False):
     remember = form.cleaned_data.get('remember')
     obj = form.save(commit=False)
@@ -296,6 +348,11 @@ def _save_expense(request, form, previous_category=None, creating=False):
             )
         elif res.rule_status == 'learned':
             messages.info(request, f'Remembered: {obj.merchant} → {new_category.name} for future transactions.')
+        elif res.rule_status == 'txn_only':
+            messages.info(
+                request,
+                f'Moved {obj.merchant} → {new_category.name} (this order only — future orders keep default).',
+            )
     elif new_category and (obj.category_source == 'NONE' or obj.review_reason):
         obj.category_source = 'USER'
         obj.category_confidence = 1.0
@@ -307,8 +364,9 @@ def _save_expense(request, form, previous_category=None, creating=False):
         obj.review_reason = ''
         obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
     apply_flags(obj)
-    if obj.direction == 'CREDIT' or (obj.category and obj.category.name in ('Credit Card Payment', 'Transfers')):
-        auto_track_statement_payments(obj.group)
+    _unlink_stale_pair_if_non_transfer(obj)
+    if _settle_if_transfer_or_credit(obj):
+        obj.refresh_from_db()
     return obj
 
 
@@ -355,6 +413,7 @@ def expense_quick_category(request, pk):
     learned = 0
     rule_status = 'unchanged'
     conflict_categories: list[str] = []
+    settled_ids: list[int] = []
     if not cat_raw:
         expense.category = None
         expense.category_source = 'USER'
@@ -373,8 +432,12 @@ def expense_quick_category(request, pk):
         learned = res.refiled
         rule_status = res.rule_status
         conflict_categories = list(res.conflict_categories or [])
-        if category.name in ('Credit Card Payment', 'Transfers'):
-            auto_track_statement_payments(expense.group)
+        _unlink_stale_pair_if_non_transfer(expense)
+        settled_ids = _settle_if_transfer_or_credit(expense)
+        if settled_ids:
+            expense.refresh_from_db()
+            if expense.category is not None:
+                category = expense.category
         cat_payload = {
             'id': category.pk,
             'name': category.name,
@@ -390,6 +453,7 @@ def expense_quick_category(request, pk):
             'category': cat_payload,
             'category_source': expense.get_category_source_display(),
             'learned_count': learned,
+            'settled': bool(settled_ids),
             'rule_status': rule_status,
             'conflict_categories': conflict_categories,
             'review_reason': expense.review_reason,
@@ -400,6 +464,8 @@ def expense_quick_category(request, pk):
         msg = f'Moved {expense.merchant} to {cat_payload["name"]}.'
         if rule_status == 'conflicted':
             msg += ' Mixed categories detected — auto-categorisation paused for this merchant.'
+        elif rule_status == 'txn_only':
+            msg += ' This order only — future orders keep default.'
         elif learned:
             msg += f' Also updated {learned} matching transaction{"s" if learned != 1 else ""}.'
         messages.success(request, msg)
@@ -479,8 +545,16 @@ def expense_triage(request, pk):
         expense.review_reason = ''
         expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
 
-    if decision in ('transfer', 'cc_payment') or (category and category.name in ('Credit Card Payment', 'Transfers')):
-        auto_track_statement_payments(expense.group)
+    _unlink_stale_pair_if_non_transfer(expense)
+    settled_ids: list[int] = []
+    if decision in ('transfer', 'cc_payment') or (
+        category and (category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'))
+    ):
+        settled_ids = _settle_if_transfer_or_credit(expense)
+        if settled_ids:
+            expense.refresh_from_db()
+            if expense.category is not None:
+                category = expense.category
 
     cat_payload = (
         {
@@ -503,6 +577,7 @@ def expense_triage(request, pk):
             'category': cat_payload,
             'category_source': expense.get_category_source_display(),
             'learned_count': learned,
+            'settled': bool(settled_ids),
             'rule_status': rule_status,
             'conflict_categories': conflict_categories,
             'review_reason': expense.review_reason,
@@ -557,6 +632,15 @@ def expense_bulk_action(request):
             review_reason='',
             updated_at=timezone.now(),
         )
+        group = _group(request)
+        if category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'):
+            dates = [e.txn_date for e in items]
+            settle_internal_movements(group, min(dates), until=max(dates))
+            auto_track_statement_payments(group)
+        elif category.kind == 'SPEND':
+            Expense.objects.filter(group=group, paired_expense_id__in=ids).update(
+                paired_expense=None, updated_at=timezone.now(),
+            )
         messages.success(
             request,
             f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',

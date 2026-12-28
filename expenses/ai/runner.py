@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from pftracker.ai_gateway import TaskProfile, TaskType, ai_config, gateway
+from pftracker.ai_gateway import TaskProfile, TaskType, gateway
 from pftracker.concurrency import DjangoSafeThreadPoolExecutor
 
 from .prompts import (
@@ -43,6 +43,13 @@ T = TypeVar("T", bound=BaseModel)
 MAX_BATCH = 40
 MATCH_BATCH = 20
 _WS_RE = re.compile(r"\s+")
+_GENERIC_MERCHANT_LABELS = frozenset({
+    "",
+    "unknown",
+    "unknown merchant",
+    "unknown payee",
+    "(unknown)",
+})
 
 
 def ai_available(task: TaskProfile | TaskType = TaskType.FAST) -> bool:
@@ -96,15 +103,32 @@ def _generate(
     return result
 
 
-def _canonical_categorise_key(item: dict[str, Any]) -> tuple[str, str, str]:
-    """Build canonical (merchant_norm, direction, channel) key to deduplicate batch items."""
-    raw_merchant = str(item.get("merchant") or item.get("raw") or "").strip().lower()
-    merchant_norm = _WS_RE.sub(" ", raw_merchant)
-    if not merchant_norm:
-        return ("__id__", str(item.get("id")), "")
+def _norm_field(val: Any) -> str:
+    return _WS_RE.sub(" ", str(val or "").strip().lower())
+
+
+def _canonical_categorise_key(item: dict[str, Any]) -> tuple[str, ...]:
+    """Build canonical dedupe key preserving disambiguating raw/subject/notes/hint context.
+
+    Generic/empty merchants ("Unknown merchant", "(unknown)", "") are never collapsed together.
+    """
+    merchant_norm = _norm_field(item.get("merchant"))
+    raw_norm = _norm_field(item.get("raw"))
+    subject_norm = _norm_field(item.get("subject"))
+    notes_norm = _norm_field(item.get("notes"))
+    hint_norm = _norm_field(item.get("recurring_hint"))
+
+    if merchant_norm in _GENERIC_MERCHANT_LABELS and raw_norm in _GENERIC_MERCHANT_LABELS:
+        return ("__id__", str(item.get("id")))
+    if merchant_norm in _GENERIC_MERCHANT_LABELS:
+        # Unknown merchant with a raw descriptor: key on raw + context (still avoid collapsing generic raw)
+        merchant_sig = f"__raw__:{raw_norm}"
+    else:
+        merchant_sig = merchant_norm
+
     direction = str(item.get("direction") or "DEBIT").strip().upper()
     channel = str(item.get("channel") or "").strip().upper()
-    return (merchant_norm, direction, channel)
+    return (merchant_sig, raw_norm, direction, channel, subject_norm, notes_norm, hint_norm)
 
 
 def categorise(
@@ -115,23 +139,23 @@ def categorise(
     """Batch-categorise transactions using canonical merchant deduplication and few-shot examples.
 
     Args:
-        items: List of transaction dicts [{'id', 'merchant', 'raw', 'amount', 'direction', 'channel'}].
+        items: List of transaction dicts [{'id', 'merchant', 'raw', 'amount', 'direction', 'channel', ...}].
         category_names: Allowed category names in the household.
         examples: [(merchant_label, category_name)] learned from user edits.
 
     Returns:
         Mapping of {item_id: (category_name, confidence)} for valid predictions.
     """
-    if not items or not ai_available(TaskType.FAST):
+    if not items or not ai_available(TaskProfile.EXPENSE_CATEGORIZATION):
         return {}
 
     allowed = set(category_names)
     allowed_ci = {c.strip().lower(): c for c in category_names if isinstance(c, str) and c.strip()}
 
-    # Deduplicate identical (merchant_norm, direction, channel) rows before chunking
+    # Deduplicate identical context-aware rows before chunking
     representatives: list[dict[str, Any]] = []
     rep_id_to_member_ids: dict[int, list[int]] = {}
-    key_to_rep_id: dict[tuple[str, str, str], int] = {}
+    key_to_rep_id: dict[tuple[str, ...], int] = {}
 
     for item in items:
         item_id = int(item["id"])
@@ -289,20 +313,21 @@ def monthly_commentary(
     if not ai_available(TaskProfile.MONTHLY_EXPENSE_NOTE):
         return None
 
-    cfg = ai_config.resolve(TaskProfile.MONTHLY_EXPENSE_NOTE)
-    target_model = model or cfg.model
-    target_thinking = thinking_level if thinking_level is not None else cfg.thinking_level
-
     prompt = build_monthly_note_prompt(summary_payload)
+    extra_kwargs: dict[str, Any] = {}
+    if thinking_level is not None:
+        extra_kwargs["thinking_level"] = thinking_level
+
     try:
+        # Leave model=None unless explicitly overridden so AIGateway resolves TaskProfile
+        # and translates model names cleanly on cross-provider failover (Gemini -> Shakti).
         note = _generate(
             prompt=prompt,
             schema=MonthlyNote,
             system=MONTHLY_NOTE_SYSTEM,
             task=TaskProfile.MONTHLY_EXPENSE_NOTE,
-            model=target_model,
-            thinking_level=target_thinking,
-            temperature=cfg.temperature,
+            model=model,
+            **extra_kwargs,
         )
     except Exception as exc:
         logger.warning("AI monthly commentary generation failed: %s", exc)

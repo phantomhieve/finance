@@ -180,7 +180,7 @@
   {% endif %}
 
   {% if summary.frequent %}{% with m=summary.frequent %}
-  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ m.merchant|urlencode }}"
+  <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&merchant={{ m.merchant_key|urlencode }}"
      class="v-stat-cell flex items-center gap-3 no-underline text-inherit hover:bg-[var(--v-hover)] transition-colors cursor-pointer"
      title="{{ m.merchant }} · {{ m.count }} visits totaling {{ m.total|inr }}">
     <div class="w-9 h-9 rounded-xl bg-sky-400/10 text-sky-400 flex items-center justify-center shrink-0">
@@ -281,46 +281,60 @@
       <div class="v-panel-body !p-0">
         <div class="divide-y divide-[var(--v-hairline-subtle)]">
           {% for c in summary.categories %}
-          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
-             class="exp-cat-row px-4 py-3 min-h-14 hover:bg-[var(--v-hover)] transition-colors flex items-center gap-3 {% if forloop.counter > 6 %}exp-ycat-more hidden{% endif %}">
-            <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.35rem;height:2.35rem;border-radius:.75rem">
-              <span class="icon-filled material-symbols-outlined text-lg">{{ c.icon }}</span>
-            </span>
-            <div class="flex-1 min-w-0">
-              <div class="flex items-baseline justify-between gap-2">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="text-sm font-semibold truncate">{{ c.name }}</span>
-                  <span class="text-xs opacity-45 tabular-nums shrink-0">({{ c.count }})</span>
+          <div class="exp-cat-item {% if forloop.counter > 6 %}exp-ycat-more hidden{% endif %}">
+            <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
+               class="exp-cat-row px-4 py-3 min-h-14 hover:bg-[var(--v-hover)] transition-colors flex items-center gap-3">
+              <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.35rem;height:2.35rem;border-radius:.75rem">
+                <span class="icon-filled material-symbols-outlined text-lg">{{ c.icon }}</span>
+              </span>
+              <div class="flex-1 min-w-0">
+                <div class="flex items-baseline justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="text-sm font-semibold truncate">{{ c.name }}</span>
+                    <span class="text-xs opacity-45 tabular-nums shrink-0">({{ c.count }})</span>
+                  </div>
+                  <div class="flex items-baseline gap-2 shrink-0">
+                    {% if summary.prev_total > 0 and c.gap >= 500 %}
+                    <span class="text-xs font-semibold tabular-nums hidden sm:inline {% if c.delta > 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">
+                      {% if c.delta > 0 %}▲{% else %}▼{% endif %} {{ c.gap|inr_short }}
+                    </span>
+                    {% endif %}
+                    <span class="text-sm font-bold tabular-nums">{{ c.total|inr }}</span>
+                  </div>
                 </div>
-                <div class="flex items-baseline gap-2 shrink-0">
-                  {% if summary.prev_total > 0 and c.gap >= 500 %}
-                  <span class="text-xs font-semibold tabular-nums hidden sm:inline {% if c.delta > 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">
-                    {% if c.delta > 0 %}▲{% else %}▼{% endif %} {{ c.gap|inr_short }}
-                  </span>
-                  {% endif %}
-                  <span class="text-sm font-bold tabular-nums">{{ c.total|inr }}</span>
-                </div>
-              </div>
 
-              {# Share bar + monthly average + percentage #}
-              <div class="flex items-center gap-2.5 mt-1.5">
-                <div class="exp-bar flex-1" style="--h:{{ c.hue }}"><span style="width:{{ c.pct }}%"></span></div>
-                <span class="text-xs opacity-60 tabular-nums shrink-0">{{ c.avg_month|inr_short }}/mo · <strong class="font-semibold text-base-content/85">{{ c.pct }}%</strong></span>
-              </div>
-
-              {# 12-Month Apr -> Mar Seasonality Sparkline #}
-              <div class="flex items-center gap-2 mt-1.5">
-                <div class="exp-spark flex-1" style="--h:{{ c.hue }}" aria-hidden="true">
-                  {% for sm in c.spark_months %}
-                  <span class="{% if not sm.amount %}is-empty{% endif %}"
-                        style="height:{% if sm.pct %}{{ sm.pct }}{% else %}12{% endif %}%"
-                        title="{{ sm.label }}: {{ sm.amount|inr }}"></span>
-                  {% endfor %}
+                {# Share bar + monthly average + percentage #}
+                <div class="flex items-center gap-2.5 mt-1.5">
+                  <div class="exp-bar flex-1" style="--h:{{ c.hue }}"><span style="width:{{ c.pct }}%"></span></div>
+                  <span class="text-xs opacity-60 tabular-nums shrink-0">{{ c.avg_month|inr_short }}/mo · <strong class="font-semibold text-base-content/85">{{ c.pct }}%</strong></span>
                 </div>
-                <span class="text-xs opacity-45 tabular-nums shrink-0 w-16 text-right">{{ c.active_months }}/12 mo</span>
+
+                {# 12-Month Apr -> Mar Seasonality Sparkline #}
+                <div class="flex items-center gap-2 mt-1.5">
+                  <div class="exp-spark flex-1" style="--h:{{ c.hue }}" aria-hidden="true">
+                    {% for sm in c.spark_months %}
+                    <span class="{% if not sm.amount %}is-empty{% endif %}"
+                          style="height:{% if sm.pct %}{{ sm.pct }}{% else %}12{% endif %}%"
+                          title="{{ sm.label }}: {{ sm.amount|inr }}"></span>
+                    {% endfor %}
+                  </div>
+                  <span class="text-xs opacity-45 tabular-nums shrink-0 w-16 text-right">{{ c.active_months }}/12 mo</span>
+                </div>
               </div>
+            </a>
+            {% if c.top_merchants %}
+            <div class="pl-[4.1rem] pr-4 pb-3 -mt-0.5 flex flex-wrap items-center gap-1.5">
+              {% for m in c.top_merchants %}
+              <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&merchant={{ m.merchant_key|urlencode }}"
+                 class="exp-sub-chip"
+                 title="Filter all {{ m.merchant }} orders in {{ summary.label }} ({{ m.count }} in {{ c.name }}: {{ m.total|inr }})">
+                <span class="truncate max-w-[110px]">{{ m.merchant }}</span>
+                <span class="tabular-nums opacity-75">{{ m.total|inr_compact }}</span>
+              </a>
+              {% endfor %}
             </div>
-          </a>
+            {% endif %}
+          </div>
           {% endfor %}
         </div>
 
@@ -432,7 +446,7 @@
       <div class="v-panel-body !p-0">
         <div class="divide-y divide-[var(--v-hairline-subtle)]">
           {% for m in summary.merchants %}
-          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&q={{ m.merchant|urlencode }}"
+          <a href="{% url 'expenses_home' %}?from={{ fy_start }}-04-01&to={{ fy_start|add:1 }}-03-31&merchant={{ m.merchant_key|urlencode }}"
              class="px-4 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors flex items-center gap-3 cursor-pointer {% if forloop.counter > 6 %}exp-ymerch-more hidden{% endif %}">
             <span class="w-6 h-6 rounded-md bg-[var(--v-elevated)] text-xs font-bold tabular-nums flex items-center justify-center text-base-content/65 shrink-0">
               {{ forloop.counter }}

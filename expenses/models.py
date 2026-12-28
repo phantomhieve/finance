@@ -342,6 +342,32 @@ class Expense(models.Model):
         return bool(self.refund_date or self.refunded_amount > 0 or self.refund_of_id)
 
     @property
+    def is_credit_refund(self):
+        """Return True when this CREDIT row is a genuine spend-netting refund (aligned with credit_refunds_q)."""
+        if self.direction != 'CREDIT':
+            return False
+        if self.paired_expense_id is not None:
+            return False
+        if self.category_id and self.category and (
+            self.category.kind == 'TRANSFER'
+            or self.category.name in ('Credit Card Payment', 'Transfers')
+        ):
+            return False
+        if self.payment_source_id and self.payment_source:
+            if self.payment_source.kind == 'BANK_ACCOUNT' and self.category_id is None and self.refund_of_id is None:
+                return False
+            if self.payment_source.kind == 'CREDIT_CARD':
+                from .analytics import _CARD_ISSUER_MERCHANTS
+
+                if (
+                    self.merchant in _CARD_ISSUER_MERCHANTS
+                    or 'credit card payment' in (self.merchant_raw or '').lower()
+                    or 'payment received' in (self.email_subject or '').lower()
+                ):
+                    return False
+        return True
+
+    @property
     def is_fully_refunded(self):
         return self.direction == 'DEBIT' and self.amount > 0 and self.refunded_amount >= self.amount
 

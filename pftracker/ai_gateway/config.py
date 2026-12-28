@@ -327,7 +327,16 @@ class AIConfigRegistry:
             # TaskType.FAST specialist lenses (e.g. PORTFOLIO_DAG_ALLOCATION/QUALITY/MACRO)
             # retain their low-latency Flash model in production unless overridden explicitly.
             domain_model = None
-            if profile.name.startswith("EXPENSE") or profile.name in ("RECEIPT_PARSING", "STATEMENT_PARSING", "STATEMENT_MATCHING"):
+            if (
+                profile.name.startswith("EXPENSE")
+                or profile.name in (
+                    "RECEIPT_PARSING",
+                    "STATEMENT_PARSING",
+                    "STATEMENT_MATCHING",
+                    "MONTHLY_EXPENSE_NOTE",
+                    "WEEKLY_BRIEF",
+                )
+            ):
                 domain_model = (
                     getattr(settings, "EXPENSES_GEMINI_MODEL", "")
                     or os.environ.get("EXPENSES_GEMINI_MODEL", "")

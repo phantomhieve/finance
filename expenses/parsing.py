@@ -501,17 +501,40 @@ def parse_last4(text: str | None) -> str:
     return ''
 
 
+_CC_LIMIT_RE = re.compile(r'av(?:ai)?l(?:able|\.)?\s*(?:credit\s*)?l(?:imi)?t|avl\s*lmt', re.I)
+_BANK_SOURCE_INSTRUMENT_RE = re.compile(
+    r'(?:'
+    r'\b(?:debited|deducted|withdrawn|transferred|paid)\s+from\s+(?:your\s+)?'
+    r'(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\b'
+    r'|\b(?:credited|deposited)\s+(?:to|in|into)\s+(?:your\s+)?'
+    r'(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\b'
+    r'|\byour\s+(?:(?:hdfc|icici|sbi|axis|kotak|yes|indusind|idfc|au|federal|bob|pnb|canara|union)\s+)?'
+    r'(?:bank\s+)?(?:savings\s+|current\s+|salary\s+)?(?:a/c|ac|acct|account)\s+'
+    r'(?:no\.?\s*)?[xX*•\d]{2,24}\s+(?:has\s+been\s+|is\s+)?(?:debited|credited)\b'
+    r'|\b(?:savings|current|salary)\s+(?:bank\s+)?(?:a/c|ac|acct|account)\b'
+    r')',
+    re.I,
+)
+
+
 def parse_instrument(text: str | None) -> str:
     """Identify payment instrument: CREDIT_CARD, DEBIT_CARD, BANK_ACCOUNT, UPI, OTHER."""
-    t = (text or '').lower()
-    if 'credit card' in t or re.search(r'av(?:ai)?l(?:able|\.)?\s*(?:credit\s*)?l(?:imi)?t|avl\s*lmt', t):
+    cleaned = _strip_email_footer(text) or (text or '')
+    t = cleaned.lower()
+    if _CC_LIMIT_RE.search(t):
         return 'CREDIT_CARD'
     if 'debit card' in t:
         return 'DEBIT_CARD'
+    if _BANK_SOURCE_INSTRUMENT_RE.search(t):
+        return 'BANK_ACCOUNT'
+    if 'credit card' in t:
+        return 'CREDIT_CARD'
+    if re.search(r'\bcard\s*(?:ending|no\.?|number|account)\b', t):
+        return 'CREDIT_CARD'
     if re.search(r'(\ba/c\b|\bac\b|\bacct\b|\baccount\b|\bsavings\b)', t):
         return 'BANK_ACCOUNT'
-    if re.search(r'\b(?:card\s*(?:ending|no|number)|credit\s*card)\b', t):
-        return 'CREDIT_CARD'
     if re.search(r'\b(upi|vpa|wallet)\b', t):
         return 'UPI'
     return 'OTHER'
@@ -772,21 +795,27 @@ _CRED_VPA_RE = re.compile(
 _CHEQ_VPA_RE = re.compile(r'(?:^|[\s*xX·\-])cheq(?:\.one|digital|pay)?@[a-z0-9]{2,}\b', re.I)
 _DIRECT_CC_VPA_RE = re.compile(
     r'(?:(?:^|[\s*xX·\-])(?:'
-    r'ccpay\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
+    r'ccpay(?:\.[a-z0-9._\-]{1,64})?@[a-z0-9]{2,}'
     r'|hdfc\.\d{1,32}@(?:hdfcbank|hdfc)'
     r'|sbicard(?:\.\d{1,32})?@[a-z0-9]{2,}'
     r'|cc\.91\d{1,32}@axisbank'
     r'|cc\.\d{1,32}@[a-z0-9]{2,}'
-    r'|aebc\d{1,32}@sc'
+    r'|excc@[a-z0-9]{2,}'
+    r'|amexcc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
+    r'|amex(?:\.[a-z0-9._\-]{1,48}|(?:card|bill|ccbill|cardbill|pay))?@[a-z0-9]{2,}'
+    r'|aebc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
+    r'|(?:hdfc|icici|axis|sbi|kotak|idfc|indus|rbl|hsbc|yes|bob|au|scb)cc[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
     r'|onecard\.[a-z0-9._\-]{1,64}@[a-z0-9]{2,}'
     r'|paytmcc[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
+    r'|(?:bppy|upicc)[a-z0-9._\-]{0,32}@[a-z0-9]{2,}'
     r'|(?:ccbill|creditcard|cardbill)[a-z0-9._\-]{0,64}@[a-z0-9]{2,}'
-    r')|[a-z0-9._\-]\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,})\b',
+    r')|amexcc@[a-z0-9]{2,}|[a-z0-9._\-]\.(?:cc|ccbill|cardbill)@[a-z0-9]{2,})\b',
     re.I,
 )
 _CC_BILL_KEYS = frozenset({
     'CRED', 'CLUBAXISB', 'CREDCLUB', 'CREDPAY', 'DREAMPLUG',
     'CHEQ', 'CHEQDIGITAL', 'CHEQONE',
+    'EXCCHDFCBANK', 'EXCC', 'AMEXCC', 'AMEXCCHDFCBANK', 'AMEXBILL', 'AMEXCARD', 'AEBC',
     'CREDITCARDPAYMENT', 'CREDITCARD', 'CCPAYMENT', 'CCPMT', 'BPPY', 'UPICC', 'CCPAY', 'PAYTMCC',
 })
 _CC_BILL_TEXT_RE = re.compile(
@@ -875,21 +904,27 @@ def classify_upi_payee(
 
 # Multi-purpose retail/commerce keys where wide-amount or cadence-only subscription inference must NEVER apply.
 NON_SUBSCRIPTION_RETAIL_KEYS: frozenset[str] = frozenset({
-    'AMAZON', 'AMAZONPAY', 'FLIPKART', 'MYNTRA', 'AJIO', 'NYKAA', 'MEESHO',
-    'TATACLIQ', 'CROMA', 'RELIANCEDIGITAL', 'IKEA', 'FIRSTCRY',
-    'SWIGGY', 'SWIGGYINSTAMART', 'INSTAMART', 'ZOMATO',
-    'BLINKIT', 'GROFERS', 'ZEPTO', 'BIGBASKET', 'BBNOW', 'DMART', 'AVENUESUPERMART', 'JIOMART',
-    'UBER', 'OLACABS', 'ANITECHNOLOGIES', 'RAPIDO', 'NAMMAYATRI',
-    'MAKEMYTRIP', 'GOIBIBO', 'CLEARTRIP', 'IRCTC', 'INDIGO', 'AIRINDIA', 'AIRBNB', 'OYO', 'REDBUS',
+    'AMAZON', 'AMAZONPAY', 'AMAZONFRESH', 'AMZN', 'ASSPL', 'CLOUDTAIL', 'APPARIO', 'CLICKTECH', 'COCOBLU',
+    'FLIPKART', 'FLIPKARTMINUTES', 'FKRT', 'EKART',
+    'MYNTRA', 'AJIO', 'NYKAA', 'FSNECOMMERCE', 'MEESHO', 'FASHNEAR',
+    'TATACLIQ', 'CROMA', 'RELIANCEDIGITAL', 'IKEA', 'FIRSTCRY', 'BRAINBEES',
+    'SWIGGY', 'BUNDL', 'SWIGGYINSTAMART', 'INSTAMART', 'SCOOTSY', 'ZOMATO',
+    'BLINKIT', 'BLINKCOMMERCE', 'BLINKCOMMERCELI', 'GROFERS',
+    'ZEPTO', 'ZEPTONOW', 'KIRANAKART', 'GEDDITCONVENIENCE',
+    'BIGBASKET', 'BBNOW', 'BBDAILY', 'SUPERMARKETGROCERY', 'INNOVATIVERETAIL',
+    'DMART', 'DMARTREADY', 'AVENUESUPERMART', 'JIOMART', 'COUNTRYDELIGHT', 'LICIOUS',
+    'UBER', 'OLACABS', 'ANITECHNOLOGIES', 'RAPIDO', 'ROPPEN', 'NAMMAYATRI',
+    'MAKEMYTRIP', 'GOIBIBO', 'CLEARTRIP', 'IRCTC', 'INDIGO', 'INTERGLOBE', 'AIRINDIA', 'AIRBNB', 'OYO', 'REDBUS',
     'BOOKMYSHOW', 'PVR', 'INOX', 'DISTRICT',
     'GOOGLE', 'GOOGLESTORE', 'GOOGLEINDIA', 'GOOGLEPAY',
     'APPLE', 'APPLESTORE', 'APPLEINDIA', 'APPLERETAIL',
 })
 
-# Fold variant brand tokens onto a single canonical (display_name, merchant_key) so plan upgrades
-# (e.g. Google AI Pro -> Google AI Ultra, Gemini Pro -> Gemini Ultra, ChatGPT Plus -> OpenAI)
-# share one stable merchant_key, one MerchantRule, and one subscription row.
+# Fold variant brand tokens & legal-entity aliases onto a single canonical (display_name, merchant_key)
+# so plan upgrades, quick-commerce/e-commerce legal entities, and payment-gateway descriptors share one
+# stable merchant_key for filtering, analytics, and rule learning.
 _CANONICAL_BRAND_ALIAS: dict[str, tuple[str, str]] = {
+    # AI / SaaS / Subscriptions
     'GOOGLEGEMINI': ('Google Gemini', 'GOOGLEGEMINI'),
     'GEMINIADVANCED': ('Google Gemini', 'GOOGLEGEMINI'),
     'GEMINIPRO': ('Google Gemini', 'GOOGLEGEMINI'),
@@ -906,7 +941,90 @@ _CANONICAL_BRAND_ALIAS: dict[str, tuple[str, str]] = {
     'GITHUBCOPILOT': ('GitHub', 'GITHUB'),
     'OFFICE365': ('Microsoft 365', 'MICROSOFT365'),
     'APPLECOMBILL': ('Apple', 'APPLECOM'),
+    'AMAZONPRIMEVIDEO': ('Amazon Prime', 'AMAZONPRIME'),
+    'AMZNPRIME': ('Amazon Prime', 'AMAZONPRIME'),
+    'AMAZONWEBSERVICES': ('AWS', 'AWS'),
+    'AWSEMEA': ('AWS', 'AWS'),
+    'AWSINDIA': ('AWS', 'AWS'),
+    'AWSCLOUD': ('AWS', 'AWS'),
+    'CUREFIT': ('cult.fit', 'CULTFIT'),
+    # Quick-commerce & Groceries
+    'BLINKCOMMERCE': ('Blinkit', 'BLINKIT'),
+    'BLINKCOMMERCELI': ('Blinkit', 'BLINKIT'),
+    'BLINKITCOMMERCE': ('Blinkit', 'BLINKIT'),
+    'GROFERS': ('Blinkit', 'BLINKIT'),
+    'GROFERSINDIA': ('Blinkit', 'BLINKIT'),
+    'HANDSONTRADES': ('Blinkit', 'BLINKIT'),
+    'ZEPTONOW': ('Zepto', 'ZEPTO'),
+    'ZEPTOCAFE': ('Zepto', 'ZEPTO'),
+    'ZEPTOMARKETPLACE': ('Zepto', 'ZEPTO'),
+    'KIRANAKART': ('Zepto', 'ZEPTO'),
+    'GEDDITCONVENIENCE': ('Zepto', 'ZEPTO'),
+    'INSTAMART': ('Swiggy Instamart', 'SWIGGYINSTAMART'),
+    'SCOOTSY': ('Swiggy Instamart', 'SWIGGYINSTAMART'),
+    'BBNOW': ('BigBasket', 'BIGBASKET'),
+    'BBDAILY': ('BigBasket', 'BIGBASKET'),
+    'SUPERMARKETGROCERY': ('BigBasket', 'BIGBASKET'),
+    'INNOVATIVERETAIL': ('BigBasket', 'BIGBASKET'),
+    'DMARTREADY': ('DMart', 'DMART'),
+    'AVENUESUPERMART': ('DMart', 'DMART'),
+    'AMZNFRESH': ('Amazon Fresh', 'AMAZONFRESH'),
+    'DELIGHTFULGOURMET': ('Licious', 'LICIOUS'),
+    # E-commerce & Marketplaces
+    'FASHNEAR': ('Meesho', 'MEESHO'),
+    'FASHNEARTECH': ('Meesho', 'MEESHO'),
+    'AMAZONPAY': ('Amazon', 'AMAZON'),
+    'AMAZONIN': ('Amazon', 'AMAZON'),
+    'AMAZONINDIA': ('Amazon', 'AMAZON'),
+    'AMAZONSELLER': ('Amazon', 'AMAZON'),
+    'AMAZONRETAIL': ('Amazon', 'AMAZON'),
+    'AMAZONBUSINESS': ('Amazon', 'AMAZON'),
+    'AMZN': ('Amazon', 'AMAZON'),
+    'AMZNMKTP': ('Amazon', 'AMAZON'),
+    'AMZNMKTPL': ('Amazon', 'AMAZON'),
+    'AMZNPAY': ('Amazon', 'AMAZON'),
+    'ASSPL': ('Amazon', 'AMAZON'),
+    'CLOUDTAIL': ('Amazon', 'AMAZON'),
+    'APPARIO': ('Amazon', 'AMAZON'),
+    'CLICKTECH': ('Amazon', 'AMAZON'),
+    'COCOBLU': ('Amazon', 'AMAZON'),
+    'RKWORLDINFOCOM': ('Amazon', 'AMAZON'),
+    'FKRT': ('Flipkart', 'FLIPKART'),
+    'EKART': ('Flipkart', 'FLIPKART'),
+    'EKARTLOGISTICS': ('Flipkart', 'FLIPKART'),
+    'FSNECOMMERCE': ('Nykaa', 'NYKAA'),
+    'FSNRETAIL': ('Nykaa', 'NYKAA'),
+    'BRAINBEES': ('FirstCry', 'FIRSTCRY'),
+    # Food / Mobility / Entertainment / Fuel sibling aliases
+    'BUNDL': ('Swiggy', 'SWIGGY'),
+    'ANITECHNOLOGIES': ('Ola', 'OLACABS'),
+    'ROPPEN': ('Rapido', 'RAPIDO'),
+    'INTERGLOBE': ('IndiGo', 'INDIGO'),
+    'URBANCLAP': ('Urban Company', 'URBANCOMPANY'),
+    'INOX': ('PVR INOX', 'PVR'),
+    'IOCL': ('Indian Oil', 'INDIANOIL'),
+    'BPCL': ('Bharat Petroleum', 'BHARATPETROLEUM'),
 }
+
+_TRUNCATED_LEGAL_TAIL_TOKENS: frozenset[str] = frozenset({
+    'priva', 'privat', 'priv', 'limi', 'limit', 'limite',
+})
+_TRUNCATED_PVT_LTD_TAIL_TOKENS: frozenset[str] = frozenset({
+    'li', 'lt', 'l', 'lim', 'limi', 'limit', 'limite',
+})
+_PVT_PREFIX_TOKENS: frozenset[str] = frozenset({'private', 'pvt'})
+
+
+def _strip_truncated_legal_suffix(text: str) -> str:
+    """Strip bank-truncated trailing corporate suffixes (e.g. 'PRIVATE LI', 'PRIVA', 'LIMI', 'PV') in O(N)."""
+    parts = text.split()
+    if len(parts) >= 3 and parts[-2].lower() in _PVT_PREFIX_TOKENS and parts[-1].lower() in _TRUNCATED_PVT_LTD_TAIL_TOKENS:
+        parts = parts[:-2]
+    elif len(parts) >= 2 and parts[-1].lower() in _TRUNCATED_LEGAL_TAIL_TOKENS:
+        parts = parts[:-1]
+    elif len(parts) >= 3 and len(text) >= 20 and parts[-1].lower() == 'pv':
+        parts = parts[:-1]
+    return ' '.join(parts)
 
 _DUP_BRAND_PREFIX_RE = re.compile(
     r'\b(google|apple|amazon|openai|claude|microsoft)\s+\1\b',
@@ -973,6 +1091,7 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     raw_key = re.sub(r'[^A-Z0-9]', '', s.upper())[:60]
     s = re.sub(r'\b\d{3,}\b', ' ', s)
     s = re.sub(r'[*#/|_]+', ' ', s)
+    s = _strip_truncated_legal_suffix(re.sub(r'\s+', ' ', s).strip(' .,-'))
     cleaned = re.sub(r'\s+', ' ', _MERCHANT_NOISE.sub(' ', s)).strip(' .,-')
     cleaned = re.sub(r'^(?:from|to|by|at)\s+', '', cleaned, flags=re.I)
     cleaned = _DUP_BRAND_PREFIX_RE.sub(r'\1', cleaned)
@@ -1016,10 +1135,32 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     return display[:120], key
 
 
+def canonical_merchant_key(raw_key: str | None) -> str:
+    """Fold an arbitrary merchant key or query parameter to its canonical uppercase merchant_key."""
+    s = (raw_key or '').strip()
+    if not s:
+        return ''
+    key = re.sub(r'[^A-Z0-9]', '', s.upper())[:60]
+    if not key:
+        return ''
+    if key in _CANONICAL_BRAND_ALIAS:
+        return _CANONICAL_BRAND_ALIAS[key][1]
+    _, norm_key = normalize_merchant(s)
+    if norm_key in _CANONICAL_BRAND_ALIAS:
+        return _CANONICAL_BRAND_ALIAS[norm_key][1]
+    from .knowledge import lookup_brand
+    if norm_key and lookup_brand(norm_key) is not None:
+        return norm_key
+    return key
+
+
 _SHORT_TOKEN = 4
-# Longer brand tokens that are prefixes of common English/retail words (e.g. Canvas, Slacks)
-# must match as whole words only, never raw substrings.
-_WHOLE_WORD_TOKENS: frozenset[str] = frozenset({'CANVA', 'SLACK'})
+# Brand tokens that are prefixes of common English/retail words or short acronyms
+# must match as whole words only, never raw substrings (e.g. AMZN never hits AMZADQURESHI).
+_WHOLE_WORD_TOKENS: frozenset[str] = frozenset({
+    'CANVA', 'SLACK', 'AMZN', 'ASSPL', 'AWS', 'FKRT', 'BUNDL', 'EKART',
+    'LICIOUS', 'DMART', 'CROMA',
+})
 
 
 def _words(text: str) -> set[str]:
@@ -1476,9 +1617,15 @@ _MARKETPLACE_SENDERS: list[tuple[str, str]] = [
     ('zomato', 'Zomato'),
     ('myntra', 'Myntra'),
     ('meesho', 'Meesho'),
+    ('fashnear', 'Meesho'),
     ('bigbasket', 'BigBasket'),
     ('blinkit', 'Blinkit'),
+    ('grofers', 'Blinkit'),
     ('zepto', 'Zepto'),
+    ('kiranakart', 'Zepto'),
+    ('dmart', 'DMart'),
+    ('jiomart', 'JioMart'),
+    ('firstcry', 'FirstCry'),
     ('makemytrip', 'MakeMyTrip'),
     ('goibibo', 'Goibibo'),
     ('cleartrip', 'Cleartrip'),

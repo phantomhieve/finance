@@ -10,12 +10,12 @@
     {# Integrated Month Switcher Pill #}
     <div class="exp-month-switch inline-flex items-center gap-1 px-1.5 py-1 rounded-xl bg-base-200/80 border border-base-content/10 shadow-xs">
       {% if not is_custom_range %}
-      <a href="?m={{ prev_month }}" class="v-icon-btn btn btn-ghost btn-xs btn-square rounded-lg !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/75 hover:text-base-content" aria-label="Previous month" title="Previous month">
+      <a href="?m={{ prev_month }}{% if f_merchant %}&merchant={{ f_merchant|urlencode }}{% endif %}" class="v-icon-btn btn btn-ghost btn-xs btn-square rounded-lg !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/75 hover:text-base-content" aria-label="Previous month" title="Previous month">
         <span class="material-symbols-outlined text-lg">chevron_left</span>
       </a>
       <span class="exp-month-label text-xs sm:text-sm font-bold px-1.5 tabular-nums whitespace-nowrap">{{ summary.label }}</span>
       {% if next_month %}
-      <a href="?m={{ next_month }}" class="v-icon-btn btn btn-ghost btn-xs btn-square rounded-lg !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/75 hover:text-base-content" aria-label="Next month" title="Next month">
+      <a href="?m={{ next_month }}{% if f_merchant %}&merchant={{ f_merchant|urlencode }}{% endif %}" class="v-icon-btn btn btn-ghost btn-xs btn-square rounded-lg !min-h-11 !min-w-11 lg:!min-h-8 lg:!min-w-8 text-base-content/75 hover:text-base-content" aria-label="Next month" title="Next month">
         <span class="material-symbols-outlined text-lg">chevron_right</span>
       </a>
       {% else %}
@@ -286,6 +286,7 @@
         <form method="get" id="expDateRangeBar"
               class="{% if not is_custom_range %}hidden {% endif %}flex flex-wrap items-center gap-2 pb-2.5 border-b border-[var(--v-hairline)]">
           {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
+          {% if f_merchant %}<input type="hidden" name="merchant" value="{{ f_merchant }}">{% endif %}
           {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
           {% if f_source %}<input type="hidden" name="source" value="{{ f_source }}">{% endif %}
           {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
@@ -307,10 +308,10 @@
           </label>
           <button type="submit" class="v-btn v-btn-primary v-btn-sm !min-h-10 lg:!min-h-8">Apply</button>
           <div class="flex items-center gap-1 ml-auto flex-wrap">
-            <a href="?from={{ preset_7d_from }}&to={{ today_iso }}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">7D</a>
-            <a href="?from={{ preset_30d_from }}&to={{ today_iso }}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">30D</a>
+            <a href="?from={{ preset_7d_from }}&to={{ today_iso }}{% if f_merchant %}&merchant={{ f_merchant|urlencode }}{% endif %}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">7D</a>
+            <a href="?from={{ preset_30d_from }}&to={{ today_iso }}{% if f_merchant %}&merchant={{ f_merchant|urlencode }}{% endif %}" class="filter-pill !min-h-9 lg:!min-h-7 text-xs">30D</a>
             {% if is_custom_range %}
-            <a href="?m={{ month_param }}" class="btn btn-ghost btn-xs !min-h-9 lg:!min-h-7 px-2 text-error/85 hover:text-error gap-0.5 rounded-lg">
+            <a href="?m={{ month_param }}{% if f_merchant %}&merchant={{ f_merchant|urlencode }}{% endif %}" class="btn btn-ghost btn-xs !min-h-9 lg:!min-h-7 px-2 text-error/85 hover:text-error gap-0.5 rounded-lg">
               <span class="material-symbols-outlined text-sm">close</span>Month View
             </a>
             {% endif %}
@@ -326,6 +327,7 @@
             <input type="hidden" name="m" value="{{ month_param }}">
             {% endif %}
             {% if f_cat %}<input type="hidden" name="cat" value="{{ f_cat }}">{% endif %}
+            {% if f_merchant %}<input type="hidden" name="merchant" value="{{ f_merchant }}">{% endif %}
             {% if f_member %}<input type="hidden" name="member" value="{{ f_member }}">{% endif %}
             {% if f_source %}<input type="hidden" name="source" value="{{ f_source }}">{% endif %}
             {% if f_flagged %}<input type="hidden" name="flagged" value="1">{% endif %}
@@ -401,10 +403,27 @@
           {% endif %}
         </div>
 
-        {% if is_filtered %}
+        {% if summary.merchants %}
+        <div class="v-pill-rail flex items-center gap-1.5 overflow-x-auto scrollbar-hide pt-2 border-t border-[var(--v-hairline-subtle)] pr-4 !w-full !max-w-full min-w-0 touch-pan-x" aria-label="Quick filter by top platform or merchant">
+          <span class="material-symbols-outlined text-sm text-base-content/45 shrink-0 pl-0.5" aria-hidden="true" title="Top merchants in {{ summary.label }}">storefront</span>
+          {% for m in summary.merchants|slice:":8" %}
+          <a href="?{{ period_query }}{% if f_merchant != m.merchant_key %}&merchant={{ m.merchant_key|urlencode }}{% endif %}{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}"
+             class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_merchant == m.merchant_key %}is-active{% endif %}"
+             title="{% if f_merchant == m.merchant_key %}Clear {{ m.merchant }} filter{% else %}Show all {{ m.merchant }} orders ({{ m.count }}){% endif %}">
+            <span class="material-symbols-outlined text-xs opacity-75">{{ m.icon }}</span>
+            <span>{{ m.merchant }}</span>
+            <span class="tabular-nums opacity-75">{{ m.total|inr_compact }}</span>
+          </a>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if is_filtered and not merchant_summary %}
         <div class="flex items-center justify-between gap-2 pt-1.5 px-1 border-t border-[var(--v-hairline)] flex-wrap">
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="text-xs font-semibold text-base-content/80 tabular-nums">{{ row_count }} matching transaction{{ row_count|pluralize }}</span>
+            <span class="text-xs font-semibold text-base-content/80 tabular-nums">
+              {% if filtered_spend_total > 0 %}<strong class="text-base-content">{{ filtered_spend_total|inr }}</strong> · {% endif %}{{ row_count }} matching transaction{{ row_count|pluralize }}
+            </span>
             {% if f_cat %}
               {% if f_cat == 'none' %}
               <span class="badge badge-xs badge-warning font-semibold">Uncategorised</span>
@@ -427,6 +446,68 @@
         </div>
         {% endif %}
       </div>
+
+      {# Flush Hairline Active Merchant Filter Summary Strip (Cross-Category Orders + Category Split) #}
+      {% if merchant_summary %}
+      <div id="expMerchantSummaryStrip" class="px-4 py-3 border-b border-[var(--v-hairline)] bg-[var(--v-elevated)]/75 flex flex-col gap-2 shrink-0">
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span class="w-8 h-8 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-base">{{ merchant_summary.icon }}</span>
+            </span>
+            <div class="min-w-0">
+              <div class="flex items-baseline gap-2 flex-wrap">
+                <span class="text-sm font-bold text-base-content truncate">{{ merchant_summary.label }} · {{ summary.label }}</span>
+                <span class="text-sm font-extrabold tabular-nums text-base-content">{{ merchant_summary.net_total|inr }}</span>
+                {% if merchant_summary.order_count %}
+                <span class="text-xs text-base-content/65 tabular-nums">across {{ merchant_summary.order_count }} order{{ merchant_summary.order_count|pluralize }}</span>
+                {% elif merchant_summary.total_txn_count %}
+                <span class="text-xs text-base-content/65 tabular-nums">{{ merchant_summary.total_txn_count }} transaction{{ merchant_summary.total_txn_count|pluralize }} · excluded from spend</span>
+                {% else %}
+                <span class="text-xs text-base-content/60 tabular-nums">0 orders</span>
+                {% endif %}
+                {% if merchant_summary.share_pct %}
+                <span class="text-xs text-base-content/55 tabular-nums">· {{ merchant_summary.share_pct }}% of period</span>
+                {% endif %}
+                {% if merchant_summary.refunded_total > 0 %}
+                <span class="v-delta v-delta-pos text-xs py-0 px-1.5 tabular-nums" title="Gross {{ merchant_summary.gross_total|inr }}">
+                  <span class="material-symbols-outlined text-xs">replay</span>{{ merchant_summary.refunded_total|inr_short }} refunded
+                </span>
+                {% endif %}
+              </div>
+              {% if f_cat or f_query or f_source or f_member or f_flagged or f_triage or f_refunds or f_emis or f_subs %}
+              <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
+                Showing {{ row_count }} filtered transaction{{ row_count|pluralize }}{% if filtered_spend_total > 0 %} ({{ filtered_spend_total|inr }}){% endif %}
+              </div>
+              {% endif %}
+            </div>
+          </div>
+
+          <a href="?{{ period_query }}" class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-error/85 hover:text-error gap-1 cursor-pointer rounded-lg shrink-0">
+            <span class="material-symbols-outlined text-sm">close</span>Clear
+          </a>
+        </div>
+
+        {% if merchant_summary.categories %}
+        <div class="flex flex-wrap items-center gap-1.5 pl-0 sm:pl-10">
+          <a href="?{{ period_query }}&merchant={{ f_merchant|urlencode }}{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}"
+             class="exp-sub-chip {% if not f_cat %}is-active{% endif %}">
+            <span>All</span>
+            <span class="tabular-nums opacity-80">({{ merchant_summary.order_count }})</span>
+          </a>
+          {% for mc in merchant_summary.categories %}
+          <a href="?{{ period_query }}&merchant={{ f_merchant|urlencode }}&cat={% if mc.id %}{{ mc.id }}{% else %}none{% endif %}{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}"
+             class="exp-sub-chip {% if f_cat == mc.id|stringformat:'s' or not mc.id and f_cat == 'none' %}is-active{% endif %}"
+             title="{{ mc.name }}: {{ mc.total|inr }} across {{ mc.count }} order{{ mc.count|pluralize }}">
+            <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:hsl({{ mc.hue }} 75% 58%)"></span>
+            <span>{{ mc.name }}</span>
+            <span class="tabular-nums opacity-80">{{ mc.total|inr_compact }}</span>
+          </a>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
 
       {# Flush Hairline Triage Strip when Ambiguous UPI Outflows Need 1-Tap Check #}
       {% if upi_triage_count and not f_triage %}
@@ -479,8 +560,8 @@
                   </label>
 
                   {# Category Avatar #}
-                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category %}{{ e.category.hue }}{% elif e.direction == 'CREDIT' %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
-                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.direction == 'CREDIT' %}replay{% else %}{{ e.icon }}{% endif %}</span>
+                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category %}{{ e.category.hue }}{% elif e.is_credit_refund %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
+                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.is_credit_refund %}replay{% elif e.direction == 'CREDIT' %}swap_horiz{% else %}{{ e.icon }}{% endif %}</span>
                   </span>
 
                   {# Transaction Title & Inline Category / Source Meta #}
@@ -493,7 +574,7 @@
                       <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                         <span class="material-symbols-outlined text-xs">replay</span>Refunded
                       </span>
-                      {% elif e.direction == 'CREDIT' and e.category.kind != 'TRANSFER' and e.category.name != 'Credit Card Payment' %}
+                      {% elif e.is_credit_refund %}
                       <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                         <span class="material-symbols-outlined text-xs">replay</span>Refund
                       </span>
@@ -546,10 +627,12 @@
 
                       {% if e.is_refunded and e.refund_date %}
                         <span class="text-emerald-400 font-semibold tabular-nums">Refunded {{ e.refund_date|date:"d M" }}</span>
-                      {% elif e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}
+                      {% elif e.category and e.category.name == 'Credit Card Payment' or e.category and e.category.kind == 'TRANSFER' %}
                         <span class="text-secondary font-semibold" data-exp-dir-label>{% if e.direction == 'CREDIT' %}Credited{% else %}Sent{% endif %}</span>
-                      {% elif e.direction == 'CREDIT' %}
+                      {% elif e.is_credit_refund %}
                         <span class="text-emerald-400 font-semibold" data-exp-dir-label>Credit</span>
+                      {% elif e.direction == 'CREDIT' %}
+                        <span class="text-secondary font-semibold" data-exp-dir-label>Credited</span>
                       {% endif %}
 
                       {% if not day.date %}
@@ -582,7 +665,7 @@
                         <span class="text-sm font-bold text-base-content block">{{ e.net_amount|inr }}</span>
                       {% elif e.category and e.category.kind == 'TRANSFER' or e.category and e.category.name == 'Credit Card Payment' %}
                         <span class="opacity-55">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
-                      {% elif e.direction == 'CREDIT' %}
+                      {% elif e.is_credit_refund %}
                         <span class="text-emerald-400 font-bold">-{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
                       {% elif not e.is_spend %}
                         <span class="opacity-55">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
@@ -676,35 +759,9 @@
       <div class="divide-y divide-[var(--v-hairline-subtle)]">
         {% for c in summary.categories %}
           {% if forloop.counter <= 6 %}
-          <a href="?{{ period_query }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
-             class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5 {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
-            <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.25rem;height:2.25rem;border-radius:.75rem">
-              <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
-            </span>
-            <div class="flex-1 min-w-0">
-              <div class="flex items-baseline justify-between gap-1">
-                <span class="text-xs font-semibold truncate text-base-content">{{ c.name }}</span>
-                <span class="text-xs font-bold tabular-nums">{{ c.total|inr }}</span>
-              </div>
-              <div class="flex items-center gap-2 mt-1">
-                <div class="exp-bar flex-1" style="--h:{{ c.hue }}"><span style="width:{{ c.pct }}%"></span></div>
-                <span class="text-xs text-base-content/60 tabular-nums shrink-0">{{ c.pct }}%</span>
-                <span class="text-xs font-bold tabular-nums w-14 text-right shrink-0 {% if c.gap < 1 %}opacity-30{% elif c.delta > 0 %}text-error{% else %}text-success{% endif %}">
-                  {% if c.gap < 1 %}-{% elif c.delta > 0 %}▲ {{ c.gap|inr_short }}{% else %}▼ {{ c.gap|inr_short }}{% endif %}
-                </span>
-              </div>
-            </div>
-          </a>
-          {% endif %}
-        {% endfor %}
-
-        {# Collapsible extra categories (7+) #}
-        {% if summary.categories|length > 6 %}
-        <div id="expMoreCategories" class="divide-y divide-[var(--v-hairline-subtle)] hidden">
-          {% for c in summary.categories %}
-            {% if forloop.counter > 6 %}
+          <div class="exp-cat-item {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
             <a href="?{{ period_query }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
-               class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5 {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
+               class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5">
               <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.25rem;height:2.25rem;border-radius:.75rem">
                 <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
               </span>
@@ -722,6 +779,60 @@
                 </div>
               </div>
             </a>
+            {% if c.top_merchants %}
+            <div class="pl-[3.5rem] pr-3.5 pb-2.5 -mt-0.5 flex flex-wrap items-center gap-1.5">
+              {% for m in c.top_merchants %}
+              <a href="?{{ period_query }}&merchant={{ m.merchant_key|urlencode }}"
+                 class="exp-sub-chip {% if f_merchant == m.merchant_key %}is-active{% endif %}"
+                 title="Filter all {{ m.merchant }} orders in {{ summary.label }} ({{ m.count }} in {{ c.name }}: {{ m.total|inr }})">
+                <span class="truncate max-w-[92px]">{{ m.merchant }}</span>
+                <span class="tabular-nums opacity-75">{{ m.total|inr_compact }}</span>
+              </a>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+          {% endif %}
+        {% endfor %}
+
+        {# Collapsible extra categories (7+) #}
+        {% if summary.categories|length > 6 %}
+        <div id="expMoreCategories" class="divide-y divide-[var(--v-hairline-subtle)] hidden">
+          {% for c in summary.categories %}
+            {% if forloop.counter > 6 %}
+            <div class="exp-cat-item {% if f_cat == c.id|stringformat:'s' or not c.id and f_cat == 'none' %}bg-primary/10{% endif %}">
+              <a href="?{{ period_query }}&cat={% if c.id %}{{ c.id }}{% else %}none{% endif %}"
+                 class="exp-cat-row px-3.5 py-2.5 min-h-12 hover:bg-[var(--v-hover)] transition-colors cursor-pointer flex items-center gap-2.5">
+                <span class="jw-type-avatar shrink-0" style="--h:{{ c.hue }};width:2.25rem;height:2.25rem;border-radius:.75rem">
+                  <span class="icon-filled material-symbols-outlined text-base">{{ c.icon }}</span>
+                </span>
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-baseline justify-between gap-1">
+                    <span class="text-xs font-semibold truncate text-base-content">{{ c.name }}</span>
+                    <span class="text-xs font-bold tabular-nums">{{ c.total|inr }}</span>
+                  </div>
+                  <div class="flex items-center gap-2 mt-1">
+                    <div class="exp-bar flex-1" style="--h:{{ c.hue }}"><span style="width:{{ c.pct }}%"></span></div>
+                    <span class="text-xs text-base-content/60 tabular-nums shrink-0">{{ c.pct }}%</span>
+                    <span class="text-xs font-bold tabular-nums w-14 text-right shrink-0 {% if c.gap < 1 %}opacity-30{% elif c.delta > 0 %}text-error{% else %}text-success{% endif %}">
+                      {% if c.gap < 1 %}-{% elif c.delta > 0 %}▲ {{ c.gap|inr_short }}{% else %}▼ {{ c.gap|inr_short }}{% endif %}
+                    </span>
+                  </div>
+                </div>
+              </a>
+              {% if c.top_merchants %}
+              <div class="pl-[3.5rem] pr-3.5 pb-2.5 -mt-0.5 flex flex-wrap items-center gap-1.5">
+                {% for m in c.top_merchants %}
+                <a href="?{{ period_query }}&merchant={{ m.merchant_key|urlencode }}"
+                   class="exp-sub-chip {% if f_merchant == m.merchant_key %}is-active{% endif %}"
+                   title="Filter all {{ m.merchant }} orders in {{ summary.label }} ({{ m.count }} in {{ c.name }}: {{ m.total|inr }})">
+                  <span class="truncate max-w-[92px]">{{ m.merchant }}</span>
+                  <span class="tabular-nums opacity-75">{{ m.total|inr_compact }}</span>
+                </a>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </div>
             {% endif %}
           {% endfor %}
         </div>
@@ -965,7 +1076,7 @@
 
         {# Most visited #}
         {% if summary.frequent %}{% with m=summary.frequent %}
-        <a href="?{{ period_query }}&q={{ m.merchant|urlencode }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
+        <a href="?{{ period_query }}&merchant={{ m.merchant_key|urlencode }}" class="p-3 min-h-12 flex items-center justify-between gap-3 hover:bg-base-content/5 transition-all cursor-pointer">
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-7 h-7 rounded-lg bg-sky-400/15 text-sky-400 flex items-center justify-center shrink-0">
               <span class="material-symbols-outlined text-sm">storefront</span>
