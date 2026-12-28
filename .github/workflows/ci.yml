@@ -55,9 +55,172 @@ jobs:
         # Pillow >=13.1.0 ships on PyPI and requirements.txt is bumped.
         run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
+  pg-migrations:
+    name: PostgreSQL migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: vault_ci
+          POSTGRES_USER: vault_ci
+          POSTGRES_PASSWORD: vault_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vault_ci -d vault_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DJANGO_SECRET_KEY: ci-check-only-not-for-production
+      DJANGO_DEBUG: 'True'
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      DATABASE_URL: postgres://vault_ci:vault_ci_password@127.0.0.1:5432/vault_ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Test PostgreSQL 18 upgrade migrations (expenses 0013 -> latest with legacy rows)
+        run: |
+          set -euo pipefail
+          python manage.py migrate expenses 0013 --noinput
+          python - <<'PY'
+          import datetime
+          import os
+          from decimal import Decimal
+          import django
+
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "pftracker.settings")
+          django.setup()
+
+          from django.db import connection
+          from django.db.migrations.executor import MigrationExecutor
+
+          executor = MigrationExecutor(connection)
+          apps = executor.loader.project_state(
+              [("expenses", "0013_expense_exp_grp_del_dir_date_idx_and_more")]
+          ).apps
+          AccountGroup = apps.get_model("tracker", "AccountGroup")
+          ExpenseCategory = apps.get_model("expenses", "ExpenseCategory")
+          Expense = apps.get_model("expenses", "Expense")
+          MerchantRule = apps.get_model("expenses", "MerchantRule")
+          ManualSubscription = apps.get_model("expenses", "ManualSubscription")
+
+          grp = AccountGroup.objects.create(name="PG CI Upgrade Household")
+          legacy_food = ExpenseCategory.objects.create(group=grp, name="Food & Dining", kind="SPEND")
+          existing_eat = ExpenseCategory.objects.create(group=grp, name="Eating Out", kind="SPEND")
+          legacy_house = ExpenseCategory.objects.create(group=grp, name="Household & Services", kind="SPEND")
+          legacy_other = ExpenseCategory.objects.create(group=grp, name="Other", kind="SPEND")
+          legacy_transfers = ExpenseCategory.objects.create(group=grp, name="Transfers", kind="TRANSFER")
+          legacy_inc = ExpenseCategory.objects.create(group=grp, name="Income & Refunds", kind="INCOME")
+          custom_pets = ExpenseCategory.objects.create(group=grp, name="Pets", kind="SPEND")
+
+          Expense.objects.create(
+              group=grp, amount=Decimal("450.00"), txn_date=datetime.date(2026, 12, 1),
+              merchant="Zomato", category=legacy_food,
+          )
+          Expense.objects.create(
+              group=grp, amount=Decimal("250.00"), txn_date=datetime.date(2026, 12, 1),
+              merchant="Cafe", category=existing_eat,
+          )
+          Expense.objects.create(
+              group=grp, amount=Decimal("4000.00"), txn_date=datetime.date(2026, 12, 1),
+              merchant="Maid", category=legacy_house,
+          )
+          Expense.objects.create(
+              group=grp, amount=Decimal("500.00"), txn_date=datetime.date(2026, 12, 1),
+              merchant="Misc", category=legacy_other,
+          )
+          Expense.objects.create(
+              group=grp, amount=Decimal("205.00"), direction="CREDIT",
+              txn_date=datetime.date(2026, 12, 1), merchant="Amazon", category=legacy_inc,
+          )
+          Expense.objects.create(
+              group=grp, amount=Decimal("1200.00"), txn_date=datetime.date(2026, 12, 1),
+              merchant="Vet", category=custom_pets,
+          )
+          ManualSubscription.objects.create(
+              group=grp, name="Maid", amount=Decimal("4000.00"), category=legacy_house,
+          )
+          MerchantRule.objects.create(
+              group=grp, merchant_key="MYCAFE", merchant_label="My Cafe",
+              category=legacy_food, source="USER",
+          )
+          MerchantRule.objects.create(
+              group=grp, merchant_key="MISCSTORE", merchant_label="Misc Store",
+              category=legacy_other, source="AI",
+          )
+          MerchantRule.objects.create(
+              group=grp, merchant_key="CLUBAXISB", merchant_label="UPI · club@axisb",
+              category=legacy_transfers, source="AI",
+          )
+          MerchantRule.objects.create(
+              group=grp, merchant_key="9371YBL", merchant_label="UPI · 9371@ybl",
+              category=legacy_transfers, source="AI",
+          )
+          print("Seeded legacy 0013 rows on PostgreSQL successfully.")
+          PY
+          python manage.py migrate --noinput
+          python manage.py createcachetable
+          python - <<'PY'
+          import os
+          import django
+
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "pftracker.settings")
+          django.setup()
+
+          from django.db import connection
+          from expenses.models import (
+              BrandKnowledge,
+              CategoryTemplate,
+              Expense,
+              ExpenseCategory,
+              MerchantRule,
+          )
+
+          assert connection.vendor == "postgresql", f"Expected postgresql, got {connection.vendor}"
+          assert CategoryTemplate.objects.count() == 13
+          cats = set(ExpenseCategory.objects.values_list("name", flat=True))
+          assert {"Eating Out", "Househelp", "Shopping", "Refunds", "Pets"}.issubset(cats)
+          assert not ({"Food & Dining", "Other", "Income & Refunds"} & cats)
+          assert Expense.objects.get(merchant="Zomato").category.name == "Eating Out"
+          assert Expense.objects.get(merchant="Maid").category.name == "Househelp"
+          assert Expense.objects.get(merchant="Vet").category.name == "Pets"
+          assert MerchantRule.objects.get(merchant_key="MYCAFE").category.name == "Eating Out"
+          assert not MerchantRule.objects.filter(merchant_key__in=["MISCSTORE", "CLUBAXISB", "9371YBL"]).exists()
+          assert BrandKnowledge.objects.get(merchant_key="GOOGLEGEMINI").category_name == "Subscriptions"
+          print("Verified PostgreSQL 18 upgrade 0013 -> 0016 invariants successfully.")
+          PY
+
+      - name: Test clean full PostgreSQL 18 bootstrap migration (empty DB -> latest)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import django
+
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "pftracker.settings")
+          django.setup()
+
+          from django.db import connection
+          with connection.cursor() as cur:
+              cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+          PY
+          python manage.py migrate --noinput
+          python manage.py check --fail-level WARNING
+
   build:
     name: Build & Push to GHCR
-    needs: check
+    needs: [check, pg-migrations]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -86,15 +249,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Build and push immutable image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           platforms: linux/amd64
+          # Only push the immutable sha-* tag here; :main is promoted only AFTER
+          # pre-rollout DB migrations and k3s rollout succeed in promote-main.
           tags: |
             ghcr.io/phantomhieve/finance:${{ steps.meta.outputs.tag }}
-            ghcr.io/phantomhieve/finance:main
           labels: |
             org.opencontainers.image.source=https://github.com/phantomhieve/finance
             org.opencontainers.image.revision=${{ github.sha }}
@@ -173,7 +337,22 @@ jobs:
                         cpu: 500m
                         memory: 512Mi
           EOF
-          if ! kubectl -n vault wait --for=condition=complete "job/${JOB_NAME}" --timeout=180s; then
+          deadline=$((SECONDS + 180))
+          job_status="timeout"
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if [ "$(kubectl -n vault get "job/${JOB_NAME}" -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)" = "True" ]; then
+              job_status="complete"
+              break
+            fi
+            if [ "$(kubectl -n vault get "job/${JOB_NAME}" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)" = "True" ]; then
+              job_status="failed"
+              break
+            fi
+            sleep 2
+          done
+          if [ "$job_status" != "complete" ]; then
+            echo "Migration job ${JOB_NAME} failed (status=${job_status})."
+            kubectl -n vault describe "job/${JOB_NAME}" || true
             kubectl -n vault logs "job/${JOB_NAME}" --tail=100 || true
             exit 1
           fi
@@ -190,3 +369,24 @@ jobs:
           done
           kubectl -n vault rollout status deployment/vault --timeout=180s
           kubectl -n vault get pods -l app.kubernetes.io/name=vault -o wide
+
+  promote-main:
+    name: Promote :main tag on GHCR
+    needs: [build, deploy]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Retag deployed immutable image as :main
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: docker buildx imagetools create --tag ghcr.io/phantomhieve/finance:main "$IMAGE"
