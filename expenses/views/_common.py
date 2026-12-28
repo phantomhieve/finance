@@ -116,11 +116,25 @@ def _parse_date(raw):
     return d if 2000 <= d.year <= 2099 else None
 
 
+def _is_multi_category_platform(merchant_key: str) -> bool:
+    """Return True when merchant_key maps to a multi-category platform (e.g. Blinkit, Zepto, Amazon, Meesho)."""
+    if not merchant_key:
+        return False
+    from .. import knowledge
+    from ..services import _canonical_merchant_key
+
+    keys = getattr(knowledge, 'MULTI_CATEGORY_PLATFORM_KEYS', None)
+    if not keys:
+        return False
+    return _canonical_merchant_key(merchant_key) in keys
+
+
 def _expense_payload(e, edit_tmpl=None, delete_tmpl=None, review_tmpl=None, triage_tmpl=None):
     review_reason = getattr(e, 'review_reason', '') or ''
     return {
         'id': e.pk, 'amount': str(e.amount), 'direction': e.direction, 'txn_date': e.txn_date.isoformat(),
         'merchant': e.merchant, 'merchant_key': e.merchant_key,
+        'is_multi_category_platform': _is_multi_category_platform(e.merchant_key),
         'category': e.category_id or '', 'payment_source': e.payment_source_id or '',
         'member': e.member_id or '', 'notes': e.notes, 'source': e.get_source_display(),
         'category_source': e.get_category_source_display(), 'raw': e.merchant_raw,

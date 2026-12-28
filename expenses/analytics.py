@@ -78,18 +78,351 @@ def shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
     return idx // 12, idx % 12 + 1
 
 
+def _net_amount_expr() -> Case:
+    """SQL expression for net debit spend after subtracting absorbed refunds."""
+    return Case(
+        When(refunded_amount__gte=F('amount'), then=ZERO),
+        When(refunded_amount__gt=ZERO, then=F('amount') - F('refunded_amount')),
+        default=F('amount'),
+        output_field=models.DecimalField(max_digits=12, decimal_places=2),
+    )
+
+
+def _canonical_merchant_key(raw_key: str | None) -> str:
+    """Sanitize and canonically fold a merchant_key using parsing.canonical_merchant_key."""
+    cleaned = re.sub(r'[^A-Z0-9]', '', (raw_key or '').strip().upper())[:60]
+    if not cleaned:
+        return ''
+    from . import parsing
+
+    fn = getattr(parsing, 'canonical_merchant_key', None)
+    return fn(cleaned) if callable(fn) else cleaned
+
+
+def merchant_key_variants(merchant_key: str | None) -> set[str]:
+    """Return canonical merchant_key plus any known alias keys that fold into it."""
+    ckey = _canonical_merchant_key(merchant_key)
+    if not ckey:
+        return set()
+    variants = {ckey}
+    from . import parsing
+
+    alias_map = getattr(parsing, '_CANONICAL_BRAND_ALIAS', None) or {}
+    for alias, target in alias_map.items():
+        target_key = target[1] if isinstance(target, tuple) and len(target) >= 2 else str(target)
+        if target_key == ckey:
+            variants.add(alias)
+    return variants
+
+
+def _merchant_display_and_icon(merchant_key: str, fallback_label: str = '') -> tuple[str, str]:
+    """Resolve canonical display name and Material Symbols icon for a merchant_key."""
+    from .knowledge import lookup_brand
+    from .parsing import brand_icon
+
+    match = lookup_brand(merchant_key)
+    if match:
+        return match[0], (match[2] if len(match) > 2 and match[2] else 'storefront')
+    label = (fallback_label or '').strip() or merchant_key
+    icon = brand_icon(merchant_key, label) or 'storefront'
+    return label, icon
+
+
+def _aggregate_merchants(
+    spend_qs: QuerySet[Expense],
+    period_total: Decimal,
+    *,
+    top_overall: int = 10,
+    top_per_category: int = 4,
+) -> tuple[list[dict[str, Any]], dict[int | None, list[dict[str, Any]]]]:
+    """Single-query (category__id, merchant_key) net aggregation for top platforms & per-category sub-lists."""
+    net_expr = _net_amount_expr()
+    raw_rows = list(
+        spend_qs.exclude(merchant_key='')
+        .values('category__id', 'merchant_key')
+        .annotate(
+            total=Sum(net_expr),
+            count=Count('id'),
+            label=models.Max('merchant'),
+            latest_date=models.Max('txn_date'),
+        )
+        .filter(total__gt=ZERO)
+    )
+
+    overall_acc: dict[str, dict[str, Any]] = {}
+    cat_acc: dict[int | None, dict[str, dict[str, Any]]] = defaultdict(dict)
+    cat_totals: dict[int | None, Decimal] = defaultdict(lambda: ZERO)
+
+    for row in raw_rows:
+        ckey = _canonical_merchant_key(row['merchant_key'])
+        if not ckey:
+            continue
+        amt = row['total'] or ZERO
+        cnt = row['count'] or 0
+        raw_label = (row['label'] or '').strip()
+        latest_dt = row.get('latest_date')
+        cat_id = row['category__id']
+
+        ov = overall_acc.get(ckey)
+        if ov is None:
+            overall_acc[ckey] = {
+                'merchant_key': ckey,
+                'fallback_label': raw_label,
+                'total': amt,
+                'count': cnt,
+                'latest_date': latest_dt,
+            }
+        else:
+            ov['total'] += amt
+            ov['count'] += cnt
+            if raw_label and (not ov['fallback_label'] or len(raw_label) < len(ov['fallback_label'])):
+                ov['fallback_label'] = raw_label
+            if latest_dt and (ov['latest_date'] is None or latest_dt > ov['latest_date']):
+                ov['latest_date'] = latest_dt
+
+        cat_totals[cat_id] += amt
+        cm = cat_acc[cat_id].get(ckey)
+        if cm is None:
+            cat_acc[cat_id][ckey] = {
+                'merchant_key': ckey,
+                'fallback_label': raw_label,
+                'total': amt,
+                'count': cnt,
+            }
+        else:
+            cm['total'] += amt
+            cm['count'] += cnt
+            if raw_label and (not cm['fallback_label'] or len(raw_label) < len(cm['fallback_label'])):
+                cm['fallback_label'] = raw_label
+
+    display_cache: dict[str, tuple[str, str]] = {}
+
+    def _resolve(ckey: str, fallback: str) -> tuple[str, str]:
+        if ckey not in display_cache:
+            display_cache[ckey] = _merchant_display_and_icon(ckey, fallback)
+        return display_cache[ckey]
+
+    sorted_overall = sorted(
+        overall_acc.values(),
+        key=lambda r: (-r['total'], -r['count'], r['fallback_label'].lower()),
+    )[:top_overall]
+    top_total = sorted_overall[0]['total'] if sorted_overall else ZERO
+    merchants: list[dict[str, Any]] = []
+    for rec in sorted_overall:
+        name, icon = _resolve(rec['merchant_key'], rec['fallback_label'])
+        m_tot = rec['total']
+        m_cnt = rec['count'] or 1
+        latest_dt = rec['latest_date']
+        merchants.append({
+            'merchant_key': rec['merchant_key'],
+            'merchant': name,
+            'icon': icon,
+            'total': m_tot,
+            'count': rec['count'],
+            'avg': (m_tot / Decimal(str(m_cnt))).quantize(Decimal('1')),
+            'pct': round(m_tot / period_total * 100) if period_total else 0,
+            'bar': round(m_tot / top_total * 100) if top_total else 0,
+            'month_param': latest_dt.strftime('%Y-%m') if latest_dt else '',
+        })
+
+    per_category: dict[int | None, list[dict[str, Any]]] = {}
+    for cat_id, by_key in cat_acc.items():
+        c_tot = cat_totals[cat_id]
+        top_cat_merchants = sorted(
+            by_key.values(),
+            key=lambda r: (-r['total'], -r['count'], r['fallback_label'].lower()),
+        )[:top_per_category]
+        per_category[cat_id] = [
+            {
+                'merchant_key': rec['merchant_key'],
+                'merchant': _resolve(rec['merchant_key'], rec['fallback_label'])[0],
+                'icon': _resolve(rec['merchant_key'], rec['fallback_label'])[1],
+                'total': rec['total'],
+                'count': rec['count'],
+                'pct': round(rec['total'] / c_tot * 100) if c_tot else 0,
+            }
+            for rec in top_cat_merchants
+        ]
+
+    return merchants, per_category
+
+
+def _top_frequent_merchant(flexible_qs: QuerySet[Expense]) -> dict[str, Any] | None:
+    """Most-visited flexible merchant (>=2 orders), grouped canonically by merchant_key."""
+    net_expr = _net_amount_expr()
+    rows = list(
+        flexible_qs.exclude(merchant_key='')
+        .values('merchant_key')
+        .annotate(
+            total=Sum(net_expr),
+            count=Count('id'),
+            label=models.Max('merchant'),
+            latest_date=models.Max('txn_date'),
+        )
+    )
+    acc: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        ckey = _canonical_merchant_key(row['merchant_key'])
+        if not ckey:
+            continue
+        amt = row['total'] or ZERO
+        cnt = row['count'] or 0
+        lbl = (row['label'] or '').strip()
+        ldt = row.get('latest_date')
+        cur = acc.get(ckey)
+        if cur is None:
+            acc[ckey] = {'merchant_key': ckey, 'fallback_label': lbl, 'total': amt, 'count': cnt, 'latest_date': ldt}
+        else:
+            cur['total'] += amt
+            cur['count'] += cnt
+            if lbl and (not cur['fallback_label'] or len(lbl) < len(cur['fallback_label'])):
+                cur['fallback_label'] = lbl
+            if ldt and (cur['latest_date'] is None or ldt > cur['latest_date']):
+                cur['latest_date'] = ldt
+
+    candidates = [v for v in acc.values() if v['count'] >= 2 and v['total'] > ZERO]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda v: (v['count'], v['total']))
+    name, icon = _merchant_display_and_icon(best['merchant_key'], best['fallback_label'])
+    out: dict[str, Any] = {
+        'merchant_key': best['merchant_key'],
+        'merchant': name,
+        'icon': icon,
+        'total': best['total'],
+        'count': best['count'],
+        'latest_date': best['latest_date'],
+    }
+    if best['latest_date']:
+        out['month_param'] = best['latest_date'].strftime('%Y-%m')
+    return out
+
+
+def merchant_period_breakdown(
+    period_qs: QuerySet[Expense],
+    merchant_key: str,
+    period_total: Decimal = ZERO,
+) -> dict[str, Any]:
+    """Compute exact Decimal spend summary & per-category split for one merchant within a scoped period_qs.
+
+    Operates strictly on the caller-scoped queryset (tenant + _hides_investments already applied)
+    and never queries global metadata when zero visible rows exist, preventing side-channel leaks.
+    """
+    ckey = _canonical_merchant_key(merchant_key)
+    if not ckey:
+        return {
+            'merchant_key': '',
+            'label': '',
+            'icon': 'storefront',
+            'net_total': ZERO,
+            'gross_total': ZERO,
+            'refunded_total': ZERO,
+            'order_count': 0,
+            'total_txn_count': 0,
+            'share_pct': 0,
+            'categories': [],
+        }
+
+    keys = merchant_key_variants(ckey)
+    rows = list(
+        period_qs.filter(merchant_key__in=keys, refund_of__isnull=True)
+        .select_related('category', 'payment_source')
+    )
+    if not rows:
+        return {
+            'merchant_key': ckey,
+            'label': ckey,
+            'icon': 'storefront',
+            'net_total': ZERO,
+            'gross_total': ZERO,
+            'refunded_total': ZERO,
+            'order_count': 0,
+            'total_txn_count': 0,
+            'share_pct': 0,
+            'categories': [],
+        }
+
+    fallback_label = next((e.merchant.strip() for e in rows if (e.merchant or '').strip()), ckey)
+    label, icon = _merchant_display_and_icon(ckey, fallback_label)
+
+    gross_total = ZERO
+    debit_net_total = ZERO
+    debit_refunds = ZERO
+    credit_refunds = ZERO
+    order_count = 0
+    cat_acc: dict[int | None, dict[str, Any]] = {}
+
+    for e in rows:
+        if e.currency != 'INR':
+            continue
+        cat = e.category
+        if e.direction == 'DEBIT' and (cat is None or cat.kind == 'SPEND'):
+            order_count += 1
+            gross_total += e.amount
+            ref = e.refunded_amount or ZERO
+            if ref > ZERO:
+                debit_refunds += min(e.amount, ref)
+            net = max(ZERO, e.amount - ref)
+            debit_net_total += net
+            cid = cat.pk if cat else None
+            rec = cat_acc.get(cid)
+            if rec is None:
+                cat_acc[cid] = {
+                    'id': cid,
+                    'name': cat.name if cat else 'Uncategorised',
+                    'icon': (cat.icon or 'category') if cat else 'help',
+                    'hue': cat.hue if (cat and cat.hue is not None) else 230,
+                    'total': net,
+                    'count': 1,
+                }
+            else:
+                rec['total'] += net
+                rec['count'] += 1
+        elif (
+            e.direction == 'CREDIT'
+            and e.paired_expense_id is None
+            and e.refund_of_id is None
+            and not (cat and (cat.kind == 'TRANSFER' or cat.name in ('Credit Card Payment', 'Transfers')))
+            and not (
+                e.payment_source
+                and e.payment_source.kind == 'CREDIT_CARD'
+                and (
+                    e.merchant in _CARD_ISSUER_MERCHANTS
+                    or 'credit card payment' in (e.merchant_raw or '').lower()
+                    or 'payment received' in (e.email_subject or '').lower()
+                )
+            )
+        ):
+            credit_refunds += e.amount
+
+    refunded_total = debit_refunds + credit_refunds
+    net_total = max(ZERO, debit_net_total - credit_refunds)
+    share_pct = round(net_total / period_total * 100) if (period_total > ZERO and net_total > ZERO) else 0
+
+    categories = sorted(
+        cat_acc.values(),
+        key=lambda c: (-c['total'], -c['count'], c['name']),
+    )
+    for c in categories:
+        c['pct'] = round(c['total'] / debit_net_total * 100) if debit_net_total > ZERO else 0
+
+    return {
+        'merchant_key': ckey,
+        'label': label,
+        'icon': icon,
+        'net_total': net_total,
+        'gross_total': gross_total,
+        'refunded_total': refunded_total,
+        'order_count': order_count,
+        'total_txn_count': len(rows),
+        'share_pct': share_pct,
+        'categories': categories,
+    }
+
+
 def _sum(qs: QuerySet[Expense]) -> Decimal:
     """Net spend accounting for refunds: sum(amount - min(amount, refunded_amount))."""
-    res = qs.aggregate(
-        t=Sum(
-            Case(
-                When(refunded_amount__gte=F('amount'), then=ZERO),
-                When(refunded_amount__gt=ZERO, then=F('amount') - F('refunded_amount')),
-                default=F('amount'),
-                output_field=models.DecimalField(max_digits=12, decimal_places=2),
-            )
-        )
-    )['t']
+    res = qs.aggregate(t=Sum(_net_amount_expr()))['t']
     return res or ZERO
 
 
@@ -161,12 +494,7 @@ def _period_summary(
     qs = month_all.filter(currency='INR')
     spend_qs = qs.filter(spend_q())
     days = (end - start).days + 1
-    net_expr = Case(
-        When(refunded_amount__gte=F('amount'), then=ZERO),
-        When(refunded_amount__gt=ZERO, then=F('amount') - F('refunded_amount')),
-        default=F('amount'),
-        output_field=models.DecimalField(max_digits=12, decimal_places=2),
-    )
+    net_expr = _net_amount_expr()
     if days <= 62:
         by_day: dict[int, Decimal] = defaultdict(lambda: ZERO)
         total = ZERO
@@ -210,11 +538,11 @@ def _period_summary(
         prev_by_cat_acc: dict[str | None, Decimal] = defaultdict(lambda: ZERO)
         prev_total = ZERO
         for d, amt, ref, cat_name in prev_qs.values_list('txn_date', 'amount', 'refunded_amount', 'category__name'):
-            if (not pace_active) or d.day <= elapsed:
-                prev_by_cat_acc[cat_name] += amt
             if ref and ref >= amt:
                 continue
             net = amt - (ref or ZERO)
+            if (not pace_active) or d.day <= elapsed:
+                prev_by_cat_acc[cat_name] += net
             prev_total += net
             idx = (d - p_start).days + 1
             if 1 <= idx <= prev_days:
@@ -225,7 +553,7 @@ def _period_summary(
         prev_total = _sum(prev_qs)
         prev_daily = []
         compare_qs = prev_qs.filter(txn_date__day__lte=elapsed) if pace_active else prev_qs
-        prev_by_cat = dict(compare_qs.values_list('category__name').annotate(t=Sum('amount')))
+        prev_by_cat = dict(compare_qs.values_list('category__name').annotate(t=Sum(net_expr)))
 
     # A calendar month in progress is compared with last month up to the same day, not its full total.
     pace = None
@@ -241,9 +569,19 @@ def _period_summary(
             'projected': total + max(ZERO, prev_total - prev_to_date) if prev_total else None,
         }
 
+    merchants, per_cat_merchants = _aggregate_merchants(
+        spend_qs, total, top_overall=10, top_per_category=4,
+    )
+
     categories = []
-    for row in (spend_qs.values('category__id', 'category__name', 'category__icon', 'category__hue')
-                .annotate(total=Sum('amount'), count=Count('id')).order_by('-total')):
+    for row in (
+        spend_qs.values('category__id', 'category__name', 'category__icon', 'category__hue')
+        .annotate(total=Sum(net_expr), count=Count('id'))
+        .order_by('-total')
+    ):
+        cat_total = row['total'] or ZERO
+        if cat_total <= ZERO:
+            continue
         name = row['category__name'] or 'Uncategorised'
         prev = prev_by_cat.get(row['category__name']) or ZERO
         categories.append({
@@ -251,17 +589,20 @@ def _period_summary(
             'name': name,
             'icon': row['category__icon'] or 'help',
             'hue': row['category__hue'] if row['category__hue'] is not None else 230,
-            'total': row['total'],
+            'total': cat_total,
             'count': row['count'],
-            'pct': round(row['total'] / total * 100) if total else 0,
+            'pct': round(cat_total / total * 100) if total else 0,
             'prev': prev,
-            'delta': row['total'] - prev,
-            'gap': abs(row['total'] - prev),
+            'delta': cat_total - prev,
+            'gap': abs(cat_total - prev),
+            'top_merchants': per_cat_merchants.get(row['category__id'], []),
         })
 
     members = []
     for row in (spend_qs.values('member__id', 'member__first_name', 'member__username')
-                .annotate(total=Sum('amount'), count=Count('id')).order_by('-total')):
+                .annotate(total=Sum(net_expr), count=Count('id')).order_by('-total')):
+        if (row['total'] or ZERO) <= ZERO:
+            continue
         members.append({
             'id': row['member__id'],
             'name': row['member__first_name'] or row['member__username'] or 'Shared / unassigned',
@@ -271,10 +612,12 @@ def _period_summary(
         })
 
     sources = []
-    source_rows = list(spend_qs.values('payment_source__id').annotate(total=Sum('amount'), count=Count('id'))
+    source_rows = list(spend_qs.values('payment_source__id').annotate(total=Sum(net_expr), count=Count('id'))
                        .order_by('-total'))
     source_map = PaymentSource.objects.in_bulk([r['payment_source__id'] for r in source_rows if r['payment_source__id']])
     for row in source_rows:
+        if (row['total'] or ZERO) <= ZERO:
+            continue
         ps = source_map.get(row['payment_source__id'])
         sources.append({
             'name': ps.display_name if ps else 'Unknown / manual',
@@ -283,14 +626,9 @@ def _period_summary(
             'count': row['count'],
         })
 
-    merchants = list(
-        spend_qs.exclude(merchant='').values('merchant').annotate(total=Sum('amount'), count=Count('id'))
-        .order_by('-total')[:8]
-    )
     risers = [c for c in categories if c['delta'] >= RISER_FLOOR]
     flexible = spend_qs.exclude(category__name__in=FIXED_CATEGORIES).exclude(is_emi=True)
-    frequent = (flexible.exclude(merchant='').values('merchant').annotate(total=Sum('amount'), count=Count('id'))
-                .filter(count__gte=2).order_by('-count', '-total').first())
+    frequent = _top_frequent_merchant(flexible)
 
     flexible_q = (
         Q(currency='INR', direction='DEBIT', is_emi=False)
@@ -549,6 +887,10 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
     'XAI': ('Grok', 'smart_toy'),
     'AMAZONPRIME': ('Amazon Prime', 'video_camera_front'),
     'PRIMEVIDEO': ('Prime Video', 'video_camera_front'),
+    'AWS': ('AWS', 'cloud'),
+    'AMAZONWEBSERVICES': ('AWS', 'cloud'),
+    'AWSEMEA': ('AWS', 'cloud'),
+    'AWSINDIA': ('AWS', 'cloud'),
     'MICROSOFT365': ('Microsoft 365', 'laptop_mac'),
     'OFFICE365': ('Microsoft 365', 'laptop_mac'),
     'MICROSOFT': ('Microsoft 365', 'laptop_mac'),
@@ -599,7 +941,7 @@ SUBSCRIPTION_BRANDS: dict[str, tuple[str, str]] = {
 _SUBSCRIPTION_BRANDS_BY_LEN: list[tuple[str, tuple[str, str]]] = sorted(
     SUBSCRIPTION_BRANDS.items(), key=lambda kv: len(kv[0]), reverse=True,
 )
-_WHOLE_WORD_SUB_KEYS: frozenset[str] = frozenset({'JIO', 'XAI', 'ZOOM', 'ZEE5', 'MEDIUM', 'SLACK', 'CANVA'})
+_WHOLE_WORD_SUB_KEYS: frozenset[str] = frozenset({'JIO', 'XAI', 'ZOOM', 'ZEE5', 'MEDIUM', 'SLACK', 'CANVA', 'AWS'})
 _TIER_SINGLE_TOKENS: frozenset[str] = frozenset({
     'pro', 'plus', 'ultra', 'max', 'basic', 'standard', 'premium', 'team',
     'enterprise', 'starter', 'plan', 'tier', 'monthly', 'annual', 'yearly',
@@ -1193,9 +1535,8 @@ def fy_summary(
     """Annual financial summary spanning the Indian FY (April to March)."""
     today = today or timezone.localdate()
     start, end = datetime.date(fy_start, 4, 1), datetime.date(fy_start + 1, 3, 31)
-    qs = _spend(group, start, end, mail_only=False)
-    if hide_investments:
-        qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
+    qs = _spend(group, start, end, mail_only=False, hide_investments=hide_investments)
+    net_expr = _net_amount_expr()
     month_keys = [shift_month(fy_start, 4, i) for i in range(12)]
 
     by_cat_month = defaultdict(lambda: defaultdict(lambda: ZERO))
@@ -1210,15 +1551,18 @@ def fy_summary(
             'category__name',
             'category__icon',
             'category__hue',
-        ).annotate(t=Sum('amount'), n=Count('id'))
+        ).annotate(t=Sum(net_expr), n=Count('id'))
     ):
+        row_t = row['t'] or ZERO
+        if row_t <= ZERO:
+            continue
         name = row['category__name'] or 'Uncategorised'
         key = (row['txn_date__year'], row['txn_date__month'])
         icon = row['category__icon'] or 'help'
         hue = row['category__hue'] if row['category__hue'] is not None else 230
-        by_cat_month[name][key] += row['t']
+        by_cat_month[name][key] += row_t
         month_counts[key] += row['n']
-        month_cat_totals[key].append((row['t'], name, icon, hue))
+        month_cat_totals[key].append((row_t, name, icon, hue))
         info = meta.setdefault(name, {
             'id': row['category__id'],
             'icon': icon,
@@ -1273,15 +1617,23 @@ def fy_summary(
 
     # Previous FY over the same stretch of the year, so a part-finished FY compares fairly.
     cutoff = min(end, today)
-    prev_qs = _spend(group, datetime.date(fy_start - 1, 4, 1), _same_day_last_year(cutoff), False)
-    if hide_investments:
-        prev_qs = prev_qs.exclude(category__name=INVESTMENT_CATEGORY)
+    prev_qs = _spend(
+        group, datetime.date(fy_start - 1, 4, 1), _same_day_last_year(cutoff), False,
+        hide_investments=hide_investments,
+    )
     prev_total = _sum(prev_qs)
     prev_by_cat = {
         (name or 'Uncategorised'): amt
-        for name, amt in prev_qs.values_list('category__name').annotate(t=Sum('amount'))
+        for name, amt in prev_qs.values_list('category__name').annotate(t=Sum(net_expr))
         if amt
     }
+
+    merchants, per_cat_merchants = _aggregate_merchants(
+        qs, total, top_overall=10, top_per_category=4,
+    )
+    for m_rec in merchants:
+        if not m_rec['month_param']:
+            m_rec['month_param'] = f'{fy_start:04d}-04'
 
     # Average over months since tracking began this FY, so a late start doesn't dilute it.
     first_data = next((i for i, m in enumerate(months) if m['total']), 0)
@@ -1303,6 +1655,7 @@ def fy_summary(
                 'pct': round(v / top * 100) if v else 0,
                 'started': first <= today,
             })
+        cat_id = meta[name]['id']
         categories.append({
             'name': name,
             **meta[name],
@@ -1315,6 +1668,7 @@ def fy_summary(
             'prev': prev_cat,
             'delta': delta_cat,
             'gap': abs(delta_cat),
+            'top_merchants': per_cat_merchants.get(cat_id, []),
         })
 
     stack_names = [c['name'] for c in categories[:STACK_CATEGORIES]]
@@ -1341,47 +1695,19 @@ def fy_summary(
         flexible.select_related('category').order_by('-amount').first()
         or qs.select_related('category').order_by('-amount').first()
     )
-    frequent = (
-        flexible.exclude(merchant='')
-        .values('merchant')
-        .annotate(total=Sum('amount'), count=Count('id'), latest_date=models.Max('txn_date'))
-        .filter(count__gte=2)
-        .order_by('-count', '-total')
-        .first()
-    )
-    if frequent and frequent.get('latest_date'):
-        frequent['month_param'] = frequent['latest_date'].strftime('%Y-%m')
+    frequent = _top_frequent_merchant(flexible)
     risers = [c for c in categories if c['prev'] > ZERO and c['delta'] >= RISER_FLOOR]
     riser = max(risers, key=lambda c: c['delta']) if risers else None
 
-    raw_merchants = list(
-        qs.exclude(merchant='')
-        .values('merchant')
-        .annotate(total=Sum('amount'), count=Count('id'), latest_date=models.Max('txn_date'))
-        .order_by('-total')[:10]
-    )
-    top_merchant_total = raw_merchants[0]['total'] if raw_merchants else ZERO
-    merchants = []
-    for m_row in raw_merchants:
-        m_tot = m_row['total'] or ZERO
-        m_cnt = m_row['count'] or 1
-        latest_dt = m_row.get('latest_date')
-        merchants.append({
-            'merchant': m_row['merchant'],
-            'total': m_tot,
-            'count': m_cnt,
-            'avg': (m_tot / Decimal(str(m_cnt))).quantize(Decimal('1')),
-            'pct': round(m_tot / total * 100) if total else 0,
-            'bar': round(m_tot / top_merchant_total * 100) if top_merchant_total else 0,
-            'month_param': latest_dt.strftime('%Y-%m') if latest_dt else f'{fy_start:04d}-04',
-        })
-
     # Payment sources & household members breakdown
-    source_rows = list(
-        qs.values('payment_source__id')
-        .annotate(total=Sum('amount'), count=Count('id'))
-        .order_by('-total')
-    )
+    source_rows = [
+        r for r in (
+            qs.values('payment_source__id')
+            .annotate(total=Sum(net_expr), count=Count('id'))
+            .order_by('-total')
+        )
+        if (r['total'] or ZERO) > ZERO
+    ]
     source_map = PaymentSource.objects.in_bulk([r['payment_source__id'] for r in source_rows if r['payment_source__id']])
     top_source_total = source_rows[0]['total'] if source_rows else ZERO
     sources = []
@@ -1402,10 +1728,12 @@ def fy_summary(
     members = []
     for row in (
         qs.values('member__id', 'member__first_name', 'member__username')
-        .annotate(total=Sum('amount'), count=Count('id'))
+        .annotate(total=Sum(net_expr), count=Count('id'))
         .order_by('-total')
     ):
         m_tot = row['total'] or ZERO
+        if m_tot <= ZERO:
+            continue
         members.append({
             'id': row['member__id'],
             'name': row['member__first_name'] or row['member__username'] or 'Shared / unassigned',

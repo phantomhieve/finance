@@ -1056,6 +1056,7 @@ class ExpensesAITests(SimpleTestCase):
     @mock.patch('expenses.ai.runner.gateway.generate_structured')
     @mock.patch('expenses.ai.runner.ai_available', return_value=True)
     def test_monthly_commentary_model_and_thinking(self, mock_avail, mock_gen):
+        from pftracker.ai_gateway import TaskProfile, ai_config
         from .ai import MonthlyNote, monthly_commentary
 
         mock_gen.return_value = MonthlyNote(headline='Spend was high', observations=['Food was up'])
@@ -1064,8 +1065,13 @@ class ExpensesAITests(SimpleTestCase):
         self.assertEqual(res['headline'], 'Spend was high')
         mock_gen.assert_called_once()
         _, kwargs = mock_gen.call_args
-        self.assertEqual(kwargs.get('model'), 'gemini-3.8-flash')
-        self.assertEqual(kwargs.get('thinking_level'), 'HIGH')
+        self.assertEqual(kwargs.get('task'), TaskProfile.MONTHLY_EXPENSE_NOTE)
+        self.assertIsNone(kwargs.get('model'))
+        self.assertIsNone(kwargs.get('thinking_level'))
+
+        cfg = ai_config.resolve(TaskProfile.MONTHLY_EXPENSE_NOTE, is_debug=False)
+        self.assertEqual(cfg.model, 'gemini-3.8-flash')
+        self.assertEqual(cfg.thinking_level, 'HIGH')
 
     @mock.patch('expenses.ai.runner.gateway.generate_structured')
     @mock.patch('expenses.ai.runner.ai_available', return_value=True)
@@ -3683,24 +3689,25 @@ class RuleOverrideAndConflictTests(ExpenseTestCase):
     def test_second_different_txn_override_marks_conflicted_and_blocks_blind_autocat(self):
         from .categories import _user_examples, categorise_expense, categorise_expenses_with_ai, learn_category_detailed
 
-        # Use AMAZON (present in BrandKnowledge!) to verify conflict circuit-breaks BOTH BrandKnowledge & AI
-        txn1 = self.add('1500', 'Amazon', datetime.date(2026, 12, 1), 'Shopping', category_source='KEYWORD')
+        # Use STARBUCKS (single-purpose BrandKnowledge entry, not a multi-category marketplace)
+        # to verify conflict circuit-breaks BOTH BrandKnowledge & AI.
+        txn1 = self.add('1500', 'Starbucks', datetime.date(2026, 12, 1), 'Eating Out', category_source='KEYWORD')
         r1 = learn_category_detailed(txn1, self.cats['Groceries'], self.user, apply_to_similar=False)
         self.assertEqual(r1.rule_status, 'learned')
 
-        txn2 = self.add('2200', 'Amazon', datetime.date(2026, 12, 2), 'Groceries', category_source='RULE')
+        txn2 = self.add('2200', 'Starbucks', datetime.date(2026, 12, 2), 'Groceries', category_source='RULE')
         r2 = learn_category_detailed(txn2, self.cats['Kids'], self.user, apply_to_similar=False)
         self.assertEqual(r2.rule_status, 'conflicted')
         self.assertEqual(r2.conflict_categories, ['Groceries', 'Kids'])
 
-        rule = MerchantRule.objects.get(group=self.group, merchant_key='AMAZON')
+        rule = MerchantRule.objects.get(group=self.group, merchant_key='STARBUCKS')
         self.assertTrue(rule.is_conflicted)
         self.assertEqual(rule.conflict_categories, ['Groceries', 'Kids'])
 
-        # Future txn3 must NOT fall through to BrandKnowledge (Shopping) or auto-assign Kids
+        # Future txn3 must NOT fall through to BrandKnowledge (Eating Out) or auto-assign Kids
         txn3 = Expense.objects.create(
             group=self.group, amount=Decimal('890.00'), direction='DEBIT',
-            txn_date=datetime.date(2026, 12, 5), merchant='Amazon', merchant_key='AMAZON',
+            txn_date=datetime.date(2026, 12, 5), merchant='Starbucks', merchant_key='STARBUCKS',
         )
         categorise_expense(txn3, self.cats)
         self.assertIsNone(txn3.category)
@@ -3713,7 +3720,7 @@ class RuleOverrideAndConflictTests(ExpenseTestCase):
         # AI batch categorizer must SKIP conflicted txn3 and not call AI or overwrite it
         with (
             mock.patch('expenses.categories.ai.ai_available', return_value=True),
-            mock.patch('expenses.categories.ai.categorise', return_value={txn3.pk: ('Shopping', 0.99)}) as mocked_ai,
+            mock.patch('expenses.categories.ai.categorise', return_value={txn3.pk: ('Eating Out', 0.99)}) as mocked_ai,
         ):
             updated = categorise_expenses_with_ai(self.group, [txn3])
         self.assertEqual(updated, 0)
@@ -3724,15 +3731,15 @@ class RuleOverrideAndConflictTests(ExpenseTestCase):
 
         # Conflicted merchant excluded from few-shot examples
         examples = _user_examples(self.group)
-        self.assertFalse(any(m.upper() == 'AMAZON' for m, _ in examples))
+        self.assertFalse(any(m.upper() == 'STARBUCKS' for m, _ in examples))
 
         # Explicit apply_to_similar=True resets conflict state
-        r3 = learn_category_detailed(txn3, self.cats['Shopping'], self.user, apply_to_similar=True)
+        r3 = learn_category_detailed(txn3, self.cats['Eating Out'], self.user, apply_to_similar=True)
         self.assertEqual(r3.rule_status, 'learned')
         rule.refresh_from_db()
         self.assertFalse(rule.is_conflicted)
         self.assertEqual(rule.conflict_categories, [])
-        self.assertEqual(rule.category, self.cats['Shopping'])
+        self.assertEqual(rule.category, self.cats['Eating Out'])
         txn3.refresh_from_db()
         self.assertEqual(txn3.review_reason, '')
 
@@ -3740,7 +3747,7 @@ class RuleOverrideAndConflictTests(ExpenseTestCase):
         from .categories import categorise_expense, learn_category_detailed
 
         debit = self.add('1200', 'Amazon', datetime.date(2026, 12, 1), None, category_source='NONE')
-        learn_category_detailed(debit, self.cats['Shopping'], self.user, apply_to_similar=False)
+        learn_category_detailed(debit, self.cats['Shopping'], self.user, apply_to_similar=True)
 
         # Incoming CREDIT refund for Amazon must get Refunds, NOT Shopping
         refund = Expense(

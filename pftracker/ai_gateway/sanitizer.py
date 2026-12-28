@@ -20,37 +20,40 @@ PAN_PATTERN = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]{1}\b")
 # Indian Aadhaar: 12 digits, often in 4-4-4 format
 AADHAAR_PATTERN = re.compile(r"\b(?:\d{4}\s\d{4}\s\d{4}|\d{4}-\d{4}-\d{4})\b")
 
-# Indian Mobile Phone: +91 or leading 6-9, followed by 9 digits
-PHONE_PATTERN = re.compile(r"(?:\+91[\-\s]?)?[6789]\d{9}\b")
+# Indian Mobile Phone: +91 or leading 6-9, followed by 9 digits (avoid redacting mid-number UTR/refs)
+PHONE_PATTERN = re.compile(r"(?<![\d+])(?:\+91[\-\s]?)?[6789]\d{9}\b")
 
-# Bank Account Numbers: 9-18 digits preceded by common account keywords
+# Bank Account Numbers: 9-18 digits preceded by common account keywords (O(N) possessive; ignores decimals like 150000000.00)
 ACCOUNT_PATTERN = re.compile(
-    r"(?i)\b(?:a/c|acct?|account|account\s*no\.?|a/c\s*no\.?)\s*(?:is|:)?\s*(\d{9,18})\b"
+    r"(?i)\b(?:a/c|acct?|account)(?:[ \t]++no\.?)?(?:[ \t]++is|[ \t]*+:)?[ \t]*+(\d{9,18}+)(?!\.\d)(?!\d)"
 )
 
-# OTP / Passwords / PINs: 4 to 8 digits preceded by OTP keywords
+# OTP / Passwords / PINs: 4 to 8 digits preceded by OTP keywords (O(N) possessive)
 OTP_PATTERN = re.compile(
-    r"(?i)\b(?:otp|one\s*time\s*password|pin|auth\s*code|verification\s*code|secret\s*code)\s*(?:is|:)?\s*(\d{4,8})\b"
+    r"(?i)\b(?:otp|one[ \t]++time[ \t]++password|pin|(?:auth|verification|secret)[ \t]++code)"
+    r"(?:[ \t]++is|[ \t]*+:)?[ \t]*+(\d{4,8}+)(?!\.\d)(?!\d)"
 )
 
-# Email Addresses
-EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# Email Addresses (strictly linear O(N): negative lookbehind prevents restarts after dots)
+EMAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]++@(?:[A-Za-z0-9-]++\.)++[A-Za-z]{2,}\b"
+)
 
 # Secrets & API Keys
 GEMINI_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z\-_]{30,40}")
-BEARER_TOKEN_PATTERN = re.compile(r"(?i)bearer\s+[A-Za-z0-9_\-\.]{15,}")
+BEARER_TOKEN_PATTERN = re.compile(r"(?i)bearer\s++[A-Za-z0-9_\-\.]{15,}")
 GENERIC_API_KEY_PATTERN = re.compile(r"(?i)\b(?:sk-[A-Za-z0-9_-]{20,}|shakti-[A-Za-z0-9_-]{10,})\b")
 SECRET_KV_PATTERN = re.compile(
-    r'(?i)(["\']?(?:password|token|api_key|client_secret|secret|authorization)["\']?\s*[:=]\s*["\'])([^"\']{4,})(["\'])'
+    r'(?i)(["\']?(?:password|token|api_key|client_secret|secret|authorization)["\']?\s*+[:=]\s*+["\'])([^"\']{4,})(["\'])'
 )
 
-# Prompt Injection Markers
+# Prompt Injection Markers (strictly linear O(N) possessive whitespace quantifiers)
 INJECTION_PATTERNS = [
-    re.compile(r"(?i)\b(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:all\s+)?prior\s+instructions)\b"),
-    re.compile(r"(?i)\b(?:system\s*prompt|system\s*instruction|reveal\s+(?:your\s+)?prompt)\b"),
-    re.compile(r"(?i)\b(?:you\s+are\s+now\s+in\s+developer\s+mode|dan\s+mode|jailbreak|unrestricted\s+mode)\b"),
-    re.compile(r"(?i)\b(?:act\s+as\s+an\s+unfiltered|bypass\s+safety\s+filters?)\b"),
-    re.compile(r"(?i)<\s*/?\s*(?:system|user_payload|untrusted_data|instructions)\b"),
+    re.compile(r"(?i)\b(?:ignore\s++(?:all\s++)?previous\s++instructions|disregard\s++(?:all\s++)?prior\s++instructions)\b"),
+    re.compile(r"(?i)\b(?:system\s*+prompt|system\s*+instruction|reveal\s++(?:your\s++)?prompt)\b"),
+    re.compile(r"(?i)\b(?:you\s++are\s++now\s++in\s++developer\s++mode|dan\s++mode|jailbreak|unrestricted\s++mode)\b"),
+    re.compile(r"(?i)\b(?:act\s++as\s++an\s++unfiltered|bypass\s++safety\s++filters?)\b"),
+    re.compile(r"(?i)<\s*+(?:/\s*+)?(?:system|user_payload|untrusted_data|instructions)\b"),
 ]
 
 

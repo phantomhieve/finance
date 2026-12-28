@@ -222,6 +222,7 @@ def ai_detect_anomalies_for_expenses(
             'merchant': e.merchant or e.merchant_raw or 'Unknown merchant',
             'raw': e.merchant_raw,
             'category': e.category.name if e.category else 'Uncategorised',
+            'category_source': e.category_source or 'NONE',
             'date': e.txn_date.isoformat(),
             'time': e.txn_time.isoformat() if e.txn_time else None,
             'channel': e.channel,
@@ -229,10 +230,47 @@ def ai_detect_anomalies_for_expenses(
             'rule_signals': rule_hints,
         })
 
-    context = {
+    # Compute compact 180-day per-category medians strictly for categories present in this batch
+    # (naturally respecting any hide_investments filtering applied by the caller).
+    category_medians: dict[str, float] = {}
+    cat_ids = {e.category_id for e in expense_list if e.category_id is not None}
+    if cat_ids:
+        batch_pks = {e.pk for e in expense_list if e.pk is not None}
+        max_date = max(e.txn_date for e in expense_list)
+        since_date = max_date - datetime.timedelta(days=LOOKBACK_DAYS)
+        hist_rows = (
+            Expense.objects.filter(
+                group=target_group,
+                is_deleted=False,
+                direction='DEBIT',
+                currency='INR',
+                category_id__in=cat_ids,
+                txn_date__gte=since_date,
+                txn_date__lte=max_date,
+            )
+            .exclude(category_source='MATCH')
+            .values_list('pk', 'category__name', 'amount')
+        )
+        prior_by_cat: dict[str, list[float]] = {}
+        all_by_cat: dict[str, list[float]] = {}
+        for pk, cat_name, amt in hist_rows:
+            if cat_name and amt and amt > 0:
+                val = float(amt)
+                all_by_cat.setdefault(cat_name, []).append(val)
+                if pk not in batch_pks:
+                    prior_by_cat.setdefault(cat_name, []).append(val)
+        for cat_name, all_vals in all_by_cat.items():
+            prior_vals = prior_by_cat.get(cat_name, [])
+            sample = prior_vals if len(prior_vals) >= MIN_HISTORY else all_vals
+            if len(sample) >= MIN_HISTORY:
+                category_medians[cat_name] = round(statistics.median(sample), 2)
+
+    context: dict[str, Any] = {
         'group': getattr(target_group, 'name', 'Household'),
         'audit_date': datetime.date.today().isoformat(),
     }
+    if category_medians:
+        context['category_medians'] = category_medians
 
     try:
         ai_results = ai.detect_anomalies(items, context)

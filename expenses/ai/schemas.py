@@ -66,7 +66,6 @@ class AnomalyItem(BaseModel):
     id: int
     is_suspicious: bool = False
     reasons: list[str] = []
-    severity: str = "LOW"
 
 
 class AnomalyBatchResult(BaseModel):

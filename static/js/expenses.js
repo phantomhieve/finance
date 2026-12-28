@@ -63,6 +63,13 @@ var Expenses = (function () {
     var changed = !current || String(current.category) !== category;
     toggle('expRememberRow', !!(merchant && category && changed), 'flex');
     setText('expRememberName', merchant || 'this merchant');
+    var row = $('expRememberRow');
+    var hint = row ? row.querySelector('span.block') : null;
+    if (hint) {
+      hint.textContent = (current && current.is_multi_category_platform)
+        ? 'Unchecked updates this order only — future orders keep their default.'
+        : 'Future transactions learn from your edit automatically.';
+    }
     if (!changed && $('expRemember')) $('expRemember').checked = false;
   }
 
@@ -664,7 +671,11 @@ var Expenses = (function () {
     );
     setText(
       'quickCatRememberPrefix',
-      opts.triageMode ? 'Remember this choice for' : 'Also re-file past transactions for'
+      opts.triageMode
+        ? 'Remember this choice for'
+        : (item.is_multi_category_platform
+          ? 'Set as default for future & past orders at'
+          : 'Also re-file past transactions for')
     );
     setText('quickCatMerchantLbl', item.merchant || 'this merchant');
     var rem = $('quickCatRemember');
@@ -783,6 +794,12 @@ var Expenses = (function () {
         level: 'warning',
       };
     }
+    if (res.rule_status === 'txn_only') {
+      return {
+        msg: baseMsg + ' (this order only — future orders keep default)',
+        level: false,
+      };
+    }
     var msg = baseMsg;
     if (res.learned_count > 0) {
       msg += ' (+' + res.learned_count + ' similar updated)';
@@ -839,16 +856,17 @@ var Expenses = (function () {
           clearTriage: !res.review_reason,
           stillNeedsReview: !!res.needs_review,
         });
+        var hasMerchantFilter = new URLSearchParams(window.location.search).has('merchant');
         if (res.category) {
           var fb = formatRuleFeedback('Moved ' + (res.merchant || 'expense') + ' → ' + res.category.name, res);
           showToast(fb.msg, fb.level);
-          if (res.learned_count > 0 || kindChanged) {
-            setTimeout(function () { window.location.reload(); }, 800);
+          if (res.learned_count > 0 || kindChanged || hasMerchantFilter) {
+            setTimeout(function () { window.location.reload(); }, 700);
           }
         } else {
           showToast('Cleared category on ' + (res.merchant || 'expense'), false);
-          if (kindChanged) {
-            setTimeout(function () { window.location.reload(); }, 800);
+          if (kindChanged || hasMerchantFilter) {
+            setTimeout(function () { window.location.reload(); }, 700);
           }
         }
       })
@@ -911,7 +929,8 @@ var Expenses = (function () {
             : ('Marked ' + (res.merchant || 'payment') + ' as Expense'));
         var fb = formatRuleFeedback(base, res);
         showToast(fb.msg, fb.level);
-        if (res.spend_changed || res.learned_count > 0) {
+        var hasMerchantFilter = new URLSearchParams(window.location.search).has('merchant');
+        if (res.spend_changed || res.learned_count > 0 || hasMerchantFilter) {
           setTimeout(function () { window.location.reload(); }, 700);
         }
       })

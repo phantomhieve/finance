@@ -875,21 +875,27 @@ def classify_upi_payee(
 
 # Multi-purpose retail/commerce keys where wide-amount or cadence-only subscription inference must NEVER apply.
 NON_SUBSCRIPTION_RETAIL_KEYS: frozenset[str] = frozenset({
-    'AMAZON', 'AMAZONPAY', 'FLIPKART', 'MYNTRA', 'AJIO', 'NYKAA', 'MEESHO',
-    'TATACLIQ', 'CROMA', 'RELIANCEDIGITAL', 'IKEA', 'FIRSTCRY',
-    'SWIGGY', 'SWIGGYINSTAMART', 'INSTAMART', 'ZOMATO',
-    'BLINKIT', 'GROFERS', 'ZEPTO', 'BIGBASKET', 'BBNOW', 'DMART', 'AVENUESUPERMART', 'JIOMART',
-    'UBER', 'OLACABS', 'ANITECHNOLOGIES', 'RAPIDO', 'NAMMAYATRI',
-    'MAKEMYTRIP', 'GOIBIBO', 'CLEARTRIP', 'IRCTC', 'INDIGO', 'AIRINDIA', 'AIRBNB', 'OYO', 'REDBUS',
+    'AMAZON', 'AMAZONPAY', 'AMAZONFRESH', 'AMZN', 'ASSPL', 'CLOUDTAIL', 'APPARIO', 'CLICKTECH', 'COCOBLU',
+    'FLIPKART', 'FLIPKARTMINUTES', 'FKRT', 'EKART',
+    'MYNTRA', 'AJIO', 'NYKAA', 'FSNECOMMERCE', 'MEESHO', 'FASHNEAR',
+    'TATACLIQ', 'CROMA', 'RELIANCEDIGITAL', 'IKEA', 'FIRSTCRY', 'BRAINBEES',
+    'SWIGGY', 'BUNDL', 'SWIGGYINSTAMART', 'INSTAMART', 'SCOOTSY', 'ZOMATO',
+    'BLINKIT', 'BLINKCOMMERCE', 'BLINKCOMMERCELI', 'GROFERS',
+    'ZEPTO', 'ZEPTONOW', 'KIRANAKART', 'GEDDITCONVENIENCE',
+    'BIGBASKET', 'BBNOW', 'BBDAILY', 'SUPERMARKETGROCERY', 'INNOVATIVERETAIL',
+    'DMART', 'DMARTREADY', 'AVENUESUPERMART', 'JIOMART', 'COUNTRYDELIGHT', 'LICIOUS',
+    'UBER', 'OLACABS', 'ANITECHNOLOGIES', 'RAPIDO', 'ROPPEN', 'NAMMAYATRI',
+    'MAKEMYTRIP', 'GOIBIBO', 'CLEARTRIP', 'IRCTC', 'INDIGO', 'INTERGLOBE', 'AIRINDIA', 'AIRBNB', 'OYO', 'REDBUS',
     'BOOKMYSHOW', 'PVR', 'INOX', 'DISTRICT',
     'GOOGLE', 'GOOGLESTORE', 'GOOGLEINDIA', 'GOOGLEPAY',
     'APPLE', 'APPLESTORE', 'APPLEINDIA', 'APPLERETAIL',
 })
 
-# Fold variant brand tokens onto a single canonical (display_name, merchant_key) so plan upgrades
-# (e.g. Google AI Pro -> Google AI Ultra, Gemini Pro -> Gemini Ultra, ChatGPT Plus -> OpenAI)
-# share one stable merchant_key, one MerchantRule, and one subscription row.
+# Fold variant brand tokens & legal-entity aliases onto a single canonical (display_name, merchant_key)
+# so plan upgrades, quick-commerce/e-commerce legal entities, and payment-gateway descriptors share one
+# stable merchant_key for filtering, analytics, and rule learning.
 _CANONICAL_BRAND_ALIAS: dict[str, tuple[str, str]] = {
+    # AI / SaaS / Subscriptions
     'GOOGLEGEMINI': ('Google Gemini', 'GOOGLEGEMINI'),
     'GEMINIADVANCED': ('Google Gemini', 'GOOGLEGEMINI'),
     'GEMINIPRO': ('Google Gemini', 'GOOGLEGEMINI'),
@@ -906,7 +912,90 @@ _CANONICAL_BRAND_ALIAS: dict[str, tuple[str, str]] = {
     'GITHUBCOPILOT': ('GitHub', 'GITHUB'),
     'OFFICE365': ('Microsoft 365', 'MICROSOFT365'),
     'APPLECOMBILL': ('Apple', 'APPLECOM'),
+    'AMAZONPRIMEVIDEO': ('Amazon Prime', 'AMAZONPRIME'),
+    'AMZNPRIME': ('Amazon Prime', 'AMAZONPRIME'),
+    'AMAZONWEBSERVICES': ('AWS', 'AWS'),
+    'AWSEMEA': ('AWS', 'AWS'),
+    'AWSINDIA': ('AWS', 'AWS'),
+    'AWSCLOUD': ('AWS', 'AWS'),
+    'CUREFIT': ('cult.fit', 'CULTFIT'),
+    # Quick-commerce & Groceries
+    'BLINKCOMMERCE': ('Blinkit', 'BLINKIT'),
+    'BLINKCOMMERCELI': ('Blinkit', 'BLINKIT'),
+    'BLINKITCOMMERCE': ('Blinkit', 'BLINKIT'),
+    'GROFERS': ('Blinkit', 'BLINKIT'),
+    'GROFERSINDIA': ('Blinkit', 'BLINKIT'),
+    'HANDSONTRADES': ('Blinkit', 'BLINKIT'),
+    'ZEPTONOW': ('Zepto', 'ZEPTO'),
+    'ZEPTOCAFE': ('Zepto', 'ZEPTO'),
+    'ZEPTOMARKETPLACE': ('Zepto', 'ZEPTO'),
+    'KIRANAKART': ('Zepto', 'ZEPTO'),
+    'GEDDITCONVENIENCE': ('Zepto', 'ZEPTO'),
+    'INSTAMART': ('Swiggy Instamart', 'SWIGGYINSTAMART'),
+    'SCOOTSY': ('Swiggy Instamart', 'SWIGGYINSTAMART'),
+    'BBNOW': ('BigBasket', 'BIGBASKET'),
+    'BBDAILY': ('BigBasket', 'BIGBASKET'),
+    'SUPERMARKETGROCERY': ('BigBasket', 'BIGBASKET'),
+    'INNOVATIVERETAIL': ('BigBasket', 'BIGBASKET'),
+    'DMARTREADY': ('DMart', 'DMART'),
+    'AVENUESUPERMART': ('DMart', 'DMART'),
+    'AMZNFRESH': ('Amazon Fresh', 'AMAZONFRESH'),
+    'DELIGHTFULGOURMET': ('Licious', 'LICIOUS'),
+    # E-commerce & Marketplaces
+    'FASHNEAR': ('Meesho', 'MEESHO'),
+    'FASHNEARTECH': ('Meesho', 'MEESHO'),
+    'AMAZONPAY': ('Amazon', 'AMAZON'),
+    'AMAZONIN': ('Amazon', 'AMAZON'),
+    'AMAZONINDIA': ('Amazon', 'AMAZON'),
+    'AMAZONSELLER': ('Amazon', 'AMAZON'),
+    'AMAZONRETAIL': ('Amazon', 'AMAZON'),
+    'AMAZONBUSINESS': ('Amazon', 'AMAZON'),
+    'AMZN': ('Amazon', 'AMAZON'),
+    'AMZNMKTP': ('Amazon', 'AMAZON'),
+    'AMZNMKTPL': ('Amazon', 'AMAZON'),
+    'AMZNPAY': ('Amazon', 'AMAZON'),
+    'ASSPL': ('Amazon', 'AMAZON'),
+    'CLOUDTAIL': ('Amazon', 'AMAZON'),
+    'APPARIO': ('Amazon', 'AMAZON'),
+    'CLICKTECH': ('Amazon', 'AMAZON'),
+    'COCOBLU': ('Amazon', 'AMAZON'),
+    'RKWORLDINFOCOM': ('Amazon', 'AMAZON'),
+    'FKRT': ('Flipkart', 'FLIPKART'),
+    'EKART': ('Flipkart', 'FLIPKART'),
+    'EKARTLOGISTICS': ('Flipkart', 'FLIPKART'),
+    'FSNECOMMERCE': ('Nykaa', 'NYKAA'),
+    'FSNRETAIL': ('Nykaa', 'NYKAA'),
+    'BRAINBEES': ('FirstCry', 'FIRSTCRY'),
+    # Food / Mobility / Entertainment / Fuel sibling aliases
+    'BUNDL': ('Swiggy', 'SWIGGY'),
+    'ANITECHNOLOGIES': ('Ola', 'OLACABS'),
+    'ROPPEN': ('Rapido', 'RAPIDO'),
+    'INTERGLOBE': ('IndiGo', 'INDIGO'),
+    'URBANCLAP': ('Urban Company', 'URBANCOMPANY'),
+    'INOX': ('PVR INOX', 'PVR'),
+    'IOCL': ('Indian Oil', 'INDIANOIL'),
+    'BPCL': ('Bharat Petroleum', 'BHARATPETROLEUM'),
 }
+
+_TRUNCATED_LEGAL_TAIL_TOKENS: frozenset[str] = frozenset({
+    'priva', 'privat', 'priv', 'limi', 'limit', 'limite',
+})
+_TRUNCATED_PVT_LTD_TAIL_TOKENS: frozenset[str] = frozenset({
+    'li', 'lt', 'l', 'lim', 'limi', 'limit', 'limite',
+})
+_PVT_PREFIX_TOKENS: frozenset[str] = frozenset({'private', 'pvt'})
+
+
+def _strip_truncated_legal_suffix(text: str) -> str:
+    """Strip bank-truncated trailing corporate suffixes (e.g. 'PRIVATE LI', 'PRIVA', 'LIMI', 'PV') in O(N)."""
+    parts = text.split()
+    if len(parts) >= 3 and parts[-2].lower() in _PVT_PREFIX_TOKENS and parts[-1].lower() in _TRUNCATED_PVT_LTD_TAIL_TOKENS:
+        parts = parts[:-2]
+    elif len(parts) >= 2 and parts[-1].lower() in _TRUNCATED_LEGAL_TAIL_TOKENS:
+        parts = parts[:-1]
+    elif len(parts) >= 3 and len(text) >= 20 and parts[-1].lower() == 'pv':
+        parts = parts[:-1]
+    return ' '.join(parts)
 
 _DUP_BRAND_PREFIX_RE = re.compile(
     r'\b(google|apple|amazon|openai|claude|microsoft)\s+\1\b',
@@ -973,6 +1062,7 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     raw_key = re.sub(r'[^A-Z0-9]', '', s.upper())[:60]
     s = re.sub(r'\b\d{3,}\b', ' ', s)
     s = re.sub(r'[*#/|_]+', ' ', s)
+    s = _strip_truncated_legal_suffix(re.sub(r'\s+', ' ', s).strip(' .,-'))
     cleaned = re.sub(r'\s+', ' ', _MERCHANT_NOISE.sub(' ', s)).strip(' .,-')
     cleaned = re.sub(r'^(?:from|to|by|at)\s+', '', cleaned, flags=re.I)
     cleaned = _DUP_BRAND_PREFIX_RE.sub(r'\1', cleaned)
@@ -1016,10 +1106,32 @@ def normalize_merchant(raw: str | None) -> tuple[str, str]:
     return display[:120], key
 
 
+def canonical_merchant_key(raw_key: str | None) -> str:
+    """Fold an arbitrary merchant key or query parameter to its canonical uppercase merchant_key."""
+    s = (raw_key or '').strip()
+    if not s:
+        return ''
+    key = re.sub(r'[^A-Z0-9]', '', s.upper())[:60]
+    if not key:
+        return ''
+    if key in _CANONICAL_BRAND_ALIAS:
+        return _CANONICAL_BRAND_ALIAS[key][1]
+    _, norm_key = normalize_merchant(s)
+    if norm_key in _CANONICAL_BRAND_ALIAS:
+        return _CANONICAL_BRAND_ALIAS[norm_key][1]
+    from .knowledge import lookup_brand
+    if norm_key and lookup_brand(norm_key) is not None:
+        return norm_key
+    return key
+
+
 _SHORT_TOKEN = 4
-# Longer brand tokens that are prefixes of common English/retail words (e.g. Canvas, Slacks)
-# must match as whole words only, never raw substrings.
-_WHOLE_WORD_TOKENS: frozenset[str] = frozenset({'CANVA', 'SLACK'})
+# Brand tokens that are prefixes of common English/retail words or short acronyms
+# must match as whole words only, never raw substrings (e.g. AMZN never hits AMZADQURESHI).
+_WHOLE_WORD_TOKENS: frozenset[str] = frozenset({
+    'CANVA', 'SLACK', 'AMZN', 'ASSPL', 'AWS', 'FKRT', 'BUNDL', 'EKART',
+    'LICIOUS', 'DMART', 'CROMA',
+})
 
 
 def _words(text: str) -> set[str]:
@@ -1476,9 +1588,15 @@ _MARKETPLACE_SENDERS: list[tuple[str, str]] = [
     ('zomato', 'Zomato'),
     ('myntra', 'Myntra'),
     ('meesho', 'Meesho'),
+    ('fashnear', 'Meesho'),
     ('bigbasket', 'BigBasket'),
     ('blinkit', 'Blinkit'),
+    ('grofers', 'Blinkit'),
     ('zepto', 'Zepto'),
+    ('kiranakart', 'Zepto'),
+    ('dmart', 'DMart'),
+    ('jiomart', 'JioMart'),
+    ('firstcry', 'FirstCry'),
     ('makemytrip', 'MakeMyTrip'),
     ('goibibo', 'Goibibo'),
     ('cleartrip', 'Cleartrip'),

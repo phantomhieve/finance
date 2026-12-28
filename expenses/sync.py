@@ -103,7 +103,15 @@ def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(
     elif kind == 'TXN':
         parsed = parse_transaction(sender, subject, body, received_at)
         if parsed and not parsed.merchant:
-            parsed = _ai_parsed(subject, body, received_date) or parsed
+            # Merge AI-extracted merchant/last4 into the regex-parsed txn without losing
+            # deterministic institution, txn_time, reference, channel, or EMI metadata.
+            ai_hit = _ai_parsed(subject, body, received_date)
+            if ai_hit and ai_hit.merchant:
+                parsed.merchant = ai_hit.merchant
+                parsed.merchant_raw = ai_hit.merchant_raw or parsed.merchant_raw
+                parsed.merchant_key = ai_hit.merchant_key or parsed.merchant_key
+                if not parsed.last4 and ai_hit.last4:
+                    parsed.last4 = ai_hit.last4
         if not parsed:
             # Fall back to AI extraction if deterministic rules missed custom alert formatting
             parsed = _ai_parsed(subject, body, received_date)
