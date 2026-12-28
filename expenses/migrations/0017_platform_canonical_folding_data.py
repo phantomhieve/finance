@@ -107,6 +107,13 @@ _CC_VPA_RE = re.compile(
     r'(?:(?:^|[\s*xX·\-])(?:excc@|amexcc|amex\.|aebc|club@axisb|cred\.club@|cheq@)|amexcc@)',
     re.I,
 )
+# Strictly linear O(N) refund/cashback/reversal/chargeback/credit-note cue detector.
+_REFUND_CREDIT_RE = re.compile(
+    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|cash[\s\-]?back|charge[\s\-]?back'
+    r'|credit[\s\-]?note|(?:order|item|product|purchase)\s+return)\b',
+    re.I,
+)
+_NON_SPEND_CATEGORIES = frozenset({'Credit Card Payment', 'Transfers', 'Investments', 'Refunds'})
 
 # alias_key -> (canonical_display, canonical_key, default_category_name)
 ALIAS_TO_CANONICAL = {
@@ -254,6 +261,7 @@ def _match_canonical_platform(merchant_key, merchant='', merchant_raw=''):
 
 def fold_canonical_platforms_forward(apps, schema_editor):
     BrandKnowledge = apps.get_model('expenses', 'BrandKnowledge')
+    KeywordKnowledge = apps.get_model('expenses', 'KeywordKnowledge')
     MerchantRule = apps.get_model('expenses', 'MerchantRule')
     ExpenseCategory = apps.get_model('expenses', 'ExpenseCategory')
     Expense = apps.get_model('expenses', 'Expense')
@@ -593,6 +601,59 @@ def fold_canonical_platforms_forward(apps, schema_editor):
 
         if pair_updates:
             Expense.objects.bulk_update(list(pair_updates.values()), pair_fields)
+
+    # 7. Repair non-USER BANK_ACCOUNT CREDIT rows currently stuck on Refunds that have no
+    # refund_of link, no refund/cashback/reversal/chargeback/credit-note cue, and no known
+    # SPEND brand/keyword (e.g. HUF / household-member / P2P / NEFT / IMPS deposits such as
+    # Atul Kumar Khetan ₹60,000 on HDFC ••0824) -> Transfers so they never net against spend.
+    spend_brand_keys = set(
+        BrandKnowledge.objects.exclude(category_name__in=_NON_SPEND_CATEGORIES)
+        .values_list('merchant_key', flat=True)
+    )
+    spend_brand_keys |= {
+        k for k, (_, _, cat_name) in ALIAS_TO_CANONICAL.items()
+        if cat_name not in _NON_SPEND_CATEGORIES
+    }
+    spend_keywords = set(
+        KeywordKnowledge.objects.exclude(category_name__in=_NON_SPEND_CATEGORIES)
+        .values_list('keyword', flat=True)
+    )
+    bank_credit_updates = []
+    bank_credit_fields = [
+        'category_id', 'category_source', 'category_confidence', 'review_reason',
+    ]
+    for exp in Expense.objects.filter(
+        is_deleted=False,
+        direction='CREDIT',
+        payment_source__kind='BANK_ACCOUNT',
+        category__name='Refunds',
+        refund_of__isnull=True,
+    ).exclude(category_source='USER').select_related('category'):
+        combined = f'{exp.merchant or ""} {exp.merchant_raw or ""} {exp.email_subject or ""} {exp.notes or ""}'
+        if _REFUND_CREDIT_RE.search(combined):
+            continue
+        mkey_u = _NON_ALNUM_RE.sub('', (exp.merchant_key or '').upper())[:60]
+        if mkey_u and mkey_u in spend_brand_keys:
+            continue
+        matched_plat = _match_canonical_platform(exp.merchant_key, exp.merchant, exp.merchant_raw)
+        if matched_plat and matched_plat[2] not in _NON_SPEND_CATEGORIES:
+            continue
+        text_words = set(_WORD_RE.findall(f'{exp.merchant or ""} {exp.merchant_raw or ""}'.upper()))
+        if any(
+            (kw in text_words or mkey_u == kw) if len(kw) <= 4 else (kw in mkey_u or kw in text_words)
+            for kw in spend_keywords
+        ):
+            continue
+        xfer_info = group_cats.get(exp.group_id, {}).get('Transfers')
+        if not xfer_info:
+            continue
+        exp.category_id = xfer_info[0]
+        exp.category_source = 'KEYWORD'
+        exp.category_confidence = 0.7
+        exp.review_reason = ''
+        bank_credit_updates.append(exp)
+    if bank_credit_updates:
+        Expense.objects.bulk_update(bank_credit_updates, bank_credit_fields)
 
     try:
         from expenses.knowledge import invalidate_caches

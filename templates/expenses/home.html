@@ -560,8 +560,8 @@
                   </label>
 
                   {# Category Avatar #}
-                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category %}{{ e.category.hue }}{% elif e.direction == 'CREDIT' %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
-                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.direction == 'CREDIT' %}replay{% else %}{{ e.icon }}{% endif %}</span>
+                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category %}{{ e.category.hue }}{% elif e.is_credit_refund %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
+                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.is_credit_refund %}replay{% elif e.direction == 'CREDIT' %}swap_horiz{% else %}{{ e.icon }}{% endif %}</span>
                   </span>
 
                   {# Transaction Title & Inline Category / Source Meta #}
@@ -574,7 +574,7 @@
                       <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                         <span class="material-symbols-outlined text-xs">replay</span>Refunded
                       </span>
-                      {% elif e.direction == 'CREDIT' and e.category.kind != 'TRANSFER' and e.category.name != 'Credit Card Payment' %}
+                      {% elif e.is_credit_refund %}
                       <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                         <span class="material-symbols-outlined text-xs">replay</span>Refund
                       </span>
@@ -627,10 +627,12 @@
 
                       {% if e.is_refunded and e.refund_date %}
                         <span class="text-emerald-400 font-semibold tabular-nums">Refunded {{ e.refund_date|date:"d M" }}</span>
-                      {% elif e.category.name == 'Credit Card Payment' or e.category.kind == 'TRANSFER' %}
+                      {% elif e.category and e.category.name == 'Credit Card Payment' or e.category and e.category.kind == 'TRANSFER' %}
                         <span class="text-secondary font-semibold" data-exp-dir-label>{% if e.direction == 'CREDIT' %}Credited{% else %}Sent{% endif %}</span>
-                      {% elif e.direction == 'CREDIT' %}
+                      {% elif e.is_credit_refund %}
                         <span class="text-emerald-400 font-semibold" data-exp-dir-label>Credit</span>
+                      {% elif e.direction == 'CREDIT' %}
+                        <span class="text-secondary font-semibold" data-exp-dir-label>Credited</span>
                       {% endif %}
 
                       {% if not day.date %}
@@ -663,7 +665,7 @@
                         <span class="text-sm font-bold text-base-content block">{{ e.net_amount|inr }}</span>
                       {% elif e.category and e.category.kind == 'TRANSFER' or e.category and e.category.name == 'Credit Card Payment' %}
                         <span class="opacity-55">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
-                      {% elif e.direction == 'CREDIT' %}
+                      {% elif e.is_credit_refund %}
                         <span class="text-emerald-400 font-bold">-{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
                       {% elif not e.is_spend %}
                         <span class="opacity-55">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>

@@ -107,7 +107,7 @@ var Expenses = (function () {
       toggle('expFlagBox', current.flagged, 'flex');
       toggle('expTriageBox', !!current.is_upi_ambiguous, 'flex');
 
-      if (current.is_refunded || current.direction === 'CREDIT') {
+      if (current.is_refunded || current.is_credit_refund) {
         if (current.is_refunded) {
           setText('expRefundDetail', 'Refunded on ' + (current.refund_date || 'card') + ' · ₹' + current.refunded_amount + ' refunded (Net: ₹' + current.net_amount + ')');
         } else {

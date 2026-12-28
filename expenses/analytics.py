@@ -47,6 +47,7 @@ def credit_refunds_q() -> Q:
         & Q(paired_expense__isnull=True)
         & ~Q(category__kind='TRANSFER')
         & ~Q(category__name__in=('Credit Card Payment', 'Transfers'))
+        & ~Q(payment_source__kind='BANK_ACCOUNT', category__isnull=True, refund_of__isnull=True)
         & ~Q(payment_source__kind='CREDIT_CARD', merchant__in=_CARD_ISSUER_MERCHANTS)
         & ~Q(payment_source__kind='CREDIT_CARD', merchant_raw__icontains='credit card payment')
         & ~Q(payment_source__kind='CREDIT_CARD', email_subject__icontains='payment received')
@@ -383,6 +384,11 @@ def merchant_period_breakdown(
             and e.paired_expense_id is None
             and e.refund_of_id is None
             and not (cat and (cat.kind == 'TRANSFER' or cat.name in ('Credit Card Payment', 'Transfers')))
+            and not (
+                e.payment_source
+                and e.payment_source.kind == 'BANK_ACCOUNT'
+                and cat is None
+            )
             and not (
                 e.payment_source
                 and e.payment_source.kind == 'CREDIT_CARD'

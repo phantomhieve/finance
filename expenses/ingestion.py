@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 from decimal import Decimal
+import re
 from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
@@ -28,9 +29,13 @@ CC_CASHBACK_MIN_CAP = Decimal('50.00')
 CC_CASHBACK_RATIO = Decimal('0.05')
 CC_FEE_MAX = Decimal('25.00')
 
-_REFUND_KW_RE = (
-    'refund', 'reversal', 'reversed', 'chargeback', 'cashback', 'return', 'reward',
+# Strictly linear O(N) refund/cashback/reward cue matcher (excludes "investment returns").
+_REFUND_KW_RE = re.compile(
+    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|charge[\s\-]?back|cash[\s\-]?back'
+    r'|credit[\s\-]?note|reward(?:s)?|(?:order|item|product|purchase)\s+return)\b',
+    re.I,
 )
+_NON_RETAIL_CATEGORIES = frozenset({'Credit Card Payment', 'Transfers', 'Investments'})
 
 
 def cc_cashback_cap(credit_amount: Decimal) -> Decimal:
@@ -52,12 +57,12 @@ def is_card_refund_credit(credit: Expense) -> bool:
             return True
         if is_card and not is_explicit_cc:
             return True
-    combined = f'{credit.merchant} {credit.merchant_raw} {credit.email_subject} {credit.notes}'.lower()
-    if any(kw in combined for kw in _REFUND_KW_RE) and not is_explicit_cc:
+    combined = f'{credit.merchant} {credit.merchant_raw} {credit.email_subject} {credit.notes}'
+    if _REFUND_KW_RE.search(combined) and not is_explicit_cc:
         return True
     if not is_explicit_cc:
         bcat = brand_category(credit.merchant_key, f'{credit.merchant} {credit.merchant_raw}')
-        if bcat and bcat not in ('Credit Card Payment', 'Transfers'):
+        if bcat and bcat not in _NON_RETAIL_CATEGORIES:
             return True
     return False
 
@@ -67,7 +72,7 @@ def _is_known_retail_merchant(expense: Expense) -> bool:
     if is_cc_bill_payment(expense.merchant_raw, expense.merchant, expense.merchant_key, expense.email_subject):
         return False
     bcat = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
-    return bool(bcat and bcat not in ('Credit Card Payment', 'Transfers'))
+    return bool(bcat and bcat not in _NON_RETAIL_CATEGORIES)
 
 
 def resolve_payment_source(

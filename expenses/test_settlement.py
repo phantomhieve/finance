@@ -6,11 +6,12 @@ from decimal import Decimal
 from unittest import mock
 
 from django.test import SimpleTestCase, TestCase
+from django.urls import reverse
 
 from tracker.models import AccountGroup, User
 
-from .analytics import FIXED_CATEGORIES, credit_refunds_q, month_summary
-from .categories import categories_by_name
+from .analytics import FIXED_CATEGORIES, all_refunds_q, credit_refunds_q, month_summary
+from .categories import categories_by_name, categorise_expense
 from .ingestion import SETTLE_WINDOW_DAYS, build_expense, settle_internal_movements
 from .models import (
     CardStatement,
@@ -756,8 +757,8 @@ class SettlementOverhaulTests(TestCase):
         self.assertNotIn(paired_credit.pk, refund_pks)
         self.assertIn(real_refund.pk, refund_pks)
 
-    def test_gmail_ingested_bank_to_bank_self_transfer_settles_despite_default_refunds_category(self):
-        """build_expense defaults bank CREDITs to Refunds (KEYWORD); settle_internal_movements must still pair them."""
+    def test_gmail_ingested_bank_to_bank_self_transfer_settles_cleanly(self):
+        """build_expense files non-refund bank transfer CREDITs as Transfers; settle_internal_movements still pairs them."""
         debit_parsed = ParsedTransaction(
             amount=Decimal('50000.00'),
             direction='DEBIT',
@@ -790,8 +791,8 @@ class SettlementOverhaulTests(TestCase):
             self.group, credit_parsed, source='EMAIL', message_id='gm-xfer-in',
             subject='ICICI Bank Transaction Alert', dedupe_key='gm:gm-xfer-in', cats=self.cats,
         )
-        # Confirm build_expense assigned default Refunds (INCOME / KEYWORD) on the bank credit
-        self.assertEqual(in_exp.category.name, 'Refunds')
+        # Confirm build_expense assigned Transfers (TRANSFER / KEYWORD) on the bank transfer credit
+        self.assertEqual(in_exp.category.name, 'Transfers')
         self.assertEqual(in_exp.category_source, 'KEYWORD')
 
         settled = settle_internal_movements(self.group, datetime.date(2026, 12, 20))
@@ -1087,3 +1088,204 @@ class SettlementOverhaulTests(TestCase):
 
         self.assertEqual(m_spend.category.name, 'Shopping')
         self.assertIsNone(bank_credit.paired_expense_id)
+
+    def test_huf_and_household_member_bank_credit_files_as_transfers_not_refund_and_renders_muted(self):
+        """Exact Dec 28 prod bug: ₹60,000 Atul Kumar Khetan credit on HDFC ••0824 must be Transfers, not -₹60,000 Refund."""
+        self.user.first_name = 'Atul'
+        self.user.last_name = 'Khetan'
+        self.user.save(update_fields=['first_name', 'last_name'])
+
+        huf_bank = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='HDFC Bank', last4='0824', owner=self.user,
+        )
+        # Baseline genuine monthly spend of ₹80,000
+        Expense.objects.create(
+            group=self.group,
+            amount=Decimal('80000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 15),
+            merchant='BigBasket',
+            merchant_key='BIGBASKET',
+            category=self.cats['Groceries'],
+            category_source='KEYWORD',
+            payment_source=self.card,
+            source='EMAIL',
+        )
+        # Incoming ₹60,000 deposit from Atul Kumar Khetan into HUF HDFC ••0824 (no debit leg exists)
+        huf_parsed = ParsedTransaction(
+            amount=Decimal('60000.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28),
+            merchant='Atul Kumar Khetan',
+            merchant_raw='ATUL KUMAR KHETAN',
+            merchant_key='ATULKUMARKHETAN',
+            instrument='BANK_ACCOUNT',
+            channel='OTHER',
+            institution='HDFC Bank',
+            last4='0824',
+        )
+        huf_credit, created = build_expense(
+            self.group, huf_parsed, source='EMAIL', message_id='gm-huf-60k',
+            subject='❗ New Deposit Alert: Check your A/c balance now!',
+            dedupe_key='gm:gm-huf-60k', cats=self.cats,
+        )
+        self.assertTrue(created)
+        self.assertEqual(huf_credit.category.name, 'Transfers')
+        self.assertEqual(huf_credit.category.kind, 'TRANSFER')
+        self.assertEqual(huf_credit.category_source, 'KEYWORD')
+        self.assertFalse(huf_credit.is_credit_refund)
+
+        # Explicit HUF label, generic NEFT/IMPS/P2P UPI bank credits, and investment returns -> Transfers
+        for merchant, raw, key, chan, subj in (
+            ('Atul Khetan HUF', 'ATUL KHETAN HUF', 'ATULKHETANHUF', 'IMPS', 'NEFT Deposit Alert'),
+            ('Rahul Sharma', 'UPI/P2P/RAHUL SHARMA', 'RAHULSHARMA', 'UPI', 'UPI Credit Alert'),
+            ('Priya Verma', 'IMPS CR PRIYA VERMA', 'PRIYAVERMA', 'IMPS', 'IMPS Credit Alert'),
+            ('Grip Broking', 'Grip Broking Private Limited', 'GRIPBROKING', 'OTHER',
+             "Congratulations! Your returns for investment in Navi Finserv Ltd May'27 are here"),
+        ):
+            c = Expense(
+                group=self.group,
+                amount=Decimal('5000.00'),
+                direction='CREDIT',
+                txn_date=datetime.date(2026, 12, 21),
+                merchant=merchant,
+                merchant_raw=raw,
+                merchant_key=key,
+                channel=chan,
+                payment_source=huf_bank,
+                email_subject=subj,
+                source='EMAIL',
+            )
+            categorise_expense(c, self.cats)
+            self.assertEqual(c.category.name, 'Transfers', merchant)
+            self.assertEqual(c.category_source, 'KEYWORD', merchant)
+
+        # Genuine bank refund (Amazon Pay Refund Voucher) STILL classifies as Refunds and nets spend
+        amz_refund_parsed = ParsedTransaction(
+            amount=Decimal('375.00'),
+            direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 11),
+            merchant='Unknown merchant',
+            merchant_raw='',
+            merchant_key='',
+            instrument='BANK_ACCOUNT',
+            channel='OTHER',
+            institution='Amazon Pay',
+            last4='',
+        )
+        amz_refund, _ = build_expense(
+            self.group, amz_refund_parsed, source='EMAIL', message_id='gm-amz-ref-375',
+            subject='Amazon has added a Refund Voucher to Your Account',
+            dedupe_key='gm:gm-amz-ref-375', cats=self.cats,
+        )
+        self.assertEqual(amz_refund.category.name, 'Refunds')
+        self.assertTrue(amz_refund.is_credit_refund)
+
+        # Genuine bank refund from known SPEND brand (even without "refund" in subject) STILL gets Refunds
+        for brand_name, brand_key in (
+            ('Meesho', 'MEESHO'),
+            ('Flipkart', 'FLIPKART'),
+            ('Swiggy', 'SWIGGY'),
+            ('Zomato', 'ZOMATO'),
+            ('Blinkit', 'BLINKIT'),
+            ('MakeMyTrip', 'MAKEMYTRIP'),
+        ):
+            brand_cr = Expense(
+                group=self.group,
+                amount=Decimal('450.00'),
+                direction='CREDIT',
+                txn_date=datetime.date(2026, 12, 18),
+                merchant=brand_name,
+                merchant_raw=brand_name,
+                merchant_key=brand_key,
+                payment_source=huf_bank,
+                email_subject='HDFC Bank Deposit Alert',
+                source='EMAIL',
+            )
+            categorise_expense(brand_cr, self.cats)
+            self.assertEqual(brand_cr.category.name, 'Refunds', brand_name)
+
+        # Explicit refund / cashback / reversal / chargeback / credit-note keywords -> Refunds
+        for kw_subj in (
+            'UPI Reversal credited to account',
+            'Cashback credited to HDFC A/c',
+            'Chargeback settled for txn',
+            'Credit Note processed for order',
+        ):
+            kw_cr = Expense(
+                group=self.group,
+                amount=Decimal('150.00'),
+                direction='CREDIT',
+                txn_date=datetime.date(2026, 12, 19),
+                merchant='Local Store',
+                merchant_raw='LOCAL STORE',
+                merchant_key='LOCALSTORE',
+                payment_source=huf_bank,
+                email_subject=kw_subj,
+                source='EMAIL',
+            )
+            categorise_expense(kw_cr, self.cats)
+            self.assertEqual(kw_cr.category.name, 'Refunds', kw_subj)
+
+        # refund_of-linked bank credit (even with unknown merchant & no keywords) -> Refunds
+        prior_debit = Expense.objects.create(
+            group=self.group, amount=Decimal('900.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), merchant='Local Boutique',
+            merchant_key='LOCALBOUTIQUE', category=self.cats['Shopping'],
+            payment_source=huf_bank, source='EMAIL',
+        )
+        linked_cr = Expense(
+            group=self.group, amount=Decimal('900.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 12), merchant='Local Boutique',
+            merchant_key='LOCALBOUTIQUE', payment_source=huf_bank,
+            email_subject='New Deposit Alert', refund_of=prior_debit,
+        )
+        categorise_expense(linked_cr, self.cats)
+        self.assertEqual(linked_cr.category.name, 'Refunds')
+
+        # Uncategorised BANK_ACCOUNT credit (category=None, refund_of=None) is excluded from credit_refunds_q
+        uncat_bank_cr = Expense.objects.create(
+            group=self.group, amount=Decimal('10000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 22), merchant='Self Deposit',
+            merchant_key='SELFDEPOSIT', payment_source=huf_bank,
+            category=None, category_source='NONE',
+        )
+        self.assertFalse(uncat_bank_cr.is_credit_refund)
+
+        # Monthly net spend = ₹80,000 + ₹900 - ₹375 = ₹80,525 (₹60,000 HUF credit & ₹10,000 uncat do NOT subtract!)
+        summary = month_summary(self.group, 2026, 12)
+        self.assertEqual(summary['total'], Decimal('80525.00'))
+        self.assertEqual(summary['refunded_total'], Decimal('375.00'))
+        self.assertEqual(summary['refund_count'], 1)
+
+        refund_pks = set(Expense.objects.filter(group=self.group).filter(credit_refunds_q()).values_list('pk', flat=True))
+        self.assertNotIn(huf_credit.pk, refund_pks)
+        self.assertNotIn(uncat_bank_cr.pk, refund_pks)
+        self.assertIn(amz_refund.pk, refund_pks)
+
+        all_ref_pks = set(Expense.objects.filter(group=self.group).filter(all_refunds_q()).values_list('pk', flat=True))
+        self.assertNotIn(huf_credit.pk, all_ref_pks)
+        self.assertIn(amz_refund.pk, all_ref_pks)
+
+        # Render home.html: HUF ₹60,000 renders muted ₹60,000 + Credited (NO green -₹60,000, NO Refund badge!)
+        self.client.force_login(self.user)
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2026, 12, 28)):
+            resp = self.client.get(reverse('expenses_home') + '?m=2026-12')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertNotContains(resp, '-₹60,000')
+        self.assertContains(resp, '₹60,000')
+        self.assertContains(resp, '-₹375')
+        # Isolate the Atul Kumar Khetan row HTML and verify Credited + Transfers + no Refund badge
+        row_marker = f'data-exp-id="{huf_credit.pk}"'
+        row_start = html.index(row_marker)
+        row_end = html.index('data-exp-id=', row_start + len(row_marker))
+        huf_row_html = html[row_start:row_end]
+        self.assertIn('Atul Kumar Khetan', huf_row_html)
+        self.assertIn('Transfers', huf_row_html)
+        self.assertIn('Credited', huf_row_html)
+        self.assertNotIn('>Refund<', huf_row_html)
+        self.assertNotIn('replay</span>Refund', huf_row_html)
+        self.assertNotIn('-₹60,000', huf_row_html)
+        self.assertFalse(resp.context['payload'][str(huf_credit.pk)]['is_credit_refund'])
+        self.assertTrue(resp.context['payload'][str(amz_refund.pk)]['is_credit_refund'])

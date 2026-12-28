@@ -119,7 +119,51 @@ _CC_BILL_CREDIT_KEYWORDS = (
     'credit card bill', 'credit card payment', 'card payment',
     'bill payment', 'payment received', 'auto-debit', 'autopay', 'vpa club@axisb',
 )
-_REFUND_CREDIT_KEYWORDS = ('refund', 'reversal', 'cashback', 'return', 'reversed')
+_REFUND_CREDIT_KEYWORDS = (
+    'refund', 'reversal', 'cashback', 'chargeback', 'reversed', 'credit note', 'credit-note',
+)
+# Strictly linear O(N) cue detector for genuine refunds/reversals/cashback (avoids false hits on "investment returns").
+_REFUND_CREDIT_RE = re.compile(
+    r'\b(?:refund(?:s|ed|ing)?|revers(?:al|als|ed)|cash[\s\-]?back|charge[\s\-]?back'
+    r'|credit[\s\-]?note|(?:order|item|product|purchase)\s+return)\b',
+    re.I,
+)
+_HUF_MARKER_RE = re.compile(r'\bhuf\b', re.I)
+_ALPHA_WORD_RE = re.compile(r'[a-z]+')
+
+
+def _has_refund_credit_cue(
+    merchant: str = '',
+    merchant_raw: str = '',
+    email_subject: str = '',
+    notes: str = '',
+) -> bool:
+    """Return True when a credit carries an explicit refund, cashback, reversal, chargeback, or credit-note cue."""
+    combined = f'{merchant or ""} {merchant_raw or ""} {email_subject or ""} {notes or ""}'
+    return bool(_REFUND_CREDIT_RE.search(combined))
+
+
+def _is_household_member_or_huf_credit(expense: Expense) -> bool:
+    """Return True when a non-card CREDIT sender matches an HUF or a household member's full name."""
+    raw = f'{expense.merchant or ""} {expense.merchant_raw or ""}'.strip()
+    if not raw:
+        return False
+    if _HUF_MARKER_RE.search(raw):
+        return True
+    if not expense.group_id:
+        return False
+    sender_words = set(_ALPHA_WORD_RE.findall(raw.lower()))
+    if not sender_words:
+        return False
+    for first_name, last_name in expense.group.members.values_list('first_name', 'last_name'):
+        f_tokens = [w for w in _ALPHA_WORD_RE.findall((first_name or '').lower()) if len(w) >= 3]
+        l_tokens = [w for w in _ALPHA_WORD_RE.findall((last_name or '').lower()) if len(w) >= 3]
+        if f_tokens and l_tokens:
+            if all(tok in sender_words for tok in f_tokens) and all(tok in sender_words for tok in l_tokens):
+                return True
+        elif len(f_tokens) >= 2 and all(tok in sender_words for tok in f_tokens):
+            return True
+    return False
 
 # Fallback UPI payee detectors used if parsing.classify_upi_payee / is_cc_bill_payment is unavailable.
 _FALLBACK_CC_BILL_RE = re.compile(
@@ -411,28 +455,40 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
                     expense.review_reason = ''
         return
 
-    # CREDIT direction: never apply a DEBIT spend rule; distinguish refunds vs card bill payments cleanly.
-    combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
-    is_refund_kw = any(kw in combined for kw in _REFUND_CREDIT_KEYWORDS)
-    is_explicit_cc = _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS)
-    brand_hit = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
+    # CREDIT direction: never apply a DEBIT spend rule; distinguish genuine refunds,
+    # credit card bill payments, and bank/HUF/P2P transfers cleanly.
     name: str | None = None
-    if is_refund_kw:
+    if expense.refund_of_id is not None:
         name = 'Refunds'
-    elif is_explicit_cc:
-        name = 'Credit Card Payment'
-        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-            expense.merchant = 'Credit Card Bill Payment'
-    elif brand_hit and brand_hit in cats:
-        # Transfer brands (CRED/Cheq/Zerodha) keep their transfer category;
-        # known retail/spend brands (Amazon, Meesho, Blinkit, Zepto, Flipkart, ...) are Refunds even on cards.
-        name = brand_hit if cats[brand_hit].kind == 'TRANSFER' else 'Refunds'
-    elif expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD':
-        name = 'Credit Card Payment'
-        if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
-            expense.merchant = 'Credit Card Bill Payment'
     else:
-        name = 'Refunds'
+        combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
+        is_refund_kw = _has_refund_credit_cue(
+            expense.merchant, expense.merchant_raw, expense.email_subject, expense.notes,
+        )
+        is_explicit_cc = _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS)
+        is_card = bool(expense.payment_source and expense.payment_source.kind == 'CREDIT_CARD')
+        brand_hit = brand_category(expense.merchant_key, f'{expense.merchant} {expense.merchant_raw}')
+        if is_refund_kw:
+            name = 'Refunds'
+        elif is_explicit_cc:
+            name = 'Credit Card Payment'
+            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+                expense.merchant = 'Credit Card Bill Payment'
+        elif not is_card and _is_household_member_or_huf_credit(expense):
+            name = 'Transfers'
+        elif brand_hit and brand_hit in cats:
+            # Transfer/investment brands (CRED/Cheq/Zerodha/Groww) keep their transfer category;
+            # known retail/spend brands (Amazon, Meesho, Flipkart, Swiggy, Zomato, Blinkit, MakeMyTrip, ...)
+            # are Refunds on both cards and bank accounts.
+            name = brand_hit if cats[brand_hit].kind == 'TRANSFER' else 'Refunds'
+        elif is_card:
+            name = 'Credit Card Payment'
+            if not expense.merchant or expense.merchant in ('Unknown merchant', 'Unknown'):
+                expense.merchant = 'Credit Card Bill Payment'
+        else:
+            # Bank account / HUF / P2P / NEFT / IMPS / RTGS / salary / dividend deposits without a
+            # refund cue, refund_of link, or known retail SPEND brand are Transfers (never Refunds).
+            name = 'Transfers'
 
     if name and name in cats:
         expense.category = cats[name]

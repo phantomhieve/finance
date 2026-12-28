@@ -3782,7 +3782,18 @@ class RuleOverrideAndConflictTests(ExpenseTestCase):
                 merchant_raw=merchant, email_subject=subject, payment_source=bank,
             )
             categorise_expense(credit, self.cats)
-            self.assertEqual(credit.category, self.cats['Refunds'], subject)
+            # Non-refund bank deposits (salary / generic NEFT) must file as Transfers — neither CC Payment nor Refunds
+            self.assertEqual(credit.category, self.cats['Transfers'], subject)
+
+        # Genuine refund cue on a bank credit still resolves to Refunds
+        bank_refund = Expense(
+            group=self.group, amount=Decimal('375.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 5), merchant='Unknown merchant',
+            merchant_raw='', email_subject='Amazon has added a Refund Voucher to Your Account',
+            payment_source=bank,
+        )
+        categorise_expense(bank_refund, self.cats)
+        self.assertEqual(bank_refund.category, self.cats['Refunds'])
 
         # Explicit CRED payment credit still resolves to Credit Card Payment
         cred_credit = Expense(

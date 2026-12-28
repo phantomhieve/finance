@@ -687,3 +687,86 @@ class Migration0017PlatformBackfillTests(TestCase):
         self.assertEqual(credit.category_source, 'MATCH')
         self.assertFalse(MerchantRule.objects.filter(group=self.group, merchant_key='EXCCHDFCBANK').exists())
         self.assertTrue(BrandKnowledge.objects.filter(merchant_key='EXCCHDFCBANK', source='SEED').exists())
+
+    def test_migration_0017_repairs_misfiled_bank_account_credit_refunds_idempotently(self):
+        hdfc_0824 = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='HDFC Bank', last4='0824', is_auto=True,
+        )
+        navi_bank = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='Navi', last4='', is_auto=True,
+        )
+        amz_bank = PaymentSource.objects.create(
+            group=self.group, kind='BANK_ACCOUNT', institution='Amazon Pay', last4='', is_auto=True,
+        )
+
+        # 1. Exact prod bug row: Atul Kumar Khetan ₹60,000 on HDFC ••0824 stuck on Refunds (KEYWORD) -> Transfers
+        huf_credit = Expense.objects.create(
+            group=self.group, amount=Decimal('60000.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 28), source='EMAIL', channel='OTHER',
+            merchant='Atul Kumar Khetan', merchant_raw='ATUL KUMAR KHETAN',
+            merchant_key='ATULKUMARKHETAN', payment_source=hdfc_0824,
+            category=self.cats['Refunds'], category_source='KEYWORD',
+            email_subject='❗ New Deposit Alert: Check your A/c balance now!',
+        )
+        # 2. Investment return misfiled via old 'return' substring: Grip Broking ₹12 -> Transfers
+        grip_kw = Expense.objects.create(
+            group=self.group, amount=Decimal('12.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 21), source='EMAIL', channel='OTHER',
+            merchant='Grip Broking', merchant_raw='Grip Broking Private Limited',
+            merchant_key='GRIPBROKING', payment_source=navi_bank,
+            category=self.cats['Refunds'], category_source='KEYWORD',
+            email_subject="Congratulations! Your returns for investment in Navi Finserv Ltd May'27 are here",
+        )
+        # 3. Genuine Amazon Pay Refund Voucher (explicit 'Refund' in subject) -> MUST stay Refunds
+        amz_voucher = Expense.objects.create(
+            group=self.group, amount=Decimal('375.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 11), source='EMAIL', channel='OTHER',
+            merchant='Unknown merchant', merchant_raw='', merchant_key='',
+            payment_source=amz_bank, category=self.cats['Refunds'], category_source='KEYWORD',
+            email_subject='Amazon has added a Refund Voucher to Your Account',
+        )
+        # 4. Known SPEND brand bank credit (Meesho without refund word in subject) -> MUST stay Refunds
+        meesho_bank = Expense.objects.create(
+            group=self.group, amount=Decimal('499.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 14), source='EMAIL', channel='IMPS',
+            merchant='Meesho', merchant_raw='MEESHO TECHNOLOGIES', merchant_key='MEESHO',
+            payment_source=hdfc_0824, category=self.cats['Refunds'], category_source='KEYWORD',
+            email_subject='HDFC Bank Deposit Alert',
+        )
+        # 5. Linked refund_of bank credit (even with unknown merchant & no keywords) -> MUST stay Refunds
+        orig_debit = Expense.objects.create(
+            group=self.group, amount=Decimal('850.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 10), source='EMAIL',
+            merchant='Local Tailors', merchant_key='LOCALTAILORS',
+            payment_source=hdfc_0824, category=self.cats['Shopping'], category_source='USER',
+        )
+        linked_refund = Expense.objects.create(
+            group=self.group, amount=Decimal('850.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 12, 12), source='EMAIL',
+            merchant='Local Tailors', merchant_key='LOCALTAILORS',
+            payment_source=hdfc_0824, category=self.cats['Refunds'], category_source='KEYWORD',
+            email_subject='New Deposit Alert', refund_of=orig_debit,
+        )
+        # 6. USER-marked Refunds on bank credit -> MUST be preserved untouched
+        user_marked = Expense.objects.create(
+            group=self.group, amount=Decimal('11.00'), direction='CREDIT',
+            txn_date=datetime.date(2026, 11, 20), source='EMAIL',
+            merchant='Grip Broking', merchant_raw='Grip Broking Private Limited',
+            merchant_key='GRIPBROKING', payment_source=navi_bank,
+            category=self.cats['Refunds'], category_source='USER',
+            email_subject="Congratulations! Your returns for investment in Navi Finserv Ltd May'27 are here",
+        )
+
+        # Run twice to guarantee strict idempotency
+        self.mod.fold_canonical_platforms_forward(django_apps, None)
+        self.mod.fold_canonical_platforms_forward(django_apps, None)
+
+        for obj in (huf_credit, grip_kw, amz_voucher, meesho_bank, linked_refund, user_marked):
+            obj.refresh_from_db()
+
+        self.assertEqual((huf_credit.category.name, huf_credit.category_source), ('Transfers', 'KEYWORD'))
+        self.assertEqual((grip_kw.category.name, grip_kw.category_source), ('Transfers', 'KEYWORD'))
+        self.assertEqual((amz_voucher.category.name, amz_voucher.category_source), ('Refunds', 'KEYWORD'))
+        self.assertEqual((meesho_bank.category.name, meesho_bank.category_source), ('Refunds', 'KEYWORD'))
+        self.assertEqual((linked_refund.category.name, linked_refund.category_source), ('Refunds', 'KEYWORD'))
+        self.assertEqual((user_marked.category.name, user_marked.category_source), ('Refunds', 'USER'))

@@ -145,6 +145,7 @@ def _expense_payload(e, edit_tmpl=None, delete_tmpl=None, review_tmpl=None, tria
         'is_upi_ambiguous': bool(getattr(e, 'is_upi_ambiguous', False)),
         'needs_triage': bool(getattr(e, 'needs_triage', False)),
         'is_refunded': e.is_refunded, 'is_fully_refunded': e.is_fully_refunded,
+        'is_credit_refund': e.is_credit_refund,
         'refunded_amount': str(e.refunded_amount),
         'refund_date': e.refund_date.isoformat() if e.refund_date else '',
         'net_amount': str(e.net_amount),
