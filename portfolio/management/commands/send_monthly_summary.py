@@ -1,8 +1,9 @@
 import datetime
+import logging
 import os
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.template.loader import render_to_string
 from django.utils import timezone as _tz
 
@@ -12,6 +13,8 @@ from portfolio.services import get_portfolio_summary, get_growth_data
 from portfolio.ai import build_prompt_data, call_gemini
 from portfolio.emails import build_monthly_context, send_html_email
 from portfolio.templatetags.indian_format import inr
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -26,8 +29,7 @@ class Command(BaseCommand):
 
         group = AccountGroup.objects.first()
         if not group:
-            self.stdout.write(self.style.ERROR('No household group found.'))
-            return
+            raise CommandError('No household group found.')
 
         target_email = (
             os.environ.get('VAULT_REPORT_EMAIL')
@@ -38,8 +40,7 @@ class Command(BaseCommand):
             primary = group.members.filter(user_type='PRIMARY').first()
             target_email = primary.email if primary and primary.email else ''
         if not target_email and not preview:
-            self.stdout.write(self.style.ERROR('No recipient email configured. Set VAULT_REPORT_EMAIL in .env.'))
-            return
+            raise CommandError('No recipient email configured. Set VAULT_REPORT_EMAIL.')
 
         # 1. Refresh AI insights if the cooldown has passed
         latest = PortfolioInsight.objects.filter(group=group).order_by('-generated_at').first()
@@ -61,7 +62,8 @@ class Command(BaseCommand):
                 )
                 self.stdout.write(self.style.SUCCESS('Successfully generated new AI insights.'))
             except Exception as e:
-                self.stdout.write(self.style.ERROR(f'Failed to generate AI insights: {e}'))
+                logger.exception("Failed to generate monthly summary AI insights")
+                self.stderr.write(self.style.ERROR(f'Failed to generate AI insights: {e}'))
         else:
             self.stdout.write('Using the latest available AI insights.')
 
@@ -92,4 +94,5 @@ class Command(BaseCommand):
             send_html_email(f"Vault monthly review · {_tz.now():%b %Y}", '\n'.join(lines), html, [target_email])
             self.stdout.write(self.style.SUCCESS(f'Successfully sent monthly summary to {target_email}'))
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f'Failed to send email: {e}'))
+            logger.exception("Failed to send monthly summary email")
+            raise CommandError(f'Failed to send email: {e}') from e

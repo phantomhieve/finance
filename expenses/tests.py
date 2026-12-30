@@ -4268,6 +4268,81 @@ class IciciDetectionAndRedosTests(ExpenseTestCase):
             self.assertLess(elapsed_ms, 50.0, f'{name} took {elapsed_ms:.2f}ms')
 
 
+class ExpenseCronCommandTests(ExpenseTestCase):
+    """Ensure scheduled expenses commands propagate failures via CommandError and handle triaged rows cleanly."""
+
+    def test_sync_expenses_raises_on_account_error_after_processing_all(self):
+        from io import StringIO
+        from django.core.management.base import CommandError
+        from .sync import SyncResult
+
+        GmailAccount.objects.create(
+            group=self.group, user=self.user, email='ok@example.com', is_active=True,
+        )
+        GmailAccount.objects.create(
+            group=self.group, user=self.user, email='bad@example.com', is_active=True,
+        )
+
+        def fake_sync(acct, **kwargs):
+            if acct.email == 'bad@example.com':
+                return SyncResult(error='token expired', complete=False)
+            return SyncResult(transactions=2, complete=True)
+
+        out, err = StringIO(), StringIO()
+        with (
+            mock.patch('expenses.management.commands.sync_expenses.sync_account', side_effect=fake_sync),
+            mock.patch('expenses.management.commands.sync_expenses.auto_log_due_subscriptions', return_value=0) as mock_auto,
+        ):
+            with self.assertRaises(CommandError):
+                call_command('sync_expenses', stdout=out, stderr=err)
+        mock_auto.assert_called_once()
+        self.assertIn('ok@example.com: 2 transactions', out.getvalue())
+        self.assertIn('bad@example.com: token expired', err.getvalue())
+
+    def test_ai_categorize_day_reports_triaged_rows_without_false_failure_warning(self):
+        from io import StringIO
+        from django.core.management.base import CommandError
+
+        Expense.objects.create(
+            group=self.group, amount=Decimal('500.00'), direction='DEBIT',
+            txn_date=datetime.date(2026, 12, 20), merchant='UPI · abcd@okaxis',
+            merchant_key='UPIABCD', source='EMAIL', category=None, category_source='NONE',
+            review_reason='UPI_AMBIGUOUS',
+        )
+        out = StringIO()
+        with (
+            mock.patch('expenses.ai.ai_available', return_value=True),
+            mock.patch('expenses.management.commands.ai_categorize_day.categorise_expenses_with_ai') as mock_ai,
+        ):
+            call_command('ai_categorize_day', all_pending=True, stdout=out)
+        mock_ai.assert_not_called()
+        self.assertIn('1 awaiting manual triage', out.getvalue())
+        self.assertNotIn('failed', out.getvalue().lower())
+
+        with mock.patch('expenses.ai.ai_available', return_value=True):
+            with self.assertRaises(CommandError):
+                call_command('ai_categorize_day', '--date', 'bad-date', stdout=StringIO(), stderr=StringIO())
+
+    def test_send_expense_summary_raises_on_email_failure(self):
+        from io import StringIO
+        from django.core.management.base import CommandError
+
+        GmailAccount.objects.create(
+            group=self.group, user=self.user, email='owner@example.com', is_active=True,
+        )
+        self.user.email = 'owner@example.com'
+        self.user.save(update_fields=['email'])
+        with (
+            mock.patch(
+                'expenses.management.commands.send_expense_summary.send_html_email',
+                side_effect=RuntimeError('SMTP error'),
+            ),
+        ):
+            with self.assertRaises(CommandError):
+                call_command('send_expense_summary', month='2026-11', stdout=StringIO(), stderr=StringIO())
+
+
+
 
 
 

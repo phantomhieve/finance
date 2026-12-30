@@ -1,3 +1,4 @@
+import logging
 import os
 
 from django.conf import settings
@@ -9,6 +10,8 @@ from pftracker.utils import fy_start_from_label, fy_start_year
 from tracker.models import AccountGroup
 from portfolio.emails import build_fy_review_context, send_html_email
 from portfolio.templatetags.indian_format import inr
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -29,8 +32,7 @@ class Command(BaseCommand):
 
         group = AccountGroup.objects.first()
         if not group:
-            self.stdout.write(self.style.ERROR('No household group found.'))
-            return
+            raise CommandError('No household group found.')
 
         target_email = (
             os.environ.get('VAULT_REPORT_EMAIL')
@@ -41,8 +43,7 @@ class Command(BaseCommand):
             primary = group.members.filter(user_type='PRIMARY').first()
             target_email = primary.email if primary and primary.email else ''
         if not target_email and not preview:
-            self.stdout.write(self.style.ERROR('No recipient email configured. Set VAULT_REPORT_EMAIL in .env.'))
-            return
+            raise CommandError('No recipient email configured. Set VAULT_REPORT_EMAIL.')
 
         ctx = build_fy_review_context(group, fy_start)
         html = render_to_string('emails/fy_review.html', ctx)
@@ -67,4 +68,5 @@ class Command(BaseCommand):
             send_html_email(f"Vault {ctx['fy']} review · {verdict}", '\n'.join(lines), html, [target_email])
             self.stdout.write(self.style.SUCCESS(f'Sent {ctx["fy"]} review to {target_email}'))
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f'Failed to send email: {e}'))
+            logger.exception("Failed to send FY review email")
+            raise CommandError(f'Failed to send email: {e}') from e

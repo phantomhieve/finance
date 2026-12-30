@@ -1,4 +1,6 @@
-from django.core.management.base import BaseCommand
+import logging
+
+from django.core.management.base import BaseCommand, CommandError
 from django.template.loader import render_to_string
 from django.utils import timezone
 
@@ -9,6 +11,8 @@ from portfolio.emails import send_html_email
 from portfolio.templatetags.indian_format import inr
 from tracker.models import AccountGroup
 
+logger = logging.getLogger(__name__)
+
 
 class Command(BaseCommand):
     help = 'Emails credit card bill reminders 5 days, 1 day and on the due date (and while overdue).'
@@ -17,6 +21,7 @@ class Command(BaseCommand):
         today = timezone.localdate()
         group_ids = CardStatement.objects.filter(is_paid=False, due_date__isnull=False).values_list('group_id', flat=True)
         sent = 0
+        failures = []
         for group in AccountGroup.objects.filter(pk__in=set(group_ids)):
             config = getattr(group, 'config', None)
             if config is not None and not config.feature_expenses:
@@ -34,9 +39,14 @@ class Command(BaseCommand):
                 try:
                     send_html_email(subject, text, render_to_string('emails/expense_reminder.html', ctx), to)
                 except Exception as exc:
-                    self.stdout.write(self.style.ERROR(f'Reminder for statement {statement.pk} failed: {exc}'))
+                    logger.exception('Reminder for statement %s failed', statement.pk)
+                    msg = f'Reminder for statement {statement.pk} failed: {exc}'
+                    self.stderr.write(self.style.ERROR(msg))
+                    failures.append(msg)
                     continue
                 statement.reminder_sent_on = today
                 statement.save(update_fields=['reminder_sent_on'])
                 sent += 1
         self.stdout.write(self.style.SUCCESS(f'Sent {sent} bill reminder(s).'))
+        if failures:
+            raise CommandError(f'Failed to send {len(failures)} bill reminder(s): ' + '; '.join(failures))

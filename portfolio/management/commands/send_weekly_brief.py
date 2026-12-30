@@ -1,9 +1,10 @@
 import json
+import logging
 import os
 
 from pydantic import BaseModel
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.template.loader import render_to_string
 
 from pftracker.ai_gateway import TaskProfile, TaskType, ai_config, gateway
@@ -12,6 +13,7 @@ from portfolio.ai import _load_investor_profile
 from portfolio.emails import apply_floor, build_weekly_context, send_html_email
 from portfolio.templatetags.indian_format import inr
 
+logger = logging.getLogger(__name__)
 DEFAULT_FLOOR = 600000.0
 
 
@@ -37,8 +39,7 @@ class Command(BaseCommand):
 
         group = AccountGroup.objects.first()
         if not group:
-            self.stdout.write(self.style.ERROR('No household group found.'))
-            return
+            raise CommandError('No household group found.')
 
         target_email = (
             os.environ.get('VAULT_REPORT_EMAIL')
@@ -49,8 +50,7 @@ class Command(BaseCommand):
             primary = group.members.filter(user_type='PRIMARY').first()
             target_email = primary.email if primary and primary.email else ''
         if not target_email and not preview:
-            self.stdout.write(self.style.ERROR('No recipient email configured. Set VAULT_REPORT_EMAIL in .env.'))
-            return
+            raise CommandError('No recipient email configured. Set VAULT_REPORT_EMAIL.')
 
         ctx = build_weekly_context(group)
         floor, ai_notes = self._ai_context(group, ctx['notable'])
@@ -75,7 +75,8 @@ class Command(BaseCommand):
             send_html_email(f"Vault weekly brief · {status}", '\n'.join(lines), html, [target_email])
             self.stdout.write(self.style.SUCCESS(f'Successfully sent weekly brief to {target_email}'))
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f'Failed to send email: {e}'))
+            logger.exception("Failed to send weekly brief email")
+            raise CommandError(f'Failed to send email: {e}') from e
 
     def _ai_context(self, group, notable):
         """Safety floor from the investor profile + valuation notes for notable positions."""
@@ -105,5 +106,6 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS('Successfully generated AI context and dynamic floor.'))
             return (parsed.safety_floor_inr or DEFAULT_FLOOR), {i.symbol: i.context for i in parsed.items}
         except Exception as e:
-            self.stdout.write(self.style.ERROR(f'Failed to generate AI context: {e}'))
+            logger.exception("Failed to generate weekly brief AI context")
+            self.stderr.write(self.style.ERROR(f'Failed to generate AI context: {e}'))
             return DEFAULT_FLOOR, {}
