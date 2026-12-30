@@ -1,6 +1,6 @@
 import logging
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from portfolio.services import refresh_commodity_prices, refresh_us_stock_prices
 
@@ -11,11 +11,14 @@ class Command(BaseCommand):
     help = 'Refresh commodity and US stock prices.'
 
     def handle(self, *args, **options):
+        failures = []
         try:
             results = refresh_commodity_prices()
         except Exception as e:
             logger.exception("Commodity price refresh failed")
-            self.stderr.write(self.style.ERROR(f"Commodity price refresh failed: {e}"))
+            msg = f"Commodity price refresh failed: {e}"
+            self.stderr.write(self.style.ERROR(msg))
+            failures.append(msg)
             results = None
 
         if results:
@@ -23,10 +26,10 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.SUCCESS(
                     f"{commodity.title()}: \u20b9{rate:,.2f}/g"
                 ))
-        else:
-            self.stderr.write(self.style.WARNING(
-                "Could not fetch commodity prices."
-            ))
+        elif not failures:
+            msg = "Could not fetch commodity prices."
+            self.stderr.write(self.style.WARNING(msg))
+            failures.append(msg)
 
         try:
             us_results = refresh_us_stock_prices()
@@ -39,4 +42,9 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.NOTICE("No US stock holdings to refresh."))
         except Exception as e:
             logger.exception("US stock price refresh failed")
-            self.stderr.write(self.style.ERROR(f"US stock price refresh failed: {e}"))
+            msg = f"US stock price refresh failed: {e}"
+            self.stderr.write(self.style.ERROR(msg))
+            failures.append(msg)
+
+        if failures:
+            raise CommandError("; ".join(failures))

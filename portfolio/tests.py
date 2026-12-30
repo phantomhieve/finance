@@ -2,6 +2,7 @@ import datetime
 import json
 import time
 from decimal import Decimal
+from io import StringIO
 from unittest import mock
 
 from django.test import TestCase, Client
@@ -2054,6 +2055,92 @@ class PortfolioDAGResilienceAndBabyTests(TestCase):
         session.save()
         resp = self.client.post(f'/portfolio/toggle-baby/invalidmodel/{stock.pk}/')
         self.assertEqual(resp.status_code, 400)
+
+
+class CronCommandExitCodeTests(TestCase):
+    """Ensure scheduled portfolio commands propagate failures via CommandError (non-zero exit)."""
+
+    def test_sync_sheets_raises_command_error_on_permission_error(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        with mock.patch(
+            'portfolio.management.commands.sync_sheets.sync_zerodha_from_sheets',
+            side_effect=PermissionError(13, 'Permission denied', '/run/secrets/vault/google-service-account.json'),
+        ):
+            with self.assertRaises(CommandError):
+                call_command('sync_sheets', stdout=StringIO(), stderr=StringIO())
+
+    def test_sync_sheets_raises_command_error_on_partial_account_error(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        results = [
+            {'account': 'Atul', 'stocks': 5, 'index_mf': 1, 'other_mf': 2},
+            {'account': 'HUF', 'error': 'SpreadsheetNotFound'},
+        ]
+        out, err = StringIO(), StringIO()
+        with mock.patch(
+            'portfolio.management.commands.sync_sheets.sync_zerodha_from_sheets',
+            return_value=results,
+        ):
+            with self.assertRaises(CommandError):
+                call_command('sync_sheets', stdout=out, stderr=err)
+        self.assertIn('Synced Atul', out.getvalue())
+        self.assertIn('HUF', err.getvalue())
+
+    def test_refresh_prices_runs_both_steps_then_raises_on_failure(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        out, err = StringIO(), StringIO()
+        with (
+            mock.patch(
+                'portfolio.management.commands.refresh_prices.refresh_commodity_prices',
+                side_effect=RuntimeError('bullion timeout'),
+            ),
+            mock.patch(
+                'portfolio.management.commands.refresh_prices.refresh_us_stock_prices',
+                return_value={'usd_inr': Decimal('90.00'), 'prices': {'UBER': Decimal('60.00')}},
+            ) as mock_us,
+        ):
+            with self.assertRaises(CommandError):
+                call_command('refresh_prices', stdout=out, stderr=err)
+        mock_us.assert_called_once()
+        self.assertIn('UBER', out.getvalue())
+        self.assertIn('bullion timeout', err.getvalue())
+
+    def test_take_snapshot_raises_command_error_on_invalid_month(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        with self.assertRaises(CommandError):
+            call_command('take_snapshot', '--month', 'not-a-date', stdout=StringIO(), stderr=StringIO())
+
+    def test_report_commands_raise_when_no_group(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        for cmd in ('send_weekly_brief', 'send_monthly_summary', 'send_fy_review'):
+            with self.subTest(cmd=cmd), self.assertRaises(CommandError):
+                call_command(cmd, stdout=StringIO(), stderr=StringIO())
+
+    def test_send_weekly_brief_raises_on_email_failure(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        AccountGroup.objects.create(name='Brief Group')
+        with (
+            mock.patch.dict('os.environ', {'VAULT_REPORT_EMAIL': 'owner@example.com'}),
+            mock.patch('portfolio.management.commands.send_weekly_brief.gateway.is_available', return_value=False),
+            mock.patch(
+                'portfolio.management.commands.send_weekly_brief.send_html_email',
+                side_effect=RuntimeError('SMTP refused'),
+            ),
+        ):
+            with self.assertRaises(CommandError):
+                call_command('send_weekly_brief', stdout=StringIO(), stderr=StringIO())
+
 
 
 

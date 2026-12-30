@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import datetime
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from expenses import ai
 from expenses.categories import categorise_expenses_with_ai
 from expenses.models import Expense
 from tracker.models import AccountGroup
+
+_MANUAL_TRIAGE_REASONS = ('UPI_AMBIGUOUS', 'RULE_CONFLICT')
 
 
 class Command(BaseCommand):
@@ -53,9 +55,8 @@ class Command(BaseCommand):
         if options.get('date'):
             try:
                 target_date = datetime.date.fromisoformat(options['date'])
-            except ValueError:
-                self.stderr.write(self.style.ERROR(f"Invalid date format: {options['date']}. Use YYYY-MM-DD."))
-                return
+            except ValueError as e:
+                raise CommandError(f"Invalid date format: {options['date']}. Use YYYY-MM-DD.") from e
         elif not all_pending:
             days_back = max(0, int(options.get('days_back') or 0))
             since_date = today - datetime.timedelta(days=days_back)
@@ -88,12 +89,21 @@ class Command(BaseCommand):
             qs = qs.filter(txn_date__gte=since_date)
             self.stdout.write(f"[{now_label}] [{group.name}] Scanning uncategorised expenses since {since_date}...")
 
-        qs = qs.order_by('-txn_date', '-id')
+        triaged_count = qs.filter(review_reason__in=_MANUAL_TRIAGE_REASONS).count()
+        qs = qs.exclude(review_reason__in=_MANUAL_TRIAGE_REASONS).order_by('-txn_date', '-id')
         if limit:
             qs = qs[:limit]
         pending = list(qs)
         if not pending:
-            self.stdout.write(self.style.SUCCESS(f"[{now_label}] [{group.name}] No pending transactions to categorise."))
+            if triaged_count:
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        f"[{now_label}] [{group.name}] No AI-eligible pending transactions "
+                        f"({triaged_count} awaiting manual triage)."
+                    )
+                )
+            else:
+                self.stdout.write(self.style.SUCCESS(f"[{now_label}] [{group.name}] No pending transactions to categorise."))
             return
 
         self.stdout.write(f"[{now_label}] [{group.name}] Found {len(pending)} transactions to evaluate with AI.")

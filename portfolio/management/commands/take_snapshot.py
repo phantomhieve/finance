@@ -1,7 +1,8 @@
 import datetime
 import logging
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
+from django.utils import timezone
 
 from portfolio.services import take_monthly_snapshot
 from tracker.models import AccountGroup
@@ -25,12 +26,11 @@ class Command(BaseCommand):
         if options['month']:
             try:
                 month = datetime.datetime.strptime(options['month'], '%Y-%m-%d').date()
-            except ValueError:
-                self.stderr.write(self.style.ERROR(f"Invalid date format: {options['month']}. Use YYYY-MM-DD."))
-                return
+            except ValueError as e:
+                raise CommandError(f"Invalid date format: {options['month']}. Use YYYY-MM-DD.") from e
 
         if month is None:
-            today = datetime.date.today()
+            today = timezone.localdate()
             if today.month == 1:
                 month = datetime.date(today.year - 1, 12, 1)
             else:

@@ -1,6 +1,6 @@
 import logging
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from portfolio.services import sync_zerodha_from_sheets
 
@@ -15,14 +15,14 @@ class Command(BaseCommand):
             results = sync_zerodha_from_sheets()
         except Exception as e:
             logger.exception("Sheets sync failed")
-            self.stderr.write(self.style.ERROR(str(e)))
-            return
+            raise CommandError(f"Sheets sync failed: {e}") from e
 
+        errors = []
         for r in results:
             if 'error' in r:
-                self.stderr.write(self.style.ERROR(
-                    f"Failed: {r['account']} — {r['error']}"
-                ))
+                msg = f"{r['account']} — {r['error']}"
+                errors.append(msg)
+                self.stderr.write(self.style.ERROR(f"Failed: {msg}"))
             else:
                 self.stdout.write(self.style.SUCCESS(
                     f"Synced {r['account']}: "
@@ -36,3 +36,8 @@ class Command(BaseCommand):
                 "No accounts configured with sheet IDs. "
                 "Add sheet_id via Django admin for your Zerodha accounts."
             ))
+
+        if errors:
+            raise CommandError(
+                f"Sheets sync failed for {len(errors)} account(s): " + "; ".join(errors)
+            )
