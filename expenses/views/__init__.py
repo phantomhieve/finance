@@ -78,6 +78,7 @@ from .statements import (
     statements_list,
 )
 from .subscriptions import (
+    expense_unlink_subscription,
     expenses_subscriptions,
     subscription_delete,
     subscription_link,
@@ -128,6 +129,7 @@ __all__ = [
     'expense_set_emi_tenure',
     'expenses_ai_audit',
     'expenses_subscriptions',
+    'expense_unlink_subscription',
     'subscription_save',
     'subscription_log',
     'subscription_link',

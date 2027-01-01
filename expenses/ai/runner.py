@@ -187,12 +187,20 @@ def categorise(
             raw_cat = (r.category or "").strip()
             resolved_cat = raw_cat if raw_cat in allowed else allowed_ci.get(raw_cat.lower())
             confidence = max(0.0, min(1.0, float(r.confidence)))
-            if getattr(r, "needs_review", False):
+            needs_rev = bool(getattr(r, "needs_review", False))
+            if needs_rev:
                 confidence = min(confidence, 0.45)
+            sub_id = getattr(r, "subscription_id", None)
+            is_partial = bool(getattr(r, "is_partial_payment", False))
             if resolved_cat:
+                pred = (
+                    (resolved_cat, confidence, needs_rev, int(sub_id), is_partial)
+                    if sub_id is not None
+                    else (resolved_cat, confidence)
+                )
                 for member_id in rep_id_to_member_ids.get(r.id, [r.id]):
-                    out[member_id] = (resolved_cat, confidence)
-            elif getattr(r, "needs_review", False) or raw_cat.lower() in ("uncategorised", "uncategorized"):
+                    out[member_id] = pred
+            elif needs_rev or raw_cat.lower() in ("uncategorised", "uncategorized"):
                 for member_id in rep_id_to_member_ids.get(r.id, [r.id]):
                     out[member_id] = ("Uncategorised", min(confidence, 0.45))
 

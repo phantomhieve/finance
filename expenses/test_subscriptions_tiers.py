@@ -764,3 +764,378 @@ class SubscriptionTiersTestCase(TestCase):
             pat.search(payload)
             elapsed_ms = (time.perf_counter() - t0) * 1000
             self.assertLess(elapsed_ms, 50.0, f'{label} took {elapsed_ms:.1f}ms')
+
+
+class SubscriptionReconcilePartialAndAITests(TestCase):
+    """Tests for cash-placeholder settlement, partial payments, edit-modal linking, and AI tracking."""
+
+    def setUp(self):
+        patcher = mock.patch('expenses.ai.ai_available', return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.group = AccountGroup.objects.create(name='Subs Partial Household')
+        self.group.config.feature_expenses = True
+        self.group.config.save()
+
+        self.user = User.objects.create_user(
+            username='sub_partial_owner',
+            password='pw-123456',
+            user_type='PRIMARY',
+            group=self.group,
+            email='sub_partial_owner@example.com',
+            first_name='Aarav',
+        )
+        invalidate_caches()
+        self.cats = categories_by_name(self.group)
+
+    def test_online_upi_supersedes_logged_cash_placeholder_with_vpa_prefix(self):
+        """Logging ₹750 cash for Car Cleaning then paying ₹750 via UPI · gar4@ibl replaces cash (zero double-count)."""
+        from .subscriptions import log_manual_subscription_expense, subscription_month_progress
+
+        car_sub = ManualSubscription.objects.create(
+            group=self.group,
+            name='Car Cleaning',
+            amount=Decimal('750.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='ONLINE',
+            match_keyword='VPA gar4@ibl',
+            billing_day=1,
+            start_date=datetime.date(2026, 10, 1),
+            created_by=self.user,
+        )
+        cash_exp, created = log_manual_subscription_expense(car_sub, self.user, 2027, 1)
+        self.assertTrue(created)
+        self.assertEqual(cash_exp.dedupe_key, f'msub:{car_sub.pk}:2027-01')
+
+        # Real UPI debit arrives (even when raw text omits 'VPA' prefix)
+        parsed = parsing.ParsedTransaction(
+            amount=Decimal('750.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 1),
+            merchant='UPI · gar4@ibl',
+            merchant_raw='*********gar4@ibl',
+            merchant_key='GAR4IBL',
+            channel='UPI',
+            instrument='BANK_ACCOUNT',
+        )
+        upi_exp, created = build_expense(
+            self.group, parsed, source='EMAIL', member=self.user,
+            message_id='gar4-jan-2027', dedupe_key='gm:gar4-jan-2027',
+        )
+        self.assertTrue(created)
+        self.assertEqual(upi_exp.manual_subscription_id, car_sub.pk)
+        self.assertEqual(upi_exp.category, self.cats['Househelp'])
+        self.assertEqual(upi_exp.review_reason, '')
+        # Manual cash placeholder was automatically removed — only 1 expense exists!
+        self.assertFalse(Expense.objects.filter(pk=cash_exp.pk).exists())
+        prog = subscription_month_progress(car_sub, 2027, 1)
+        self.assertEqual((prog['status'], prog['paid_total'], prog['remaining']), ('ONLINE', Decimal('750.00'), Decimal('0.00')))
+
+    def test_cash_placeholder_without_keyword_surfaces_replacement_and_edit_modal_link(self):
+        """Even without a saved keyword, pending + triage suggest replacing manual cash with matching UPI."""
+        from .subscriptions import (
+            log_manual_subscription_expense,
+            pending_subscriptions_for_month,
+            suggest_subscriptions_for_expenses,
+        )
+
+        car_sub = ManualSubscription.objects.create(
+            group=self.group,
+            name='Car Cleaning',
+            amount=Decimal('750.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            billing_day=1,
+            start_date=datetime.date(2026, 10, 1),
+            created_by=self.user,
+        )
+        cash_exp, _ = log_manual_subscription_expense(car_sub, self.user, 2027, 1)
+        upi_exp = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('750.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 1),
+            merchant='UPI · gar4@ibl',
+            merchant_raw='VPA *********gar4@ibl',
+            merchant_key='GAR4IBL',
+            channel='UPI',
+            source='EMAIL',
+            review_reason='UPI_AMBIGUOUS',
+        )
+
+        pending = pending_subscriptions_for_month(self.group, 2027, 1)
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(pending[0]['has_online_replacement'])
+        self.assertIn(upi_exp, pending[0]['candidates'])
+
+        suggestions = suggest_subscriptions_for_expenses(self.group, [upi_exp])
+        self.assertIn(upi_exp.pk, suggestions)
+        self.assertTrue(suggestions[upi_exp.pk]['replaces_manual'])
+        self.assertEqual(suggestions[upi_exp.pk]['sub'].pk, car_sub.pk)
+
+        # User edits the UPI expense in the modal to link it to Car Cleaning + learn keyword
+        self.client.force_login(self.user)
+        resp = self.client.post(reverse('expense_edit', args=[upi_exp.pk]), {
+            'amount': '750.00',
+            'direction': 'DEBIT',
+            'txn_date': '2027-01-01',
+            'merchant': 'UPI · gar4@ibl',
+            'category': '',
+            'manual_subscription': str(car_sub.pk),
+            'learn_sub_keyword': '1',
+            'adjust_sub_placeholder': '1',
+        })
+        self.assertEqual(resp.status_code, 302)
+        upi_exp.refresh_from_db()
+        car_sub.refresh_from_db()
+        self.assertEqual(upi_exp.manual_subscription_id, car_sub.pk)
+        self.assertEqual(upi_exp.category, self.cats['Househelp'])
+        self.assertEqual(upi_exp.review_reason, '')
+        self.assertEqual(car_sub.match_keyword, 'gar4@ibl')
+        self.assertFalse(Expense.objects.filter(pk=cash_exp.pk).exists())
+
+    def test_partial_maid_payment_tracking_remaining_log_and_cash_adjustment(self):
+        """Partial ₹500 UPI for ₹3,000 Maid tracks progress, adjusts manual cash, and settles remaining ₹2,500."""
+        from .subscriptions import (
+            link_expense_to_subscription,
+            log_manual_subscription_expense,
+            pending_subscriptions_for_month,
+            subscription_month_progress,
+        )
+
+        maid_sub = ManualSubscription.objects.create(
+            group=self.group,
+            name='Maid',
+            amount=Decimal('3000.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            billing_day=1,
+            start_date=datetime.date(2026, 10, 1),
+            created_by=self.user,
+        )
+        # 1. Partial ₹500 UPI payment linked to Maid
+        partial_upi = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 1),
+            merchant='UPI · ps..@ybl',
+            merchant_raw='VPA *ps..@ybl',
+            merchant_key='PSYBL',
+            category=self.cats['Groceries'],
+            category_source='USER',
+            channel='UPI',
+            source='EMAIL',
+        )
+        self.client.force_login(self.user)
+        resp = self.client.post(reverse('expenses_subscription_link', args=[maid_sub.pk]), {
+            'expense_id': str(partial_upi.pk),
+            'learn_keyword': '1',
+        })
+        self.assertEqual(resp.status_code, 302)
+        partial_upi.refresh_from_db()
+        maid_sub.refresh_from_db()
+        self.assertEqual(partial_upi.manual_subscription_id, maid_sub.pk)
+        self.assertEqual(partial_upi.category, self.cats['Househelp'])
+        self.assertEqual(maid_sub.match_keyword, 'ps..@ybl')
+        # Partial UPI keeps payment_mode as CASH (doesn't clobber a mostly-cash bill)
+        self.assertEqual(maid_sub.payment_mode, 'CASH')
+
+        prog = subscription_month_progress(maid_sub, 2027, 1)
+        self.assertEqual(prog['status'], 'PARTIAL')
+        self.assertEqual(prog['paid_total'], Decimal('500.00'))
+        self.assertEqual(prog['remaining'], Decimal('2500.00'))
+        self.assertEqual(prog['progress_pct'], 16)
+
+        # Still appears in pending_subscriptions_for_month with remaining balance
+        pending = pending_subscriptions_for_month(self.group, 2027, 1)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual((pending[0]['status'], pending[0]['remaining']), ('PARTIAL', Decimal('2500.00')))
+
+        # subscription_summary does NOT misclassify in-progress partial month as a plan downgrade
+        subs_data = subscription_summary(self.group, 2026, today=datetime.date(2027, 1, 5))
+        maid_row = next(s for s in subs_data['manual_subscriptions'] if s.pk == maid_sub.pk)
+        self.assertEqual(maid_row.current_month_status, 'PARTIAL')
+        self.assertEqual(maid_row.current_month_paid, Decimal('500.00'))
+        self.assertEqual(maid_row.current_month_remaining, Decimal('2500.00'))
+        self.assertFalse(maid_row.has_amount_change)
+
+        # 2. Clicking "Log Remaining" settles the exact ₹2,500 balance cleanly (total ₹3,000, status MIXED)
+        resp_bal = self.client.post(reverse('expenses_subscription_log', args=[maid_sub.pk]), {'m': '2027-01'})
+        self.assertEqual(resp_bal.status_code, 302)
+        prog_settled = subscription_month_progress(maid_sub, 2027, 1)
+        self.assertEqual(prog_settled['status'], 'MIXED')
+        self.assertEqual(prog_settled['paid_total'], Decimal('3000.00'))
+        self.assertEqual(prog_settled['remaining'], Decimal('0.00'))
+        self.assertEqual(prog_settled['payment_count'], 2)
+
+        # 3. Unlink works cleanly without deleting the transaction
+        resp_unlink = self.client.post(reverse('expense_unlink_subscription', args=[partial_upi.pk]))
+        self.assertEqual(resp_unlink.status_code, 302)
+        partial_upi.refresh_from_db()
+        self.assertIsNone(partial_upi.manual_subscription_id)
+
+        # 4. In Feb 2027: user logs ₹3,000 manual cash placeholder first, then pays ₹500 partial UPI -> cash adjusts to ₹2,500
+        feb_cash, _ = log_manual_subscription_expense(maid_sub, self.user, 2027, 2)
+        self.assertEqual(feb_cash.amount, Decimal('3000.00'))
+        feb_upi = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 2, 3),
+            merchant='UPI · ps..@ybl',
+            merchant_raw='VPA *ps..@ybl',
+            merchant_key='PSYBL',
+            channel='UPI',
+            source='EMAIL',
+        )
+        link_expense_to_subscription(maid_sub, feb_upi, adjust_placeholder=True)
+        feb_cash.refresh_from_db()
+        self.assertEqual(feb_cash.amount, Decimal('2500.00'))
+        prog_feb = subscription_month_progress(maid_sub, 2027, 2)
+        self.assertEqual((prog_feb['status'], prog_feb['paid_total']), ('MIXED', Decimal('3000.00')))
+
+        # 5. In Mar 2027: custom partial cash payment via POST amount=500, followed by auto-matched ₹2,500 UPI balance
+        resp_custom = self.client.post(reverse('expenses_subscription_log', args=[maid_sub.pk]), {
+            'm': '2027-03',
+            'amount': '500',
+            'txn_date': '2027-03-01',
+            'notes': 'Advance cash',
+        })
+        self.assertEqual(resp_custom.status_code, 302)
+        prog_mar_1 = subscription_month_progress(maid_sub, 2027, 3)
+        self.assertEqual((prog_mar_1['status'], prog_mar_1['paid_total']), ('PARTIAL', Decimal('500.00')))
+
+        mar_upi_parsed = parsing.ParsedTransaction(
+            amount=Decimal('2500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 3, 10),
+            merchant='UPI · ps..@ybl',
+            merchant_raw='VPA *ps..@ybl',
+            merchant_key='PSYBL',
+            channel='UPI',
+            instrument='BANK_ACCOUNT',
+        )
+        mar_upi, _ = build_expense(
+            self.group, mar_upi_parsed, source='EMAIL', member=self.user,
+            message_id='maid-mar-bal', dedupe_key='gm:maid-mar-bal',
+        )
+        self.assertEqual(mar_upi.manual_subscription_id, maid_sub.pk)
+        prog_mar_2 = subscription_month_progress(maid_sub, 2027, 3)
+        self.assertEqual((prog_mar_2['status'], prog_mar_2['paid_total']), ('MIXED', Decimal('3000.00')))
+
+    def test_ai_intelligent_partial_subscription_tracking_and_guardrails(self):
+        """AI links partial UPI with notes to Maid, adjusts cash placeholder, and never hijacks retail or cross-tenant."""
+        from .ai.runner import categorise
+        from .ai.schemas import CategoryBatch, CategoryChoice
+        from .subscriptions import _VPA_PREFIX_RE, log_manual_subscription_expense
+
+        maid_sub = ManualSubscription.objects.create(
+            group=self.group,
+            name='Maid',
+            amount=Decimal('3000.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            billing_day=1,
+            start_date=datetime.date(2026, 10, 1),
+            created_by=self.user,
+        )
+        other_group = AccountGroup.objects.create(name='Other AI Household')
+        foreign_sub = ManualSubscription.objects.create(
+            group=other_group,
+            name='Foreign Maid',
+            amount=Decimal('3000.00'),
+            frequency='MONTHLY',
+            billing_day=1,
+            start_date=datetime.date(2026, 10, 1),
+        )
+
+        # Pre-existing ₹3,000 manual cash placeholder for Jan 2027
+        jan_cash, _ = log_manual_subscription_expense(maid_sub, self.user, 2027, 1)
+
+        # Opaque UPI with user note 'paid 500 partially for maid' should be evaluated by AI (not stuck in UPI_AMBIGUOUS)
+        noted_upi = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 2),
+            merchant='UPI · ps..@ybl',
+            merchant_raw='VPA *ps..@ybl',
+            merchant_key='PSYBL',
+            notes='paid 500 partially for maid',
+            channel='UPI',
+            source='EMAIL',
+        )
+        # Retail Blinkit order + foreign-sub hijack attempt must be ignored by subscription guardrails
+        blinkit_exp = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 2),
+            merchant='Blinkit',
+            merchant_raw='BLINK COMMERCE',
+            merchant_key='BLINKIT',
+            channel='UPI',
+            source='EMAIL',
+        )
+        foreign_attempt = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('500.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 2),
+            merchant='Local Service',
+            merchant_raw='LOCAL SERVICE',
+            merchant_key='LOCALSERVICE',
+            channel='CARD',
+            source='EMAIL',
+        )
+
+        hints = _recurring_hints(self.group, [noted_upi], frozenset({'', 'UNKNOWN'}))
+        self.assertIn(noted_upi.pk, hints)
+        self.assertIn(f'#{maid_sub.pk}', hints[noted_upi.pk])
+
+        fake_batch = CategoryBatch(results=[
+            CategoryChoice(
+                id=noted_upi.pk, category='Househelp', confidence=0.92,
+                needs_review=False, subscription_id=maid_sub.pk, is_partial_payment=True,
+            ),
+            CategoryChoice(
+                id=blinkit_exp.pk, category='Groceries', confidence=0.95,
+                needs_review=False, subscription_id=maid_sub.pk, is_partial_payment=True,
+            ),
+            CategoryChoice(
+                id=foreign_attempt.pk, category='Househelp', confidence=0.90,
+                needs_review=False, subscription_id=foreign_sub.pk, is_partial_payment=True,
+            ),
+        ])
+
+        with (
+            mock.patch('expenses.ai.ai_available', return_value=True),
+            mock.patch('expenses.ai.runner.ai_available', return_value=True),
+            mock.patch('expenses.ai.runner._generate', return_value=fake_batch),
+            mock.patch('expenses.ai.categorise', side_effect=categorise),
+        ):
+            updated = categorise_expenses_with_ai(self.group, [noted_upi, blinkit_exp, foreign_attempt])
+
+        self.assertEqual(updated, 3)
+        noted_upi.refresh_from_db()
+        blinkit_exp.refresh_from_db()
+        foreign_attempt.refresh_from_db()
+        jan_cash.refresh_from_db()
+
+        self.assertEqual(noted_upi.manual_subscription_id, maid_sub.pk)
+        self.assertEqual(noted_upi.category, self.cats['Househelp'])
+        self.assertEqual(jan_cash.amount, Decimal('2500.00'))
+        self.assertIsNone(blinkit_exp.manual_subscription_id)
+        self.assertIsNone(foreign_attempt.manual_subscription_id)
+
+        # Verify _VPA_PREFIX_RE is strictly linear O(N)
+        t0 = time.perf_counter()
+        _VPA_PREFIX_RE.sub('', 'vpa' + ' ' * 10000 + 'user@ybl')
+        self.assertLess((time.perf_counter() - t0) * 1000, 50.0)
+

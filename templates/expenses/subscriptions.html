@@ -197,6 +197,32 @@
           </div>
         </div>
 
+        {% if ms.is_active and ms.current_month_status == 'PARTIAL' %}
+        <div class="flex items-center gap-2.5 pt-1">
+          <div class="exp-bar flex-1" style="--h:275"><span style="width:{{ ms.current_month_progress_pct }}%"></span></div>
+          <span class="text-xs font-semibold tabular-nums text-amber-300 shrink-0">
+            {{ ms.current_month_paid|inr }} / {{ ms.amount|inr }} paid · {{ ms.current_month_remaining|inr }} left
+          </span>
+        </div>
+        {% endif %}
+
+        {% if ms.current_month_linked %}
+        <div class="flex items-center gap-1.5 flex-wrap text-xs">
+          {% for le in ms.current_month_linked %}
+          <span class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-lg bg-base-200/80 border border-[var(--v-hairline)] text-base-content/80 tabular-nums">
+            <span>{{ le.txn_date|date:"j M" }} · {{ le.merchant|truncatechars:18 }} · <strong class="text-base-content">{{ le.net_amount|inr }}</strong>{% if le.source == 'MANUAL' %} (Cash){% endif %}</span>
+            <form method="post" action="{% url 'expense_unlink_subscription' le.pk %}" class="inline-flex">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="inline-flex items-center justify-center w-5 h-5 rounded hover:bg-rose-500/20 hover:text-rose-400 text-base-content/45 cursor-pointer" title="Unlink this payment from {{ ms.name }}" aria-label="Unlink {{ le.merchant }} from {{ ms.name }}">
+                <span class="material-symbols-outlined text-xs">close</span>
+              </button>
+            </form>
+          </span>
+          {% endfor %}
+        </div>
+        {% endif %}
+
         <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--v-hairline-subtle)] flex-wrap">
           <div class="flex items-center gap-1.5 flex-wrap">
             {% if ms.is_active %}
@@ -204,10 +230,29 @@
               <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
                 <span class="material-symbols-outlined text-xs">link</span>{{ today|date:"M" }} paid online
               </span>
+              {% elif ms.current_month_status == 'MIXED' %}
+              <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 tabular-nums">
+                <span class="material-symbols-outlined text-xs">check_circle</span>{{ today|date:"M" }} settled ({{ ms.current_month_payment_count }} payments)
+              </span>
               {% elif ms.current_month_status == 'CASH' %}
               <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
                 <span class="material-symbols-outlined text-xs">check_circle</span>{{ today|date:"M" }} logged
               </span>
+                {% if ms.has_online_replacement and ms.link_candidates %}
+                {% with cand=ms.link_candidates.0 %}
+                <form method="post" action="{% url 'expenses_subscription_link' ms.pk %}">
+                  {% csrf_token %}
+                  <input type="hidden" name="expense_id" value="{{ cand.pk }}">
+                  <input type="hidden" name="learn_keyword" value="1">
+                  <input type="hidden" name="adjust_placeholder" value="1">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer tabular-nums" title="Replace manual cash entry with {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }}">
+                    <span class="material-symbols-outlined text-sm">swap_horiz</span>
+                    <span>Replace w/ {{ cand.merchant|truncatechars:14 }} · {{ cand.amount|inr }}</span>
+                  </button>
+                </form>
+                {% endwith %}
+                {% endif %}
               {% else %}
                 {% if ms.link_candidates %}
                 {% with cand=ms.link_candidates.0 %}
@@ -215,6 +260,7 @@
                   {% csrf_token %}
                   <input type="hidden" name="expense_id" value="{{ cand.pk }}">
                   <input type="hidden" name="learn_keyword" value="1">
+                  <input type="hidden" name="adjust_placeholder" value="1">
                   <input type="hidden" name="next" value="{{ request.get_full_path }}">
                   <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer tabular-nums" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }} and auto-match future months">
                     <span class="material-symbols-outlined text-sm">link</span>
@@ -225,13 +271,21 @@
                 {% endif %}
                 <form method="post" action="{% url 'expenses_subscription_log' ms.pk %}">
                   {% csrf_token %}
+                  <input type="hidden" name="m" value="{{ month_param }}">
                   <input type="hidden" name="next" value="{{ request.get_full_path }}">
-                  <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer">
+                  <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer tabular-nums">
                     <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
-                    <span>Log Cash</span>
+                    <span>{% if ms.current_month_status == 'PARTIAL' %}Log {{ ms.current_month_remaining|inr }} left{% else %}Log Cash{% endif %}</span>
                   </button>
                 </form>
               {% endif %}
+              <button type="button"
+                      onclick="openSubPaymentModal({{ ms.pk }}, '{{ ms.name|escapejs }}', '{{ ms.amount }}', '{{ ms.current_month_paid }}', '{{ ms.current_month_remaining }}', '{{ month_param }}')"
+                      class="v-btn v-btn-ghost !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer text-base-content/75 hover:text-primary"
+                      title="Log partial/custom payment or link an existing UPI/card transaction">
+                <span class="material-symbols-outlined text-sm">tune</span>
+                <span>{% if ms.current_month_status in 'ONLINE,MIXED,CASH' %}Amend / Add{% else %}Partial / Link{% endif %}</span>
+              </button>
             {% else %}
               <span class="text-xs text-base-content/55">Paused — not scheduled this month</span>
             {% endif %}
@@ -490,6 +544,7 @@
 </section>
 
 {% include 'expenses/_manual_sub_modal.html' with msub_next_url=request.get_full_path %}
+{% include 'expenses/_sub_payment_modal.html' %}
 
 <script>
 function switchSubPageTab(tab) {

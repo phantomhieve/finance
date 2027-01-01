@@ -1117,6 +1117,7 @@ def subscription_summary(
     linked_msub_months: dict[tuple[int, int, int], str] = {}
     linked_msub_amounts: dict[int, dict[tuple[int, int], Decimal]] = defaultdict(lambda: defaultdict(lambda: ZERO))
 
+    seen_linked_exp_ids: set[int] = set()
     for e in sub_expenses:
         net = max(ZERO, e.amount - (e.refunded_amount or ZERO))
         if net <= ZERO:
@@ -1125,7 +1126,12 @@ def subscription_summary(
             logged_msub_keys.add(e.dedupe_key)
         key = (e.txn_date.year, e.txn_date.month)
         if e.manual_subscription_id:
-            linked_msub_months[(e.manual_subscription_id, key[0], key[1])] = 'CASH' if e.source == 'MANUAL' else 'ONLINE'
+            seen_linked_exp_ids.add(e.pk)
+            prev_mode = linked_msub_months.get((e.manual_subscription_id, key[0], key[1]))
+            cur_mode = 'CASH' if e.source == 'MANUAL' else 'ONLINE'
+            linked_msub_months[(e.manual_subscription_id, key[0], key[1])] = (
+                cur_mode if prev_mode is None or prev_mode == cur_mode else 'MIXED'
+            )
             linked_msub_amounts[e.manual_subscription_id][key] += net
             svc_name = e.manual_subscription.name
             svc_icon = e.manual_subscription.icon
@@ -1173,8 +1179,9 @@ def subscription_summary(
         manual_qs = manual_qs.exclude(category__name=INVESTMENT_CATEGORY)
     manual_subs = list(manual_qs)
     cur_ym = (today.year, today.month)
-    from .subscriptions import find_link_candidates
+    from .subscriptions import find_link_candidates, subscription_month_progress
 
+    linked_rows_fy: list[Expense] = []
     # Also inspect all live linked DEBIT expenses (even if recategorised) so manual subscriptions never double-count.
     if manual_subs:
         linked_qs = Expense.objects.filter(
@@ -1185,32 +1192,29 @@ def subscription_summary(
             txn_date__lte=end,
         ).filter(
             Q(manual_subscription_id__in=[s.pk for s in manual_subs]) | Q(dedupe_key__startswith='msub:')
-        )
+        ).select_related('category', 'payment_source').order_by('txn_date', 'id')
         if hide_investments:
             linked_qs = linked_qs.exclude(category__name=INVESTMENT_CATEGORY)
-        for m_id, m_dt, m_src, m_dkey, m_amt, m_ref in linked_qs.values_list(
-            'manual_subscription_id', 'txn_date', 'source', 'dedupe_key', 'amount', 'refunded_amount',
-        ):
-            if m_dkey and m_dkey.startswith('msub:'):
-                logged_msub_keys.add(m_dkey)
-            if m_id:
-                ym_k = (m_dt.year, m_dt.month)
-                linked_msub_months.setdefault((m_id, ym_k[0], ym_k[1]), 'CASH' if m_src == 'MANUAL' else 'ONLINE')
-                if ym_k not in linked_msub_amounts[m_id]:
-                    net_m = max(ZERO, (m_amt or ZERO) - (m_ref or ZERO))
-                    if net_m > ZERO:
-                        linked_msub_amounts[m_id][ym_k] = net_m
+        linked_rows_fy = list(linked_qs)
+        for exp in linked_rows_fy:
+            if exp.dedupe_key and exp.dedupe_key.startswith('msub:'):
+                logged_msub_keys.add(exp.dedupe_key)
+            if exp.manual_subscription_id and exp.pk not in seen_linked_exp_ids:
+                seen_linked_exp_ids.add(exp.pk)
+                m_id = exp.manual_subscription_id
+                ym_k = (exp.txn_date.year, exp.txn_date.month)
+                prev_mode = linked_msub_months.get((m_id, ym_k[0], ym_k[1]))
+                cur_mode = 'CASH' if exp.source == 'MANUAL' else 'ONLINE'
+                if prev_mode is None:
+                    linked_msub_months[(m_id, ym_k[0], ym_k[1])] = cur_mode
+                elif prev_mode != cur_mode:
+                    linked_msub_months[(m_id, ym_k[0], ym_k[1])] = 'MIXED'
+                net_m = max(ZERO, exp.net_amount)
+                if net_m > ZERO:
+                    linked_msub_amounts[m_id][ym_k] = linked_msub_amounts[m_id].get(ym_k, ZERO) + net_m
 
-    needs_candidates = any(
-        msub.is_active
-        and not (
-            linked_msub_months.get((msub.pk, today.year, today.month))
-            or f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}' in logged_msub_keys
-        )
-        and msub.due_in_month(today.year, today.month)
-        for msub in manual_subs
-    )
-    if needs_candidates:
+    cur_month_debits: list[Expense] = []
+    if any(msub.is_active and msub.due_in_month(today.year, today.month) for msub in manual_subs):
         cur_month_debits = list(
             Expense.objects.filter(
                 group=group,
@@ -1222,34 +1226,72 @@ def subscription_summary(
             )
             .exclude(source='MANUAL')
             .select_related('category', 'payment_source')
+            .order_by('-txn_date', '-id')
         )
         if hide_investments:
             cur_month_debits = [e for e in cur_month_debits if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
-    else:
-        cur_month_debits = []
 
     for msub in manual_subs:
-        dkey_now = f'msub:{msub.pk}:{today.year:04d}-{today.month:02d}'
-        now_status = linked_msub_months.get((msub.pk, today.year, today.month))
-        if not now_status and dkey_now in logged_msub_keys:
-            now_status = 'CASH'
-        msub.current_month_status = now_status or 'PENDING'
-        msub.logged_this_month = bool(now_status)
+        prog = subscription_month_progress(
+            msub, today.year, today.month, linked_expenses=linked_rows_fy, hide_investments=hide_investments,
+        )
+        now_status = prog['status']
+        msub.current_month_status = now_status
+        msub.logged_this_month = now_status != 'PENDING'
+        msub.current_month_paid = prog['paid_total']
+        msub.current_month_remaining = prog['remaining']
+        msub.current_month_progress_pct = prog['progress_pct']
+        msub.current_month_payment_count = prog['payment_count']
+        msub.current_month_linked = prog['linked_expenses']
+        msub.current_month_has_placeholder = prog['has_manual_placeholder']
+
         msub_actuals = linked_msub_amounts.get(msub.pk, {})
         ordered_actual_months = [ym for ym in month_keys if msub_actuals.get(ym, ZERO) > ZERO]
-        latest_linked = msub_actuals[ordered_actual_months[-1]] if ordered_actual_months else None
+        # Avoid falsely flagging an in-progress partial current month as a permanent plan downgrade.
+        completed_actual_months = [
+            ym for ym in ordered_actual_months
+            if not (ym == cur_ym and now_status == 'PARTIAL')
+        ]
+        latest_linked = (
+            msub_actuals[completed_actual_months[-1]]
+            if completed_actual_months
+            else (msub_actuals[ordered_actual_months[-1]] if ordered_actual_months else None)
+        )
         msub.latest_linked_amount = latest_linked
-        msub.current_month_amount = msub_actuals.get(cur_ym) if cur_ym in msub_actuals else None
+        msub.current_month_amount = prog['paid_total'] if prog['paid_total'] > ZERO else None
         msub.has_amount_change = bool(
-            latest_linked is not None and _is_meaningful_price_change(msub.amount, latest_linked)
+            completed_actual_months
+            and latest_linked is not None
+            and _is_meaningful_price_change(msub.amount, latest_linked)
         )
         msub.amount_delta = (latest_linked - msub.amount) if msub.has_amount_change and latest_linked is not None else ZERO
         msub.amount_delta_abs = abs(msub.amount_delta)
-        msub.link_candidates = (
-            find_link_candidates(msub, today.year, today.month, month_expenses=cur_month_debits, hide_investments=hide_investments)
-            if (msub.is_active and not now_status and msub.due_in_month(today.year, today.month))
-            else []
-        )
+
+        is_due_now = msub.is_active and msub.due_in_month(today.year, today.month)
+        if is_due_now and now_status in ('PENDING', 'PARTIAL'):
+            msub.link_candidates = find_link_candidates(
+                msub,
+                today.year,
+                today.month,
+                month_expenses=cur_month_debits,
+                remaining_amount=prog['remaining'],
+                hide_investments=hide_investments,
+            )
+            msub.has_online_replacement = False
+        elif is_due_now and now_status == 'CASH' and prog['has_manual_placeholder']:
+            msub.link_candidates = find_link_candidates(
+                msub,
+                today.year,
+                today.month,
+                month_expenses=cur_month_debits,
+                remaining_amount=msub.amount,
+                strict_only=True,
+                hide_investments=hide_investments,
+            )
+            msub.has_online_replacement = bool(msub.link_candidates)
+        else:
+            msub.link_candidates = []
+            msub.has_online_replacement = False
         if not msub.is_active:
             continue
         rec = by_service[msub.name]
@@ -1500,8 +1542,18 @@ def subscription_summary(
         'manual_subscriptions': manual_subs,
         'manual_monthly_commitment': sum((s.monthly_equivalent for s in manual_subs if s.is_active), ZERO),
         'pending_this_month_count': sum(
-            1 for s in manual_subs if s.is_active and s.current_month_status == 'PENDING' and s.due_in_month(today.year, today.month)
+            1 for s in manual_subs
+            if s.is_active
+            and s.current_month_status in ('PENDING', 'PARTIAL')
+            and s.due_in_month(today.year, today.month)
         ),
+        'partial_this_month_count': sum(
+            1 for s in manual_subs
+            if s.is_active
+            and s.current_month_status == 'PARTIAL'
+            and s.due_in_month(today.year, today.month)
+        ),
+        'unlinked_month_expenses': cur_month_debits[:25],
         'has_subscriptions': total_spend > ZERO or len(sub_expenses) > 0 or len(manual_subs) > 0,
     }
 

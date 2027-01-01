@@ -585,8 +585,9 @@
                       </span>
                       {% endif %}
                       {% if e.manual_subscription %}
-                      <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 leading-none" title="Linked to recurring subscription: {{ e.manual_subscription.name }}">
-                        <span class="material-symbols-outlined text-xs">subscriptions</span>{{ e.manual_subscription.name }}
+                      <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 leading-none tabular-nums"
+                            title="{% if e.sub_month_progress and e.sub_month_progress.status == 'PARTIAL' %}Partial payment for {{ e.manual_subscription.name }}: {{ e.sub_month_progress.paid_total|inr }} paid of {{ e.manual_subscription.amount|inr }} ({{ e.sub_month_progress.remaining|inr }} remaining){% else %}Linked to recurring subscription: {{ e.manual_subscription.name }}{% endif %}">
+                        <span class="material-symbols-outlined text-xs">subscriptions</span>{{ e.manual_subscription.name }}{% if e.sub_month_progress and e.sub_month_progress.status == 'PARTIAL' %} · {{ e.sub_month_progress.paid_total|inr_compact }}/{{ e.manual_subscription.amount|inr_compact }}{% endif %}
                       </span>
                       {% endif %}
                       {% if e.is_upi_ambiguous %}
@@ -689,7 +690,22 @@
                       <span class="truncate max-w-[200px]">Remember for {{ e.merchant|default:"this VPA" }}</span>
                     </label>
                   </div>
-                  <div class="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+                  <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    {% if e.suggested_sub %}{% with sg=e.suggested_sub %}
+                    <form method="post" action="{% url 'expenses_subscription_link' sg.sub.pk %}" class="inline-flex">
+                      {% csrf_token %}
+                      <input type="hidden" name="expense_id" value="{{ e.pk }}">
+                      <input type="hidden" name="learn_keyword" value="1">
+                      <input type="hidden" name="adjust_placeholder" value="1">
+                      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                      <button type="submit"
+                              class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer justify-center border-violet-500/35 text-violet-300 hover:bg-violet-500/15"
+                              title="{% if sg.replaces_manual %}Link to {{ sg.sub.name }} and replace this month's manual cash entry{% elif sg.is_partial %}Record as partial payment toward {{ sg.sub.name }} ({{ sg.sub.amount|inr }}/mo){% else %}Link to {{ sg.sub.name }} and remember VPA for future months{% endif %}">
+                        <span class="material-symbols-outlined text-sm">subscriptions</span>
+                        <span>{% if sg.replaces_manual %}Link {{ sg.sub.name }} (replace cash){% elif sg.is_partial %}Partial · {{ sg.sub.name }}{% else %}Link {{ sg.sub.name }}{% endif %}</span>
+                      </button>
+                    </form>
+                    {% endwith %}{% endif %}
                     <button type="button"
                             class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer justify-center"
                             onclick="Expenses.startUpiExpenseTriage({{ e.pk }}, event)">
@@ -868,39 +884,69 @@
                 <span class="material-symbols-outlined text-base">{{ s.icon }}</span>
               </span>
               <div class="min-w-0">
-                <span class="text-xs font-bold text-base-content block truncate">{{ s.name }}</span>
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="text-xs font-bold text-base-content truncate">{{ s.name }}</span>
+                  {% if item.status == 'PARTIAL' %}
+                  <span class="px-1.5 py-0 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25 tabular-nums">Partial</span>
+                  {% elif item.has_online_replacement %}
+                  <span class="px-1.5 py-0 rounded text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25">Match found</span>
+                  {% endif %}
+                </div>
                 <span class="text-xs text-base-content/60 block truncate tabular-nums">
-                  {% if s.category %}{{ s.category.name }} · {% endif %}Day {{ s.billing_day }} · {% if s.payment_mode == 'ONLINE' %}Online{% else %}Cash{% endif %}
+                  {% if item.status == 'PARTIAL' %}
+                    {{ item.paid_total|inr }} paid · <strong class="text-amber-300">{{ item.remaining|inr }} left</strong>
+                  {% elif item.has_online_replacement %}
+                    Manual cash logged · replace with online payment
+                  {% else %}
+                    {% if s.category %}{{ s.category.name }} · {% endif %}Day {{ s.billing_day }} · {% if s.payment_mode == 'ONLINE' %}Online{% else %}Cash{% endif %}
+                  {% endif %}
                 </span>
               </div>
             </div>
             <span class="text-xs font-bold tabular-nums text-violet-300 shrink-0">{{ s.amount|inr }}</span>
           </div>
 
+          {% if item.status == 'PARTIAL' %}
+          <div class="flex items-center gap-2">
+            <div class="exp-bar flex-1" style="--h:275"><span style="width:{{ item.progress_pct }}%"></span></div>
+            <span class="text-[11px] font-semibold tabular-nums text-base-content/65 shrink-0">{{ item.progress_pct }}%</span>
+          </div>
+          {% endif %}
+
           <div class="flex items-center gap-1.5 flex-wrap">
             {% if item.candidates %}
             {% with cand=item.candidates.0 %}
-            <form method="post" action="{% url 'expenses_subscription_link' s.pk %}" class="flex-1">
+            <form method="post" action="{% url 'expenses_subscription_link' s.pk %}" class="flex-1 min-w-[120px]">
               {% csrf_token %}
               <input type="hidden" name="expense_id" value="{{ cand.pk }}">
               <input type="hidden" name="learn_keyword" value="1">
+              <input type="hidden" name="adjust_placeholder" value="1">
               <input type="hidden" name="next" value="{{ request.get_full_path }}">
-              <button type="submit" class="v-btn v-btn-primary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center" title="Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }}">
-                <span class="material-symbols-outlined text-sm">link</span>
-                <span class="truncate">Link {{ cand.merchant|truncatechars:14 }}</span>
+              <button type="submit" class="v-btn v-btn-primary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center" title="{% if item.has_online_replacement %}Replace manual cash entry with {{ cand.merchant }} ({{ cand.amount|inr }}){% else %}Link existing {{ cand.merchant }} ({{ cand.amount|inr }}) on {{ cand.txn_date|date:'j M' }}{% endif %}">
+                <span class="material-symbols-outlined text-sm">{% if item.has_online_replacement %}swap_horiz{% else %}link{% endif %}</span>
+                <span class="truncate">{% if item.has_online_replacement %}Replace w/ {{ cand.merchant|truncatechars:12 }}{% else %}Link {{ cand.merchant|truncatechars:14 }}{% endif %}</span>
               </button>
             </form>
             {% endwith %}
             {% endif %}
+            {% if not item.has_online_replacement %}
             <form method="post" action="{% url 'expenses_subscription_log' s.pk %}" class="{% if not item.candidates %}flex-1{% endif %}">
               {% csrf_token %}
               <input type="hidden" name="m" value="{{ month_param }}">
               <input type="hidden" name="next" value="{{ request.get_full_path }}">
-              <button type="submit" class="v-btn v-btn-secondary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center">
+              <button type="submit" class="v-btn v-btn-secondary !min-h-10 lg:!min-h-8 w-full px-2.5 text-xs gap-1 cursor-pointer justify-center tabular-nums">
                 <span class="material-symbols-outlined text-sm text-emerald-400">add_task</span>
-                <span>Log Cash</span>
+                <span>{% if item.status == 'PARTIAL' %}Log {{ item.remaining|inr_compact }} left{% else %}Log Cash{% endif %}</span>
               </button>
             </form>
+            {% endif %}
+            <button type="button"
+                    onclick="openSubPaymentModal({{ s.pk }}, '{{ s.name|escapejs }}', '{{ s.amount }}', '{{ item.paid_total }}', '{{ item.remaining }}', '{{ month_param }}')"
+                    class="v-btn v-btn-ghost !min-h-10 lg:!min-h-8 px-2 text-xs gap-1 cursor-pointer text-base-content/75 hover:text-primary"
+                    title="Log a partial/custom amount or link any UPI/card payment">
+              <span class="material-symbols-outlined text-sm">tune</span>
+              <span>Partial / Link</span>
+            </button>
           </div>
         </div>
         {% endwith %}{% endfor %}
@@ -1312,8 +1358,10 @@
 </dialog>
 
 {% include 'expenses/_expense_modal.html' %}
+{% include 'expenses/_sub_payment_modal.html' %}
 {{ payload|json_script:"expense-data" }}
 {{ quick_categories|json_script:"expense-categories-data" }}
+{{ manual_subs_meta|json_script:"expense-manual-subs-meta" }}
 {{ chart|json_script:"expense-chart" }}
 {% if trend_chart %}{{ trend_chart|json_script:"expense-trend-chart" }}{% endif %}
 

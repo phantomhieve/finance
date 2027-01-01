@@ -8,6 +8,7 @@ var Expenses = (function () {
 
   var data = readJson('expense-data') || {};
   var quickCategories = readJson('expense-categories-data') || [];
+  var manualSubsMeta = readJson('expense-manual-subs-meta') || {};
   var current = null;
   var quickCatTargetId = null;
   var quickCatMode = 'normal';
@@ -73,6 +74,87 @@ var Expenses = (function () {
     if (!changed && $('expRemember')) $('expRemember').checked = false;
   }
 
+  function syncManualSubHint() {
+    var sel = $('expManualSub');
+    var hintEl = $('expManualSubHint');
+    var optsEl = $('expSubOptions');
+    var learnRow = $('expSubLearnRow');
+    var adjustRow = $('expSubAdjustRow');
+    var learnCb = $('expLearnSubKw');
+    var adjustCb = $('expAdjustSubPlaceholder');
+    var subBox = $('expSubBox');
+    var isCredit = !!($('expDirCredit') && $('expDirCredit').checked);
+    if (subBox) subBox.classList.toggle('hidden', isCredit);
+    if (!sel || isCredit) return;
+
+    var subId = sel.value;
+    var meta = subId ? manualSubsMeta[String(subId)] : null;
+    if (!meta) {
+      if (hintEl) { hintEl.textContent = ''; hintEl.classList.add('hidden'); }
+      if (optsEl) { optsEl.classList.add('hidden'); optsEl.classList.remove('flex'); }
+      if (learnCb) learnCb.checked = false;
+      return;
+    }
+
+    // Auto-fill category when left uncategorised
+    var catSel = $('expCategory');
+    if (catSel && !catSel.value && meta.category_id) {
+      catSel.value = meta.category_id;
+      syncRemember();
+    }
+
+    var amtNum = parseFloat(($('expAmount') && $('expAmount').value || '0').replace(/,/g, '')) || 0;
+    var planNum = parseFloat(meta.amount) || 0;
+    var paidNum = parseFloat(meta.paid_total) || 0;
+    var remNum = parseFloat(meta.remaining) || 0;
+    var isOnlineEdit = !!(current && current.source_code && current.source_code !== 'MANUAL');
+    var isNewLink = !current || String(current.manual_subscription || '') !== String(subId);
+
+    var msg = '';
+    if (isOnlineEdit && meta.has_manual_placeholder) {
+      if (amtNum >= planNum) {
+        msg = 'Manual ₹' + Math.round(planNum).toLocaleString('en-IN') + ' cash entry exists this month — saving will replace it (zero double-counting).';
+      } else if (amtNum > 0) {
+        var nextBal = Math.max(0, planNum - amtNum);
+        msg = 'Manual cash entry exists — saving will adjust its cash balance to ₹' + Math.round(nextBal).toLocaleString('en-IN') + '.';
+      }
+    } else if (amtNum > 0 && amtNum < (remNum > 0 ? remNum : planNum)) {
+      var target = remNum > 0 ? remNum : planNum;
+      var leftAfter = Math.max(0, target - amtNum);
+      msg = 'Tracked as partial payment toward ' + meta.name + ' (₹' + Math.round(leftAfter).toLocaleString('en-IN') + ' remaining after save).';
+    } else if (paidNum > 0 && remNum > 0) {
+      msg = '₹' + Math.round(paidNum).toLocaleString('en-IN') + ' paid of ₹' + Math.round(planNum).toLocaleString('en-IN') + ' · ₹' + Math.round(remNum).toLocaleString('en-IN') + ' remaining.';
+    } else {
+      msg = meta.name + ' · ₹' + Math.round(planNum).toLocaleString('en-IN') + '/mo.';
+    }
+
+    if (hintEl) {
+      hintEl.textContent = msg;
+      hintEl.classList.toggle('hidden', !msg);
+    }
+    if (optsEl) {
+      var showOpts = isOnlineEdit;
+      optsEl.classList.toggle('hidden', !showOpts);
+      optsEl.classList.toggle('flex', showOpts);
+      if (learnRow) learnRow.classList.toggle('hidden', !isOnlineEdit);
+      if (adjustRow) adjustRow.classList.toggle('hidden', !(isOnlineEdit && meta.has_manual_placeholder));
+      if (learnCb && isNewLink && isOnlineEdit) learnCb.checked = true;
+      if (adjustCb) adjustCb.checked = true;
+    }
+  }
+
+  function onManualSubChange() {
+    var sel = $('expManualSub');
+    var subId = sel ? sel.value : '';
+    var meta = subId ? manualSubsMeta[String(subId)] : null;
+    var catSel = $('expCategory');
+    if (catSel && meta && meta.category_id) {
+      catSel.value = meta.category_id;
+      syncRemember();
+    }
+    syncManualSubHint();
+  }
+
   function safeExpenseUrl(url, fallback) {
     return (typeof url === 'string' && /^\/expenses\/\d+\/[a-z-]+\/$/.test(url)) ? url : fallback;
   }
@@ -96,10 +178,12 @@ var Expenses = (function () {
       $('expMerchant').value = current.merchant;
       $('expDate').value = current.txn_date;
       $('expCategory').value = current.category;
+      if ($('expManualSub')) $('expManualSub').value = current.manual_subscription || '';
       $('expSource').value = current.payment_source;
       $('expMember').value = current.member;
       $('expNotes').value = current.notes || '';
       (current.direction === 'CREDIT' ? $('expDirCredit') : $('expDirDebit')).checked = true;
+      syncManualSubHint();
 
       var reasons = $('expFlagReasons');
       reasons.replaceChildren();
@@ -158,6 +242,8 @@ var Expenses = (function () {
       $('expDate').value = new Date().toLocaleDateString('en-CA');
       var self = document.querySelector('#expMember option[data-self]');
       if (self) $('expMember').value = self.value;
+      if ($('expManualSub')) $('expManualSub').value = '';
+      syncManualSubHint();
       if ($('expIsEmi')) $('expIsEmi').checked = false;
       if ($('expEmiInstallmentNum')) $('expEmiInstallmentNum').value = '';
       if ($('expEmiTotalInstallments')) $('expEmiTotalInstallments').value = '';
@@ -1081,8 +1167,12 @@ var Expenses = (function () {
   document.addEventListener('DOMContentLoaded', function () {
     var merchant = $('expMerchant');
     var category = $('expCategory');
+    var amount = $('expAmount');
     if (merchant) merchant.addEventListener('input', syncRemember);
     if (category) category.addEventListener('change', syncRemember);
+    if (amount) amount.addEventListener('input', syncManualSubHint);
+    if ($('expDirDebit')) $('expDirDebit').addEventListener('change', syncManualSubHint);
+    if ($('expDirCredit')) $('expDirCredit').addEventListener('change', syncManualSubHint);
 
     var quickSearch = $('quickCatSearch');
     if (quickSearch) {
@@ -1202,6 +1292,8 @@ var Expenses = (function () {
     remove: remove,
     toggleEmi: toggleEmi,
     syncEmiPending: syncEmiPending,
+    syncManualSubHint: syncManualSubHint,
+    onManualSubChange: onManualSubChange,
     setYearChartMode: setYearChartMode,
     handleRowClick: handleRowClick,
     openQuickCat: openQuickCat,

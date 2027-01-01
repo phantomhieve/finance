@@ -59,7 +59,8 @@ Indian Commerce, Legal-Entity & Banking Rules:
 - Unsure P2P / opaque UPI debits (masked VPAs like `UPI · 9371@ybl`, phone-number VPAs, or bare person names with no clear shop/food/househelp context): NEVER blindly classify as "Transfers" with high confidence. Set `needs_review=true` and `confidence < 0.5` (and `category="Uncategorised"` if unsure) so the user is asked "Expense or Transfer?".
 - Refunds and reversals: Lines with REFUND, REVERSAL, RETURN, CANCEL, CASHBACK -> "Refunds".
 - SIPs, brokers, mutual funds, Zerodha, Groww, NPS -> "Investments".
-- Context fields: Use `subject` and `notes` (when present) to disambiguate multi-purpose platforms or gateway charges (e.g., Amazon + "Amazon Fresh" -> "Groceries", Razorpay + "School Fee" -> "Kids").
+- Household recurring commitments & partial payments: When `recurring_hint` mentions a household commitment `#<id>` (e.g., Maid, Cook, Car Cleaning, Society Maintenance) and the transaction's `merchant`, `raw`, `subject`, or `notes` clearly indicates a full, replacement, or partial/advance payment toward that commitment (e.g., "maid", "bai", "car wash", "cook", "maintenance", "partial", "advance", or a matching VPA/payee), set `subscription_id=<id>`, set `is_partial_payment=true` when the amount is less than the commitment's monthly/remaining balance, and pick that commitment's category. NEVER set `subscription_id` on unrelated retail/grocery/food merchants or random amounts lacking a matching payee, VPA, or note cue.
+- Context fields: Use `subject` and `notes` (when present) to disambiguate multi-purpose platforms, gateway charges, or household staff payments (e.g., Amazon + "Amazon Fresh" -> "Groceries", Razorpay + "School Fee" -> "Kids", UPI + "paid partially for maid" -> "Househelp" with Maid's `subscription_id`).
 
 Confidence calibration (0.0-1.0):
 - 0.85-1.00: Unambiguous known brand, legal entity, or clear industry keyword.

@@ -10,6 +10,7 @@ urlpatterns = [
     path('<int:pk>/edit/', views.expense_edit, name='expense_edit'),
     path('<int:pk>/quick-category/', views.expense_quick_category, name='expense_quick_category'),
     path('<int:pk>/triage/', views.expense_triage, name='expense_triage'),
+    path('<int:pk>/unlink-subscription/', views.expense_unlink_subscription, name='expense_unlink_subscription'),
     path('<int:pk>/delete/', views.expense_delete, name='expense_delete'),
     path('<int:pk>/review/', views.expense_review, name='expense_review'),
     path('emis/set-tenure/', views.expense_set_emi_tenure, name='expense_set_emi_tenure'),

@@ -113,14 +113,14 @@
         </div>
       </div>
 
-      {# Online auto-match keyword / VPA #}
-      <div id="msubOnlineBox" class="hidden flex-col gap-1.5 p-3 rounded-xl bg-sky-500/8 border border-sky-500/20">
-        <label for="msubMatchKeyword" class="text-xs font-semibold text-sky-300">Auto-match VPA or Merchant Keyword (Optional)</label>
+      {# Auto-match keyword / VPA (available for both Online and Cash/hybrid partial UPI tracking) #}
+      <div id="msubOnlineBox" class="flex flex-col gap-1.5 p-3 rounded-xl bg-sky-500/8 border border-sky-500/20">
+        <label for="msubMatchKeyword" class="text-xs font-semibold text-sky-300">Auto-match VPA or Merchant Keywords (Optional)</label>
         <input type="text" name="match_keyword" id="msubMatchKeyword" maxlength="120"
-               placeholder="e.g. sita@okaxis, MyGate, NoBroker"
+               placeholder="e.g. gar4@ibl, sita@okaxis, MyGate (comma-separated)"
                class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm font-mono">
-        <p class="text-xs text-base-content/65 leading-snug">
-          When a matching UPI/bank/card alert arrives, Vault auto-links it under your chosen category — never double-counted. Leave blank to link manually in 1 click.
+        <p class="text-xs text-base-content/65 leading-snug" id="msubKeywordHint">
+          Matches full or partial UPI/bank/card alerts automatically (comma-separate multiple VPAs) and adjusts any manual cash entry so nothing is double-counted.
         </p>
       </div>
 
@@ -167,12 +167,7 @@ function applyMsubPreset(name, preferredCat) {
 
 function syncMsubMode() {
   var isOnline = !!(document.getElementById('msubModeOnline') && document.getElementById('msubModeOnline').checked);
-  var onlineBox = document.getElementById('msubOnlineBox');
   var cashBox = document.getElementById('msubCashBox');
-  if (onlineBox) {
-    onlineBox.classList.toggle('hidden', !isOnline);
-    onlineBox.classList.toggle('flex', isOnline);
-  }
   if (cashBox) {
     cashBox.classList.toggle('hidden', isOnline);
     cashBox.classList.toggle('flex', !isOnline);

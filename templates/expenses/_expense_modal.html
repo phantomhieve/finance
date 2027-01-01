@@ -115,6 +115,37 @@
         </label>
       </div>
 
+      {# Recurring Bill / Partial Payment Link (shown for DEBIT when household has manual subscriptions) #}
+      {% if active_manual_subs %}
+      <div id="expSubBox" class="p-3 rounded-xl bg-violet-500/8 border border-violet-500/20 flex flex-col gap-2">
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-violet-300 flex items-center gap-1.5">
+            <span class="material-symbols-outlined text-sm">subscriptions</span>
+            <span>Counts Toward Recurring Bill (Full or Partial)</span>
+          </span>
+          <select name="manual_subscription" id="expManualSub" onchange="Expenses.onManualSubChange()"
+                  class="v-input select select-bordered w-full min-h-11 lg:min-h-9 cursor-pointer bg-base-100 rounded-xl text-base sm:text-sm">
+            <option value="">None (regular expense)</option>
+            {% for ms in active_manual_subs %}
+            <option value="{{ ms.pk }}" data-cat="{{ ms.category_id|default:'' }}">{{ ms.name }} (₹{{ ms.amount|floatformat:0 }}/mo)</option>
+            {% endfor %}
+          </select>
+        </label>
+        <p id="expManualSubHint" class="hidden text-xs text-violet-200/90 leading-snug tabular-nums"></p>
+        <div id="expSubOptions" class="hidden flex-col gap-1.5 pt-1 border-t border-violet-500/15">
+          <label id="expSubLearnRow" class="flex items-center gap-2 cursor-pointer text-xs text-base-content/85 min-h-9 lg:min-h-6">
+            <input type="checkbox" name="learn_sub_keyword" id="expLearnSubKw" value="1" class="checkbox checkbox-xs checkbox-primary rounded shrink-0">
+            <span>Auto-match this VPA / merchant for future payments</span>
+          </label>
+          <label id="expSubAdjustRow" class="flex items-center gap-2 cursor-pointer text-xs text-base-content/85 min-h-9 lg:min-h-6">
+            <input type="hidden" name="adjust_sub_placeholder" value="0">
+            <input type="checkbox" name="adjust_sub_placeholder" id="expAdjustSubPlaceholder" value="1" checked class="checkbox checkbox-xs checkbox-primary rounded shrink-0">
+            <span>Adjust or replace this month's manual cash entry</span>
+          </label>
+        </div>
+      </div>
+      {% endif %}
+
       {# EMI Accordion / Switcher (Flush hairline disclosure — no nested card) #}
       <div class="p-3 rounded-xl bg-base-200/50 border border-[var(--v-hairline)] flex flex-col gap-2.5">
         <div class="flex items-center justify-between gap-3 min-h-11 lg:min-h-9">
