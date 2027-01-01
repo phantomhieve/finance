@@ -151,7 +151,12 @@ def _expense_payload(e, edit_tmpl=None, delete_tmpl=None, review_tmpl=None, tria
         'merchant': e.merchant, 'merchant_key': e.merchant_key,
         'is_multi_category_platform': _is_multi_category_platform(e.merchant_key),
         'category': e.category_id or '', 'payment_source': e.payment_source_id or '',
+        'manual_subscription': e.manual_subscription_id or '',
+        'manual_subscription_name': (
+            e.manual_subscription.name if e.manual_subscription_id and e.manual_subscription else ''
+        ),
         'member': e.member_id or '', 'notes': e.notes, 'source': e.get_source_display(),
+        'source_code': e.source,
         'category_source': e.get_category_source_display(), 'raw': e.merchant_raw,
         'subject': e.email_subject, 'flag_reasons': e.flag_reasons or [],
         'flagged': e.is_flagged and not e.flag_reviewed, 'reviewed': e.flag_reviewed,

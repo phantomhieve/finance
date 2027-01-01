@@ -1,0 +1,181 @@
+{# Shared Partial / Custom Payment & Link Existing Transaction Modal (included by home.html and subscriptions.html). #}
+<dialog id="subPaymentModal" class="modal modal-bottom sm:modal-middle">
+  <div class="modal-box max-w-md p-0 max-h-[90dvh] flex flex-col bg-base-100 border border-[var(--v-hairline-strong)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
+    <div class="v-modal-header flex items-center justify-between px-5 py-3.5 border-b border-[var(--v-hairline)] bg-base-200/50 shrink-0">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-400 flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-lg">payments</span>
+        </span>
+        <div class="min-w-0">
+          <h3 class="font-bold text-base text-base-content truncate" id="subPayModalTitle">Record Payment</h3>
+          <p class="text-xs text-base-content/65 truncate tabular-nums" id="subPayModalSub"></p>
+        </div>
+      </div>
+      <button type="button" class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 text-base-content/60 hover:text-base-content cursor-pointer"
+              onclick="closeModal('subPaymentModal')" aria-label="Close">
+        <span class="material-symbols-outlined text-lg">close</span>
+      </button>
+    </div>
+
+    <div class="overflow-y-auto px-5 py-4 flex flex-col gap-4 scrollbar-thin">
+      {# Section 1: Log Cash / Partial / Custom Amount #}
+      <form method="post" id="subPayLogForm" action="" class="flex flex-col gap-3">
+        {% csrf_token %}
+        <input type="hidden" name="m" id="subPayMonthInput" value="{{ month_param|default:'' }}">
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-base-content">Log Cash / Partial Payment</span>
+          <span class="text-xs text-base-content/55 tabular-nums" id="subPayRemainingBadge"></span>
+        </div>
+
+        <div class="flex flex-wrap gap-1.5" id="subPayQuickChips"></div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <label class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-base-content/75">Amount (₹)</span>
+            <input type="text" name="amount" id="subPayAmountInput" inputmode="decimal" required placeholder="e.g. 500"
+                   class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm font-bold tabular-nums" autocomplete="off">
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-base-content/75">Date</span>
+            <input type="date" name="txn_date" id="subPayDateInput" value="{{ today|date:'Y-m-d' }}"
+                   class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
+          </label>
+        </div>
+
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Notes (Optional)</span>
+          <input type="text" name="notes" id="subPayNotesInput" maxlength="255" placeholder="e.g. Partial advance, balance cash, bonus"
+                 class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm">
+        </label>
+
+        <button type="submit" class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 w-full justify-center text-xs font-bold gap-1.5 cursor-pointer">
+          <span class="material-symbols-outlined text-base">add_task</span>
+          <span>Log Payment</span>
+        </button>
+      </form>
+
+      {# Section 2: Link an Existing Online / UPI Transaction (Replaces or Adjusts Manual Cash) #}
+      {% if unlinked_month_expenses %}
+      <form method="post" id="subPayLinkForm" action="" class="flex flex-col gap-3 pt-4 border-t border-[var(--v-hairline)]">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+        <div>
+          <span class="text-xs font-bold text-base-content block">Or Link Existing UPI / Card Payment</span>
+          <span class="text-xs text-base-content/60 block mt-0.5">Counts toward this bill and automatically adjusts/replaces any manual cash entry.</span>
+        </div>
+
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/75">Transaction this month</span>
+          <select name="expense_id" id="subPayLinkSelect" required
+                  class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-xs tabular-nums">
+            <option value="">Choose a transaction…</option>
+            {% for ue in unlinked_month_expenses %}
+            <option value="{{ ue.pk }}">{{ ue.txn_date|date:"j M" }} · {{ ue.merchant|truncatechars:26 }} · ₹{{ ue.amount|floatformat:0 }}</option>
+            {% endfor %}
+          </select>
+        </label>
+
+        <div class="flex flex-col gap-1.5">
+          <label class="flex items-center gap-2 cursor-pointer text-xs text-base-content/80 min-h-9 lg:min-h-6">
+            <input type="checkbox" name="learn_keyword" value="1" checked class="checkbox checkbox-xs checkbox-primary rounded shrink-0">
+            <span>Remember VPA / merchant for future auto-matching</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-xs text-base-content/80 min-h-9 lg:min-h-6">
+            <input type="hidden" name="adjust_placeholder" value="0">
+            <input type="checkbox" name="adjust_placeholder" value="1" checked class="checkbox checkbox-xs checkbox-primary rounded shrink-0">
+            <span>Adjust or replace this month's manual cash entry</span>
+          </label>
+        </div>
+
+        <button type="submit" class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 w-full justify-center text-xs font-bold gap-1.5 cursor-pointer">
+          <span class="material-symbols-outlined text-base text-violet-400">link</span>
+          <span>Link Selected Transaction</span>
+        </button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+<script>
+function openSubPaymentModal(subId, subName, planAmt, paidAmt, remAmt, monthParam) {
+  var safeId = parseInt(subId, 10);
+  if (isNaN(safeId) || safeId <= 0) return;
+
+  var logForm = document.getElementById('subPayLogForm');
+  var linkForm = document.getElementById('subPayLinkForm');
+  if (logForm) {
+    logForm.reset();
+    logForm.setAttribute('action', '/expenses/subscriptions/' + safeId + '/log/');
+  }
+  if (linkForm) {
+    linkForm.setAttribute('action', '/expenses/subscriptions/' + safeId + '/link/');
+    var sel = document.getElementById('subPayLinkSelect');
+    if (sel) sel.value = '';
+  }
+  var mInp = document.getElementById('subPayMonthInput');
+  if (mInp && monthParam) mInp.value = monthParam;
+
+  var planNum = parseFloat(planAmt) || 0;
+  var paidNum = parseFloat(paidAmt) || 0;
+  var remNum = parseFloat(remAmt) || 0;
+
+  var titleEl = document.getElementById('subPayModalTitle');
+  var subEl = document.getElementById('subPayModalSub');
+  var badgeEl = document.getElementById('subPayRemainingBadge');
+  if (titleEl) titleEl.textContent = subName || 'Record Payment';
+  if (subEl) {
+    subEl.textContent = paidNum > 0
+      ? ('₹' + Math.round(paidNum).toLocaleString('en-IN') + ' paid of ₹' + Math.round(planNum).toLocaleString('en-IN') + ' · ₹' + Math.round(remNum).toLocaleString('en-IN') + ' left')
+      : ('Monthly plan: ₹' + Math.round(planNum).toLocaleString('en-IN'));
+  }
+  if (badgeEl) {
+    badgeEl.textContent = remNum > 0 ? ('₹' + Math.round(remNum).toLocaleString('en-IN') + ' remaining') : 'Settled';
+  }
+
+  var amtInput = document.getElementById('subPayAmountInput');
+  var defaultAmt = remNum > 0 ? remNum : planNum;
+  if (amtInput) amtInput.value = defaultAmt > 0 ? String(defaultAmt).replace(/\.00$/, '') : '';
+
+  var chipsEl = document.getElementById('subPayQuickChips');
+  if (chipsEl) {
+    chipsEl.replaceChildren();
+    var presets = [];
+    if (remNum > 0 && remNum !== planNum) {
+      presets.push({ label: 'Balance ₹' + Math.round(remNum).toLocaleString('en-IN'), val: remNum });
+    }
+    if (planNum > 500) {
+      presets.push({ label: '₹500', val: 500 });
+    }
+    if (planNum > 1000) {
+      presets.push({ label: '₹1,000', val: 1000 });
+    }
+    if (planNum > 0) {
+      presets.push({ label: 'Full ₹' + Math.round(planNum).toLocaleString('en-IN'), val: planNum });
+    }
+    presets.forEach(function (p) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'filter-pill !min-h-9 lg:!min-h-7 text-xs tabular-nums cursor-pointer';
+      btn.textContent = p.label;
+      btn.addEventListener('click', function () {
+        if (amtInput) amtInput.value = String(p.val).replace(/\.00$/, '');
+        var notesEl = document.getElementById('subPayNotesInput');
+        if (notesEl && !notesEl.value && p.val < planNum) {
+          notesEl.value = (p.val === remNum && paidNum > 0) ? 'Remaining balance' : 'Partial payment';
+        }
+      });
+      chipsEl.appendChild(btn);
+    });
+  }
+
+  openModal('subPaymentModal');
+  if (amtInput && window.innerWidth >= 1024) {
+    setTimeout(function () { amtInput.focus(); amtInput.select(); }, 60);
+  }
+}
+</script>

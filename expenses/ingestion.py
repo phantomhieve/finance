@@ -388,7 +388,7 @@ def build_expense(
         refund_date=parsed.refund_date,
     )
     cats = cats or categories_by_name(group)
-    from .subscriptions import match_expense_to_subscription
+    from .subscriptions import match_expense_to_subscription, reconcile_manual_placeholder_for_month
 
     matched_sub = match_expense_to_subscription(expense, subs=subs)
     if not matched_sub or not expense.category:
@@ -404,6 +404,10 @@ def build_expense(
         expense.category = emi_cat
         expense.category_source = 'KEYWORD'
     expense.save()
+    if matched_sub and expense.source != 'MANUAL':
+        reconcile_manual_placeholder_for_month(
+            matched_sub, expense.txn_date.year, expense.txn_date.month, trigger_expense=expense,
+        )
     return expense, True
 
 

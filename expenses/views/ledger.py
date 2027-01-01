@@ -41,7 +41,13 @@ from ..services import (
     subscription_q,
 )
 from ..statements import auto_track_statement_payments, upcoming_dues
-from ..subscriptions import pending_subscriptions_for_month
+from ..subscriptions import (
+    append_learned_keyword,
+    pending_subscriptions_for_month,
+    reconcile_manual_placeholder_for_month,
+    subscription_month_progress,
+    suggest_subscriptions_for_expenses,
+)
 from ._common import (
     _collapse_transfer_legs,
     _expense_payload,
@@ -54,6 +60,7 @@ from ._common import (
     _parse_month,
     _require_expenses,
     _visible_categories,
+    _visible_subscriptions,
     _wants_json,
 )
 
@@ -178,10 +185,64 @@ def expenses_home(request):
         ongoing=summary['emi_summary']['ongoing'], hide_investments=hide_inv,
     )
     pending_subs = pending_subscriptions_for_month(group, year, month, hide_investments=hide_inv) if not is_custom_range else []
+
+    active_manual_subs = list(
+        _visible_subscriptions(request).filter(is_active=True).select_related('category')
+    )
+    sub_suggestions = suggest_subscriptions_for_expenses(group, rows, hide_investments=hide_inv)
+    linked_month_rows: list[Expense] = []
+    if active_manual_subs:
+        linked_month_rows = list(
+            _expenses(request)
+            .filter(
+                is_deleted=False,
+                direction='DEBIT',
+                txn_date__year=year,
+                txn_date__month=month,
+            )
+            .filter(
+                Q(manual_subscription_id__in=[s.pk for s in active_manual_subs])
+                | Q(dedupe_key__startswith='msub:')
+            )
+            .select_related('category')
+        )
+    sub_progress_by_id: dict[int, dict] = {}
+    manual_subs_meta: dict[str, dict] = {}
+    for s in active_manual_subs:
+        prog = subscription_month_progress(
+            s, year, month, linked_expenses=linked_month_rows, hide_investments=hide_inv,
+        )
+        sub_progress_by_id[s.pk] = prog
+        manual_subs_meta[str(s.pk)] = {
+            'id': s.pk,
+            'name': s.name,
+            'amount': str(s.amount),
+            'category_id': str(s.category_id or ''),
+            'category_name': s.category.name if s.category_id and s.category else '',
+            'paid_total': str(prog['paid_total']),
+            'remaining': str(prog['remaining']),
+            'status': prog['status'],
+            'has_manual_placeholder': prog['has_manual_placeholder'],
+            'payment_count': prog['payment_count'],
+        }
+    for e in rows:
+        e.suggested_sub = sub_suggestions.get(e.pk)
+        e.sub_month_progress = (
+            sub_progress_by_id.get(e.manual_subscription_id)
+            if (e.manual_subscription_id and e.txn_date.year == year and e.txn_date.month == month)
+            else None
+        )
+    unlinked_month_expenses = [
+        e for e in rows
+        if e.direction == 'DEBIT' and e.source != 'MANUAL' and e.manual_subscription_id is None
+    ][:25]
     context = {
         'summary': summary,
         'emi_plan': emi_plan,
         'pending_subs': pending_subs,
+        'active_manual_subs': active_manual_subs,
+        'manual_subs_meta': manual_subs_meta,
+        'unlinked_month_expenses': unlinked_month_expenses,
         'days': days,
         'row_count': len(rows),
         'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl, triage_tmpl) for e in rows},
@@ -311,14 +372,29 @@ def _unlink_stale_pair_if_non_transfer(expense: Expense) -> None:
         expense.save(update_fields=['paired_expense', 'updated_at'])
 
 
-def _save_expense(request, form, previous_category=None, creating=False):
+def _save_expense(request, form, previous_category=None, creating=False, previous_sub_id=None):
     remember = form.cleaned_data.get('remember')
+    learn_sub_kw = form.cleaned_data.get('learn_sub_keyword')
+    adjust_placeholder = (
+        form.cleaned_data.get('adjust_sub_placeholder')
+        if 'adjust_sub_placeholder' in request.POST
+        else True
+    )
     obj = form.save(commit=False)
     obj.group = _group(request)
     if creating:
         obj.source = 'MANUAL'
         obj.created_by = request.user
         obj.member = obj.member or request.user
+    if not creating and 'manual_subscription' not in request.POST:
+        obj.manual_subscription_id = previous_sub_id
+    if obj.direction != 'DEBIT':
+        obj.manual_subscription = None
+    linked_sub = obj.manual_subscription
+    if linked_sub and not obj.category_id and linked_sub.category_id:
+        obj.category = linked_sub.category
+    if linked_sub and obj.review_reason:
+        obj.review_reason = ''
     if 'merchant' in form.changed_data or creating:
         manual_merchant(obj)
     if 'is_emi' in form.changed_data:
@@ -328,6 +404,43 @@ def _save_expense(request, form, previous_category=None, creating=False):
             obj.emi_component = ''
     new_category = obj.category
     obj.save()
+    if linked_sub and obj.direction == 'DEBIT':
+        sub_linked_now = creating or linked_sub.pk != previous_sub_id
+        if obj.source != 'MANUAL' and adjust_placeholder:
+            action = reconcile_manual_placeholder_for_month(
+                linked_sub, obj.txn_date.year, obj.txn_date.month, trigger_expense=obj,
+            )
+            if action == 'removed':
+                messages.info(
+                    request,
+                    f'Replaced manual "{linked_sub.name}" cash entry to prevent double-counting.',
+                )
+            elif action == 'adjusted':
+                prog = subscription_month_progress(
+                    linked_sub, obj.txn_date.year, obj.txn_date.month, hide_investments=_hides_investments(request),
+                )
+                messages.info(
+                    request,
+                    f'Adjusted manual "{linked_sub.name}" cash balance to ₹{prog["manual_total"]:,.0f}.',
+                )
+        if learn_sub_kw and obj.source != 'MANUAL':
+            if append_learned_keyword(
+                linked_sub, obj, promote_online=obj.amount >= linked_sub.amount,
+            ):
+                messages.info(
+                    request,
+                    f'Saved "{linked_sub.match_keyword}" to auto-match future "{linked_sub.name}" payments.',
+                )
+        elif sub_linked_now:
+            prog = subscription_month_progress(
+                linked_sub, obj.txn_date.year, obj.txn_date.month, hide_investments=_hides_investments(request),
+            )
+            if prog['status'] == 'PARTIAL':
+                messages.info(
+                    request,
+                    f'Tracked ₹{obj.amount:,.0f} as partial payment for "{linked_sub.name}" '
+                    f'(₹{prog["paid_total"]:,.0f} / ₹{linked_sub.amount:,.0f} · ₹{prog["remaining"]:,.0f} left).',
+                )
     if obj.is_emi and obj.emi_reference and obj.emi_total_installments:
         _expenses(request).filter(
             is_emi=True, emi_reference=obj.emi_reference
@@ -390,9 +503,10 @@ def expense_edit(request, pk):
     group = _group(request)
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
     previous_category = expense.category_id  # is_valid() copies the POSTed values onto the instance
+    previous_sub_id = expense.manual_subscription_id
     form = ExpenseForm(request.POST, instance=expense, group=group, hide_investments=_hides_investments(request))
     if form.is_valid():
-        obj = _save_expense(request, form, previous_category)
+        obj = _save_expense(request, form, previous_category, previous_sub_id=previous_sub_id)
         messages.success(request, f'Updated {obj.merchant}.')
     else:
         messages.error(request, 'Could not update expense — ' + _form_errors(form))

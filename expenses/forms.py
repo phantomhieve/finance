@@ -1,4 +1,5 @@
 from django import forms
+from django.db.models import Q
 
 from .analytics import INVESTMENT_CATEGORY
 from .models import Expense, ExpenseCategory, ManualSubscription, PaymentSource
@@ -9,12 +10,14 @@ MAX_STATEMENT_BYTES = 10 * 1024 * 1024
 class ExpenseForm(forms.ModelForm):
     remember = forms.BooleanField(required=False, initial=False)
     is_emi = forms.BooleanField(required=False, initial=False)
+    learn_sub_keyword = forms.BooleanField(required=False, initial=False)
+    adjust_sub_placeholder = forms.BooleanField(required=False, initial=True)
 
     class Meta:
         model = Expense
         fields = [
             'amount', 'direction', 'txn_date', 'merchant', 'category',
-            'payment_source', 'member', 'notes', 'is_emi',
+            'manual_subscription', 'payment_source', 'member', 'notes', 'is_emi',
             'emi_installment_num', 'emi_total_installments',
         ]
         widgets = {'txn_date': forms.DateInput(attrs={'type': 'date'})}
@@ -25,9 +28,20 @@ class ExpenseForm(forms.ModelForm):
         if hide_investments:
             cats = cats.exclude(name=INVESTMENT_CATEGORY)
         self.fields['category'].queryset = cats
+        subs = ManualSubscription.objects.filter(group=group)
+        if self.instance and self.instance.pk and self.instance.manual_subscription_id:
+            subs = subs.filter(Q(is_active=True) | Q(pk=self.instance.manual_subscription_id))
+        else:
+            subs = subs.filter(is_active=True)
+        if hide_investments:
+            subs = subs.exclude(category__name=INVESTMENT_CATEGORY)
+        self.fields['manual_subscription'].queryset = subs.select_related('category')
         self.fields['payment_source'].queryset = PaymentSource.objects.filter(group=group)
         self.fields['member'].queryset = group.members.all() if group else self.fields['member'].queryset.none()
-        for name in ('category', 'payment_source', 'member', 'notes', 'is_emi', 'emi_installment_num', 'emi_total_installments'):
+        for name in (
+            'category', 'manual_subscription', 'payment_source', 'member', 'notes',
+            'is_emi', 'emi_installment_num', 'emi_total_installments',
+        ):
             self.fields[name].required = False
         self.fields['merchant'].required = True
 

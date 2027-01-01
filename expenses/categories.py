@@ -665,35 +665,63 @@ def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys:
                             f"at ₹{int(round(prev_amt))} → now ₹{int(round(e.amount))} (possible plan tier change)"
                         )
 
-        # Hint if merchant matches an active household ManualSubscription (even across price changes),
+        # Hint if merchant or notes match an active household ManualSubscription (full, partial, or tier change),
         # using word-boundary matching for non-VPA tokens and blocking retail/non-subscription false hits.
         if active_manual_subs:
-            raw_text = f'{e.merchant or ""} {e.merchant_raw or ""}'
+            from .subscriptions import _split_keywords
+
+            raw_text = f'{e.merchant or ""} {e.merchant_raw or ""} {e.notes or ""}'
             raw_low = raw_text.lower()
             raw_words = set(re.findall(r'[A-Z0-9]+', raw_text.upper()))
             vpa_haystack = f'{raw_low} {(e.merchant_key or "").lower()}'
+            notes_low = (e.notes or '').strip().lower()
             inferred_cat = (
-                None if mkey in SUBSCRIPTION_BRANDS else brand_category(mkey, raw_text)
+                None if mkey in SUBSCRIPTION_BRANDS else brand_category(mkey, f'{e.merchant or ""} {e.merchant_raw or ""}')
             )
             for msub in active_manual_subs:
-                token = (msub.match_keyword or msub.name or '').strip().lower()
-                if len(token) < 3:
-                    continue
-                if '@' in token:
-                    if token in vpa_haystack:
-                        parts.append(f"matches household subscription '{msub.name}'")
-                        break
-                    continue
-                if mkey in NON_SUBSCRIPTION_RETAIL_KEYS:
-                    continue
-                if inferred_cat and inferred_cat != 'Subscriptions':
-                    continue
-                if 'gemini' in token and mkey != 'GOOGLEGEMINI':
-                    if (raw_words & _GEMINI_RETAIL_EXCLUSIONS) or not _is_google_gemini_descriptor(mkey, raw_words):
+                sub_cat_name = msub.category.name if msub.category_id and msub.category else 'Subscriptions'
+                kw_tokens = _split_keywords(msub.match_keyword)
+                name_tok = (msub.name or '').strip().lower()
+                tokens_to_check = [t.lower() for t in kw_tokens]
+                if len(name_tok) >= 3 and name_tok not in tokens_to_check:
+                    tokens_to_check.append(name_tok)
+                matched_sub_hint = False
+                for token in tokens_to_check:
+                    if len(token) < 3:
                         continue
-                if re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', raw_low):
-                    parts.append(f"matches household subscription '{msub.name}'")
+                    if '@' in token:
+                        if token in vpa_haystack:
+                            matched_sub_hint = True
+                            break
+                        continue
+                    if mkey in NON_SUBSCRIPTION_RETAIL_KEYS:
+                        continue
+                    if inferred_cat and inferred_cat != sub_cat_name and not notes_low:
+                        continue
+                    if 'gemini' in token and mkey != 'GOOGLEGEMINI':
+                        if (raw_words & _GEMINI_RETAIL_EXCLUSIONS) or not _is_google_gemini_descriptor(mkey, raw_words):
+                            continue
+                    if re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', raw_low):
+                        matched_sub_hint = True
+                        break
+                if matched_sub_hint:
+                    amt_note = f'₹{int(round(msub.amount))}/mo'
+                    partial_cue = ' (possible partial payment)' if e.amount < msub.amount else ''
+                    parts.append(
+                        f"matches household subscription '{msub.name}' "
+                        f"(#{msub.pk}, {sub_cat_name}, {amt_note}){partial_cue}"
+                    )
                     break
+            else:
+                # If user wrote descriptive notes on an uncategorised/UPI debit (e.g. "partial for househelp" / "advance"),
+                # attach unpaid/partial household commitments so AI can map subscription_id intelligently.
+                if notes_low and mkey not in NON_SUBSCRIPTION_RETAIL_KEYS:
+                    unpaid_briefs = [
+                        f"#{ms.pk} {ms.name} ({ms.category.name if ms.category_id and ms.category else 'Subscriptions'}, ₹{int(round(ms.amount))})"
+                        for ms in active_manual_subs[:8]
+                    ]
+                    if unpaid_briefs:
+                        parts.append('household commitments: ' + ', '.join(unpaid_briefs))
 
         signal_text = f"{e.merchant_raw or ''} {e.email_subject or ''}"
         if e.channel == 'AUTO_DEBIT' or _RECURRING_SIGNAL_RE.search(signal_text):
@@ -730,7 +758,9 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             continue
         if e.review_reason == 'UPI_AMBIGUOUS':
             continue
-        if is_ambiguous_upi_debit(e, active_rule_keys=active_rule_keys):
+        # Allow opaque UPI debits that carry descriptive user notes (e.g. "paid partially for maid")
+        # to be evaluated by AI so it can categorise and link household commitments intelligently.
+        if not (e.notes or '').strip() and is_ambiguous_upi_debit(e, active_rule_keys=active_rule_keys):
             e.review_reason = 'UPI_AMBIGUOUS'
             e.updated_at = now
             triage_updates.append(e)
@@ -760,9 +790,9 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             and not _is_masked_or_personal_vpa(e.merchant or '', mkey_u)
         )
         compact_subj = _compact_subject(e.email_subject)
-        manual_notes = ' '.join((e.notes or '').split()).strip()[:100] if e.source == 'MANUAL' else ''
+        clean_notes = ' '.join((e.notes or '').split()).strip()[:100]
         bucket_key: tuple[str, ...] = (
-            (mkey_u, e.direction, compact_subj.lower(), manual_notes.lower())
+            (mkey_u, e.direction, compact_subj.lower(), clean_notes.lower())
             if is_cacheable_key
             else (f'#{e.pk}', e.direction)
         )
@@ -783,8 +813,8 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         }
         if compact_subj:
             payload['subject'] = compact_subj
-        if manual_notes:
-            payload['notes'] = manual_notes
+        if clean_notes:
+            payload['notes'] = clean_notes
         if e.pk in recurrence_hints:
             payload['recurring_hint'] = recurrence_hints[e.pk]
         payload_by_bucket[bucket_key] = payload
@@ -792,6 +822,10 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
 
     answers = ai.categorise(items, list(cats), examples)
     eligible_by_id = {e.pk: e for e in eligible}
+    active_subs_by_id = {
+        s.pk: s
+        for s in ManualSubscription.objects.filter(group=group, is_active=True).select_related('category')
+    }
     now = timezone.now()
     updated = 0
 
@@ -799,7 +833,12 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         answer = answers.get(item['id'])
         if not answer:
             continue
-        if len(answer) >= 3:
+        ai_sub_id: int | None = None
+        if len(answer) >= 5:
+            name, confidence, ai_needs_review, ai_sub_id, _ai_is_partial = (
+                answer[0], float(answer[1]), bool(answer[2]), answer[3], bool(answer[4]),
+            )
+        elif len(answer) >= 3:
             name, confidence, ai_needs_review = answer[0], float(answer[1]), bool(answer[2])
         else:
             name, confidence = answer[0], float(answer[1])
@@ -820,8 +859,24 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         group_rows = by_key[bucket_key]
         row_pks = [e.pk for e in group_rows]
 
+        # Validate optional AI-predicted ManualSubscription link (strict group & non-retail guardrails).
+        matched_ai_sub: ManualSubscription | None = None
+        if (
+            ai_sub_id is not None
+            and lead.direction == 'DEBIT'
+            and confidence >= 0.75
+            and not ai_needs_review
+            and lead_canon_key not in NON_SUBSCRIPTION_RETAIL_KEYS
+        ):
+            cand_sub = active_subs_by_id.get(int(ai_sub_id))
+            if cand_sub is not None:
+                from .subscriptions import _conflicts_with_subscription_rule
+
+                if not _conflicts_with_subscription_rule(cand_sub, lead):
+                    matched_ai_sub = cand_sub
+
         # Never silently assign Transfers or low-confidence guesses on unpaired UPI debits: ask the user instead!
-        if lead.direction == 'DEBIT' and lead.channel == 'UPI' and (
+        if lead.direction == 'DEBIT' and lead.channel == 'UPI' and matched_ai_sub is None and (
             name in ('Transfers', 'Uncategorised', 'Uncategorized', '')
             or ai_needs_review
             or confidence < 0.65
@@ -837,38 +892,62 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
             continue
 
         if name not in cats:
-            if ai_needs_review or name in ('Uncategorised', 'Uncategorized'):
-                Expense.objects.filter(
-                    pk__in=row_pks,
-                    is_deleted=False,
-                    category__isnull=True,
-                    category_source='NONE',
-                ).update(review_reason='LOW_CONFIDENCE', updated_at=now)
-                for e in group_rows:
-                    e.review_reason = 'LOW_CONFIDENCE'
-            continue
+            if matched_ai_sub and matched_ai_sub.category_id and matched_ai_sub.category.name in cats:
+                name = matched_ai_sub.category.name
+            else:
+                if ai_needs_review or name in ('Uncategorised', 'Uncategorized'):
+                    Expense.objects.filter(
+                        pk__in=row_pks,
+                        is_deleted=False,
+                        category__isnull=True,
+                        category_source='NONE',
+                    ).update(review_reason='LOW_CONFIDENCE', updated_at=now)
+                    for e in group_rows:
+                        e.review_reason = 'LOW_CONFIDENCE'
+                continue
 
-        target_cat = cats[name]
+        target_cat = (
+            matched_ai_sub.category
+            if (matched_ai_sub and matched_ai_sub.category_id)
+            else cats[name]
+        )
         row_review_reason = 'LOW_CONFIDENCE' if (ai_needs_review or confidence < 0.55) else ''
+        update_kwargs: dict[str, Any] = {
+            'category': target_cat,
+            'category_source': 'AI',
+            'category_confidence': confidence,
+            'review_reason': row_review_reason,
+            'updated_at': now,
+        }
+        if matched_ai_sub is not None:
+            update_kwargs['manual_subscription'] = matched_ai_sub
         changed = Expense.objects.filter(
             pk__in=row_pks,
             is_deleted=False,
             category__isnull=True,
             category_source='NONE',
-        ).update(
-            category=target_cat,
-            category_source='AI',
-            category_confidence=confidence,
-            review_reason=row_review_reason,
-            updated_at=now,
-        )
+        ).update(**update_kwargs)
         if changed:
             for e in group_rows:
                 e.category = target_cat
                 e.category_source = 'AI'
                 e.category_confidence = confidence
                 e.review_reason = row_review_reason
+                if matched_ai_sub is not None:
+                    e.manual_subscription = matched_ai_sub
             updated += changed
+            if matched_ai_sub is not None:
+                from .subscriptions import reconcile_manual_placeholder_for_month
+
+                seen_ym: set[tuple[int, int]] = set()
+                for e in group_rows:
+                    if e.source != 'MANUAL':
+                        ym_pair = (e.txn_date.year, e.txn_date.month)
+                        if ym_pair not in seen_ym:
+                            seen_ym.add(ym_pair)
+                            reconcile_manual_placeholder_for_month(
+                                matched_ai_sub, ym_pair[0], ym_pair[1], trigger_expense=e,
+                            )
 
         # Only cache high-confidence (>=0.85) AI rules for DEBIT SPEND on non-gateway, non-platform, non-VPA merchants.
         if (

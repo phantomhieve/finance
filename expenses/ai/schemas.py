@@ -10,6 +10,8 @@ class CategoryChoice(BaseModel):
     category: str
     confidence: float
     needs_review: bool = False
+    subscription_id: int | None = None
+    is_partial_payment: bool = False
 
 
 class CategoryBatch(BaseModel):
