@@ -273,7 +273,7 @@ def subscription_q() -> Q:
         'prime video', 'amazon prime', 'airtel', 'jiofiber', 'act fibernet', 'tata play',
     ):
         q |= Q(merchant__icontains=term)
-    return q
+    return q & Q(is_cash_park=False) & ~Q(channel='ATM')
 
 
 def _new_service_bucket() -> dict[str, Any]:
@@ -410,6 +410,7 @@ def _enrich_manual_subscriptions(
             group=group,
             is_deleted=False,
             direction='DEBIT',
+            is_cash_park=False,
             txn_date__gte=start,
             txn_date__lte=end,
         ).filter(
@@ -442,11 +443,13 @@ def _enrich_manual_subscriptions(
                 group=group,
                 is_deleted=False,
                 direction='DEBIT',
+                is_cash_park=False,
                 manual_subscription__isnull=True,
                 txn_date__year=today.year,
                 txn_date__month=today.month,
             )
             .exclude(source='MANUAL')
+            .exclude(channel='ATM')
             .select_related('category', 'payment_source')
             .order_by('-txn_date', '-id')
         )
@@ -791,6 +794,8 @@ def subscription_summary(
 
     sub_expenses = list(
         qs.filter(subscription_q())
+        .filter(is_cash_park=False)
+        .exclude(channel='ATM')
         .exclude(refunded_amount__gte=F('amount'), amount__gt=ZERO)
         .select_related('category', 'payment_source', 'manual_subscription', 'manual_subscription__category')
         .order_by('txn_date', 'id')

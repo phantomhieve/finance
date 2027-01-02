@@ -110,7 +110,7 @@ def build_expense(
     payment_source = resolve_payment_source(group, parsed.instrument, parsed.institution, parsed.last4, member)
     merchant = parsed.merchant
     if not merchant and parsed.channel == 'ATM':
-        merchant = 'Cash withdrawal'
+        merchant = 'ATM Cash Withdrawal'
 
     # Deduplicate recurring telecom/utility bill emails against their subsequent payment receipt
     # or bank/UPI debit (same biller + exact amount within ±20 days) so a bill is never counted twice.
@@ -239,23 +239,43 @@ def build_expense(
         refund_date=parsed.refund_date,
     )
     cats = cats or categories_by_name(group)
-    from .subscriptions import match_expense_to_subscription, reconcile_manual_placeholder_for_month
-
-    matched_sub = match_expense_to_subscription(expense, subs=subs)
-    if not matched_sub or not expense.category:
-        categorise_expense(expense, cats)
-    emi_cat = cats.get('Bills & Utilities') or cats.get('EMI & Loans')
-    if (
-        expense.is_emi
+    is_auto_cash_park = (
+        expense.channel == 'ATM'
         and expense.direction == 'DEBIT'
-        and not expense.category
-        and expense.emi_component != 'PURCHASE'
-        and emi_cat is not None
-    ):
-        expense.category = emi_cat
-        expense.category_source = 'KEYWORD'
+        and expense.currency == 'INR'
+    )
+    if is_auto_cash_park:
+        transfers_cat = cats.get('Transfers')
+        if transfers_cat is None:
+            from .cash_park import _get_transfers_category
+
+            transfers_cat = _get_transfers_category(group)
+        expense.is_cash_park = True
+        expense.category = transfers_cat
+        expense.category_source = 'MATCH'
+        expense.category_confidence = 1.0
+        expense.review_reason = ''
+        matched_sub = None
+    else:
+        from .subscriptions import match_expense_to_subscription, reconcile_manual_placeholder_for_month
+
+        matched_sub = match_expense_to_subscription(expense, subs=subs)
+        if not matched_sub or not expense.category:
+            categorise_expense(expense, cats)
+        emi_cat = cats.get('Bills & Utilities') or cats.get('EMI & Loans')
+        if (
+            expense.is_emi
+            and expense.direction == 'DEBIT'
+            and not expense.category
+            and expense.emi_component != 'PURCHASE'
+            and emi_cat is not None
+        ):
+            expense.category = emi_cat
+            expense.category_source = 'KEYWORD'
     expense.save()
     if matched_sub and expense.source != 'MANUAL':
+        from .subscriptions import reconcile_manual_placeholder_for_month
+
         reconcile_manual_placeholder_for_month(
             matched_sub, expense.txn_date.year, expense.txn_date.month, trigger_expense=expense,
         )

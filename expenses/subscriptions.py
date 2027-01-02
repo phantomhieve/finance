@@ -222,13 +222,6 @@ def _placeholder_dedupe_key(sub_pk: int, year: int, month: int) -> str:
     return f'msub:{sub_pk}:{year:04d}-{month:02d}'
 
 
-def _is_manual_placeholder(expense: Expense, sub_pk: int, year: int, month: int) -> bool:
-    return (
-        expense.source == 'MANUAL'
-        and expense.dedupe_key == _placeholder_dedupe_key(sub_pk, year, month)
-    )
-
-
 def subscription_month_progress(
     sub: ManualSubscription,
     year: int,
@@ -350,11 +343,15 @@ def reconcile_manual_placeholder_for_month(
         return 'removed'
 
     if new_remaining < placeholder.amount:
-        placeholder.amount = new_remaining
-        note_hint = f'Adjusted cash balance after ₹{other_paid:,.0f} paid separately'
-        if not (placeholder.notes or '').strip() or placeholder.notes.startswith('Adjusted cash balance after'):
-            placeholder.notes = note_hint[:255]
-        placeholder.save(update_fields=['amount', 'notes', 'updated_at'])
+        from .cash_park import trim_cash_park_allocations_to
+
+        with transaction.atomic():
+            placeholder.amount = new_remaining
+            note_hint = f'Adjusted cash balance after ₹{other_paid:,.0f} paid separately'
+            if not (placeholder.notes or '').strip() or placeholder.notes.startswith('Adjusted cash balance after'):
+                placeholder.notes = note_hint[:255]
+            placeholder.save(update_fields=['amount', 'notes', 'updated_at'])
+            trim_cash_park_allocations_to(placeholder, placeholder.net_amount)
         return 'adjusted'
     return 'none'
 
@@ -535,7 +532,13 @@ def match_expense_to_subscription(
     - Partial / multi-installment payments (e.g. ₹500 partial UPI + ₹2,500 later toward ₹3,000 Maid)
     - Variable-tier plan changes (e.g. Gemini ₹1,800 -> ₹6,000)
     """
-    if expense.is_deleted or expense.direction != 'DEBIT' or expense.manual_subscription_id:
+    if (
+        expense.is_deleted
+        or expense.direction != 'DEBIT'
+        or expense.manual_subscription_id
+        or expense.is_cash_park
+        or expense.channel == 'ATM'
+    ):
         return None
     is_inv_expense = bool(expense.category_id and expense.category and expense.category.name == INVESTMENT_CATEGORY)
     if hide_investments and is_inv_expense:
@@ -666,9 +669,11 @@ def reconcile_manual_subscriptions(
             group=group,
             is_deleted=False,
             direction='DEBIT',
+            is_cash_park=False,
             manual_subscription__isnull=True,
             txn_date__gte=cutoff,
         )
+        .exclude(channel='ATM')
         .select_related('category')
         .order_by('txn_date', 'id')
     )
@@ -762,14 +767,20 @@ def find_link_candidates(
     a keyword/name hit or an exact (±₹1) amount match.
     """
     if month_expenses is None:
-        qs = Expense.objects.filter(
-            group_id=sub.group_id,
-            is_deleted=False,
-            direction='DEBIT',
-            manual_subscription__isnull=True,
-            txn_date__year=year,
-            txn_date__month=month,
-        ).exclude(dedupe_key__startswith='msub:').select_related('category', 'payment_source')
+        qs = (
+            Expense.objects.filter(
+                group_id=sub.group_id,
+                is_deleted=False,
+                direction='DEBIT',
+                is_cash_park=False,
+                manual_subscription__isnull=True,
+                txn_date__year=year,
+                txn_date__month=month,
+            )
+            .exclude(channel='ATM')
+            .exclude(dedupe_key__startswith='msub:')
+            .select_related('category', 'payment_source')
+        )
         if hide_investments:
             qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
         month_expenses = list(qs)
@@ -785,7 +796,12 @@ def find_link_candidates(
     name_low = sub.name.strip().lower()
     sub_cat_name = sub.category.name if sub.category_id and sub.category else ''
     for exp in month_expenses:
-        if exp.manual_subscription_id is not None or exp.source == 'MANUAL':
+        if (
+            exp.manual_subscription_id is not None
+            or exp.source == 'MANUAL'
+            or exp.is_cash_park
+            or exp.channel == 'ATM'
+        ):
             continue
         if _conflicts_with_subscription_rule(sub, exp):
             continue
@@ -835,44 +851,72 @@ def pending_subscriptions_for_month(
     month: int,
     *,
     hide_investments: bool = False,
+    active_subs: list[ManualSubscription] | None = None,
+    linked_rows: list[Expense] | None = None,
+    month_debits: list[Expense] | None = None,
 ) -> list[dict]:
     """Return active ManualSubscriptions due in (year, month) needing payment, partial balance, or online replacement."""
-    subs_qs = ManualSubscription.objects.filter(group=group, is_active=True).select_related('category', 'payment_source')
-    if hide_investments:
-        subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    subs = [s for s in subs_qs if s.due_in_month(year, month)]
+    if active_subs is None:
+        subs_qs = ManualSubscription.objects.filter(group=group, is_active=True).select_related('category', 'payment_source')
+        if hide_investments:
+            subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        subs_all = list(subs_qs)
+    else:
+        subs_all = [
+            s for s in active_subs
+            if s.is_active
+            and (not hide_investments or not (s.category_id and s.category and s.category.name == INVESTMENT_CATEGORY))
+        ]
+    subs = [s for s in subs_all if s.due_in_month(year, month)]
     if not subs:
         return []
 
     sub_pks = [s.pk for s in subs]
     sub_dkeys = [_placeholder_dedupe_key(s.pk, year, month) for s in subs]
-    linked_rows = list(
-        Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
-        .filter(
-            (Q(manual_subscription_id__in=sub_pks) & Q(txn_date__year=year, txn_date__month=month))
-            | Q(dedupe_key__in=sub_dkeys)
+    if linked_rows is None:
+        linked_rows = list(
+            Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
+            .filter(
+                (Q(manual_subscription_id__in=sub_pks) & Q(txn_date__year=year, txn_date__month=month))
+                | Q(dedupe_key__in=sub_dkeys)
+            )
+            .select_related('category', 'payment_source')
+            .order_by('txn_date', 'id')
         )
-        .select_related('category', 'payment_source')
-        .order_by('txn_date', 'id')
-    )
     if hide_investments:
         linked_rows = [e for e in linked_rows if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
 
-    month_qs = (
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            direction='DEBIT',
-            manual_subscription__isnull=True,
-            txn_date__year=year,
-            txn_date__month=month,
+    if month_debits is None:
+        month_qs = (
+            Expense.objects.filter(
+                group=group,
+                is_deleted=False,
+                direction='DEBIT',
+                is_cash_park=False,
+                manual_subscription__isnull=True,
+                txn_date__year=year,
+                txn_date__month=month,
+            )
+            .exclude(source='MANUAL')
+            .exclude(channel='ATM')
+            .select_related('category', 'payment_source')
         )
-        .exclude(source='MANUAL')
-        .select_related('category', 'payment_source')
-    )
-    if hide_investments:
-        month_qs = month_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    month_expenses = list(month_qs)
+        if hide_investments:
+            month_qs = month_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        month_expenses = list(month_qs)
+    else:
+        month_expenses = [
+            e for e in month_debits
+            if not e.is_deleted
+            and e.direction == 'DEBIT'
+            and e.source != 'MANUAL'
+            and not e.is_cash_park
+            and e.channel != 'ATM'
+            and e.manual_subscription_id is None
+            and e.txn_date.year == year
+            and e.txn_date.month == month
+            and (not hide_investments or not (e.category and e.category.name == INVESTMENT_CATEGORY))
+        ]
 
     out = []
     for sub in subs:
@@ -932,6 +976,8 @@ def suggest_subscriptions_for_expenses(
     expenses: list[Expense],
     *,
     hide_investments: bool = False,
+    active_subs: list[ManualSubscription] | None = None,
+    linked_rows: list[Expense] | None = None,
 ) -> dict[int, dict]:
     """Batched 1-click ManualSubscription suggestion map for unlinked online DEBIT ledger rows.
 
@@ -943,6 +989,8 @@ def suggest_subscriptions_for_expenses(
         if not e.is_deleted
         and e.direction == 'DEBIT'
         and e.source != 'MANUAL'
+        and not e.is_cash_park
+        and e.channel != 'ATM'
         and e.manual_subscription_id is None
         and (
             e.review_reason in ('UPI_AMBIGUOUS', 'RULE_CONFLICT', 'LOW_CONFIDENCE')
@@ -952,24 +1000,32 @@ def suggest_subscriptions_for_expenses(
     if not candidates:
         return {}
 
-    subs_qs = ManualSubscription.objects.filter(group=group, is_active=True).select_related('category')
-    if hide_investments:
-        subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    subs = list(subs_qs)
+    if active_subs is None:
+        subs_qs = ManualSubscription.objects.filter(group=group, is_active=True).select_related('category')
+        if hide_investments:
+            subs_qs = subs_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        subs = list(subs_qs)
+    else:
+        subs = [
+            s for s in active_subs
+            if s.is_active
+            and (not hide_investments or not (s.category_id and s.category and s.category.name == INVESTMENT_CATEGORY))
+        ]
     if not subs:
         return {}
 
     months = {(e.txn_date.year, e.txn_date.month) for e in candidates}
-    sub_pks = [s.pk for s in subs]
-    sub_dkeys = [_placeholder_dedupe_key(s.pk, y, m) for s in subs for (y, m) in months]
-    date_q = Q()
-    for y, m in months:
-        date_q |= Q(txn_date__year=y, txn_date__month=m)
-    linked_rows = list(
-        Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
-        .filter((Q(manual_subscription_id__in=sub_pks) & date_q) | Q(dedupe_key__in=sub_dkeys))
-        .select_related('category')
-    )
+    if linked_rows is None:
+        sub_pks = [s.pk for s in subs]
+        sub_dkeys = [_placeholder_dedupe_key(s.pk, y, m) for s in subs for (y, m) in months]
+        date_q = Q()
+        for y, m in months:
+            date_q |= Q(txn_date__year=y, txn_date__month=m)
+        linked_rows = list(
+            Expense.objects.filter(group=group, is_deleted=False, direction='DEBIT')
+            .filter((Q(manual_subscription_id__in=sub_pks) & date_q) | Q(dedupe_key__in=sub_dkeys))
+            .select_related('category')
+        )
     if hide_investments:
         linked_rows = [e for e in linked_rows if not (e.category and e.category.name == INVESTMENT_CATEGORY)]
 

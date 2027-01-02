@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from django.db import models
-from django.db.models import Case, Count, F, Q, QuerySet, Sum, When
+from django.db.models import Case, Count, Exists, F, OuterRef, Q, QuerySet, Sum, When
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
@@ -30,7 +30,8 @@ from .analytics_subs import (
     subscription_q as subscription_q,
     subscription_summary as subscription_summary,
 )
-from .models import Expense, PaymentSource
+from .cash_park import cash_park_summary
+from .models import CashParkAllocation, Expense, PaymentSource
 
 if TYPE_CHECKING:
     from tracker.models import AccountGroup
@@ -53,7 +54,18 @@ _CARD_ISSUER_MERCHANTS = (
 
 def spend_q() -> Q:
     """Debits that count as spending (uncategorised debits count until filed elsewhere)."""
-    return Q(direction='DEBIT') & (Q(category__isnull=True) | Q(category__kind='SPEND'))
+    return Q(direction='DEBIT', is_cash_park=False) & (Q(category__isnull=True) | Q(category__kind='SPEND'))
+
+
+def _mail_only_filter_q() -> Q:
+    """Non-manual rows OR manual Cash Park spends backed by a live EMAIL withdrawal (zero JOIN fanout)."""
+    return ~Q(source='MANUAL') | Exists(
+        CashParkAllocation.objects.filter(
+            expense_id=OuterRef('pk'),
+            withdrawal__source='EMAIL',
+            withdrawal__is_deleted=False,
+        )
+    )
 
 
 def credit_refunds_q() -> Q:
@@ -437,7 +449,7 @@ def merchant_period_breakdown(
         if e.currency != 'INR':
             continue
         cat = e.category
-        if e.direction == 'DEBIT' and (cat is None or cat.kind == 'SPEND'):
+        if e.direction == 'DEBIT' and not e.is_cash_park and (cat is None or cat.kind == 'SPEND'):
             order_count += 1
             gross_total += e.amount
             ref = e.refunded_amount or ZERO
@@ -503,7 +515,7 @@ def _spend(
     qs = live(group).filter(txn_date__gte=start, txn_date__lte=end, currency='INR').filter(spend_q())
     if hide_investments:
         qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
-    return qs.exclude(source='MANUAL') if mail_only else qs
+    return qs.filter(_mail_only_filter_q()) if mail_only else qs
 
 
 def _same_day_last_year(d: datetime.date) -> datetime.date:
@@ -542,7 +554,7 @@ def _period_summary(
     today = today or timezone.localdate()
     month_all = live(group).filter(txn_date__gte=start, txn_date__lte=end)
     if mail_only:
-        month_all = month_all.exclude(source='MANUAL')
+        month_all = month_all.filter(_mail_only_filter_q())
     if hide_investments:
         month_all = month_all.exclude(category__name=INVESTMENT_CATEGORY)
 
@@ -661,7 +673,7 @@ def _period_summary(
     frequent = _top_frequent_merchant(flexible)
 
     flexible_q = (
-        Q(currency='INR', direction='DEBIT', is_emi=False)
+        Q(currency='INR', direction='DEBIT', is_cash_park=False, is_emi=False)
         & (Q(category__isnull=True) | (Q(category__kind='SPEND') & ~Q(category__name__in=FIXED_CATEGORIES)))
     )
     summary_aggs = month_all.aggregate(
@@ -669,8 +681,8 @@ def _period_summary(
         refund_count=Count('id', filter=all_refunds_q()),
         flexible_net=Sum(net_expr, filter=flexible_q),
         income=Sum(net_expr, filter=Q(currency='INR', direction='CREDIT', category__kind='INCOME')),
-        transfers=Sum(net_expr, filter=Q(currency='INR', direction='DEBIT', category__kind='TRANSFER')),
-        uncategorised=Count('id', filter=Q(currency='INR', direction='DEBIT', category__isnull=True)),
+        transfers=Sum(net_expr, filter=Q(currency='INR', direction='DEBIT', is_cash_park=False, category__kind='TRANSFER')),
+        uncategorised=Count('id', filter=Q(currency='INR', direction='DEBIT', is_cash_park=False, category__isnull=True)),
         from_statements=Count('id', filter=Q(currency='INR', source='STATEMENT')),
     )
     credit_refunds = summary_aggs['credit_refunds'] or ZERO
@@ -778,6 +790,7 @@ def _period_summary(
         'from_statements': summary_aggs['from_statements'] or 0,
         'foreign': list(month_all.exclude(currency='INR')
                         .values('currency').annotate(total=Sum('amount'), count=Count('id'))),
+        'cash_park': cash_park_summary(group, start, end),
     }
 
 
@@ -1093,6 +1106,7 @@ def fy_summary(
         'sources': sources,
         'members': members,
         'subscriptions': subscriptions,
+        'cash_park': cash_park_summary(group, start, end),
     }
 
 
