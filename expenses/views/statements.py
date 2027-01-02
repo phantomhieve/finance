@@ -21,11 +21,13 @@ from ..models import CardStatement, PaymentSource, StatementLine
 from ..parsing import brand_category, normalize_merchant
 from ..services import INVESTMENT_CATEGORY
 from ..statements import (
-    read_pdf as _default_read_pdf,
+    read_pdf,
     reconcile,
     resolve_line,
     run_post_statement_pipeline,
 )
+
+_default_read_pdf = read_pdf
 from ._common import (
     _STATEMENT_LOCKOUT_SECONDS,
     _clear_unlock_lockout,
@@ -81,9 +83,11 @@ def _load_visible_lines_for_statement(statement: CardStatement, *, hide_inv: boo
 
 
 def _read_pdf(statement, data, password=''):
-    """Resolve through expenses.views so tests patching expenses.views.read_pdf work."""
+    """Resolve through expenses.views.statements or expenses.views so either patch target works."""
+    if read_pdf is not _default_read_pdf:
+        return read_pdf(statement, data, password)
     pkg = sys.modules.get('expenses.views')
-    fn = getattr(pkg, 'read_pdf', _default_read_pdf) if pkg else _default_read_pdf
+    fn = getattr(pkg, 'read_pdf', read_pdf) if pkg else read_pdf
     return fn(statement, data, password)
 
 
@@ -160,6 +164,73 @@ def statement_detail(request, pk):
     })
 
 
+def _process_statement_pdf(
+    request,
+    group,
+    statement: CardStatement,
+    pdf_bytes: bytes | None,
+    *,
+    password: str = '',
+    save_password: bool = False,
+    password_card: PaymentSource | None = None,
+    check_lockout: bool = True,
+    count_empty_password_failure: bool = True,
+):
+    """Shared lockout -> read_pdf -> lockout update -> save_password -> pipeline -> redirect flow."""
+    if check_lockout:
+        remaining = _unlock_lockout_remaining(statement.pk, request.user.pk, request=request)
+        if remaining:
+            messages.error(
+                request,
+                f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.',
+            )
+            return redirect('expenses_statement_detail', pk=statement.pk)
+
+    if pdf_bytes is None:
+        if not statement.pdf_blob:
+            messages.error(
+                request,
+                'This statement no longer has an encrypted PDF stored. Upload the PDF again to unlock.',
+            )
+            return redirect('expenses_statement_detail', pk=statement.pk)
+        pdf_bytes = crypto.decrypt_bytes(statement.pdf_blob)
+
+    _read_pdf(statement, pdf_bytes, password)
+    if statement.status == 'NEEDS_PASSWORD':
+        if (password or count_empty_password_failure) and _record_unlock_failure(
+            statement.pk, request.user.pk, request=request
+        ):
+            messages.error(
+                request,
+                f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.',
+            )
+            return redirect('expenses_statement_detail', pk=statement.pk)
+    else:
+        _clear_unlock_lockout(statement.pk, request.user.pk, request=request)
+        if save_password and password and statement.status == 'PARSED':
+            target_card = (
+                password_card
+                if password_card is not None
+                else (statement.payment_source if statement.payment_source_id else None)
+            )
+            if target_card is not None:
+                target_card.statement_password = password
+                target_card.save(update_fields=['statement_password_enc'])
+        if statement.status == 'PARSED':
+            run_post_statement_pipeline(
+                group,
+                statement=statement,
+                has_new_expenses=bool(statement.added_count),
+            )
+    _statement_message(request, statement)
+    target_pk = (
+        statement.duplicate_of_id
+        if (statement.status == 'DUPLICATE' and statement.duplicate_of_id)
+        else statement.pk
+    )
+    return redirect('expenses_statement_detail', pk=target_pk)
+
+
 @_require_expenses
 @require_POST
 def statement_upload(request):
@@ -180,77 +251,37 @@ def statement_upload(request):
         if pdf_sha256
         else None
     )
-    if existing_locked is not None:
-        remaining = _unlock_lockout_remaining(existing_locked.pk, request.user.pk, request=request)
-        if remaining:
-            messages.error(
-                request,
-                f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.',
-            )
-            return redirect('expenses_statement_detail', pk=existing_locked.pk)
-        statement = existing_locked
-    else:
-        statement = CardStatement.objects.create(group=group, payment_source=card, pdf_sha256=pdf_sha256)
-
-    _read_pdf(statement, pdf_bytes, password)
-    if statement.status == 'NEEDS_PASSWORD':
-        if (password or existing_locked is not None) and _record_unlock_failure(
-            statement.pk, request.user.pk, request=request
-        ):
-            messages.error(
-                request,
-                f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.',
-            )
-            return redirect('expenses_statement_detail', pk=statement.pk)
-    else:
-        _clear_unlock_lockout(statement.pk, request.user.pk, request=request)
-        if password and form.cleaned_data.get('save_password') and statement.status == 'PARSED':
-            card.statement_password = password
-            card.save(update_fields=['statement_password_enc'])
-        if statement.status == 'PARSED':
-            run_post_statement_pipeline(
-                group,
-                statement=statement,
-                has_new_expenses=bool(statement.added_count),
-            )
-    _statement_message(request, statement)
-    target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
-    return redirect('expenses_statement_detail', pk=target_pk)
+    statement = (
+        existing_locked
+        if existing_locked is not None
+        else CardStatement.objects.create(group=group, payment_source=card, pdf_sha256=pdf_sha256)
+    )
+    return _process_statement_pdf(
+        request,
+        group,
+        statement,
+        pdf_bytes,
+        password=password,
+        save_password=bool(form.cleaned_data.get('save_password')),
+        password_card=card,
+        check_lockout=existing_locked is not None,
+        count_empty_password_failure=existing_locked is not None,
+    )
 
 
 @_require_expenses
 @require_POST
 def statement_unlock(request, pk):
-    statement = get_object_or_404(CardStatement, pk=pk, group=_group(request), status='NEEDS_PASSWORD')
-    remaining = _unlock_lockout_remaining(statement.pk, request.user.pk, request=request)
-    if remaining:
-        messages.error(request, f'Too many failed PDF password attempts. Try again in {remaining // 60}m {remaining % 60}s.')
-        return redirect('expenses_statement_detail', pk=statement.pk)
-
-    if not statement.pdf_blob:
-        messages.error(request, 'This statement no longer has an encrypted PDF stored. Upload the PDF again to unlock.')
-        return redirect('expenses_statement_detail', pk=statement.pk)
-
-    password = request.POST.get('password', '')
-    _read_pdf(statement, crypto.decrypt_bytes(statement.pdf_blob), password)
-    if statement.status == 'NEEDS_PASSWORD':
-        if _record_unlock_failure(statement.pk, request.user.pk, request=request):
-            messages.error(request, f'Too many failed PDF password attempts. Locked for {_STATEMENT_LOCKOUT_SECONDS // 60} minutes.')
-            return redirect('expenses_statement_detail', pk=statement.pk)
-    else:
-        _clear_unlock_lockout(statement.pk, request.user.pk, request=request)
-        if request.POST.get('save_password') and password and statement.payment_source_id and statement.status == 'PARSED':
-            statement.payment_source.statement_password = password
-            statement.payment_source.save(update_fields=['statement_password_enc'])
-        if statement.status == 'PARSED':
-            run_post_statement_pipeline(
-                statement.group,
-                statement=statement,
-                has_new_expenses=bool(statement.added_count),
-            )
-    _statement_message(request, statement)
-    target_pk = statement.duplicate_of_id if (statement.status == 'DUPLICATE' and statement.duplicate_of_id) else statement.pk
-    return redirect('expenses_statement_detail', pk=target_pk)
+    group = _group(request)
+    statement = get_object_or_404(CardStatement, pk=pk, group=group, status='NEEDS_PASSWORD')
+    return _process_statement_pdf(
+        request,
+        group,
+        statement,
+        None,
+        password=request.POST.get('password', ''),
+        save_password=bool(request.POST.get('save_password')),
+    )
 
 
 def _statement_message(request, statement):
