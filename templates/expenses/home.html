@@ -216,7 +216,7 @@
   <button type="button" role="tab" aria-selected="false" class="v-segmented-item flex-1 !min-h-11 px-3 rounded-lg transition-all opacity-70 hover:opacity-100 cursor-pointer inline-flex items-center justify-center gap-1.5" id="expTabInsightsBtn" onclick="switchExpMobileTab('insights')">
     <span class="material-symbols-outlined text-base">analytics</span>
     <span>Categories &amp; Dues</span>
-    {% if dues %}<span class="w-2 h-2 rounded-full bg-secondary"></span>{% endif %}
+    {% if dues %}<span class="w-2 h-2 rounded-full bg-secondary"></span>{% elif cash_park and cash_park.open_lots %}<span class="w-2 h-2 rounded-full bg-amber-400"></span>{% endif %}
   </button>
 </div>
 
@@ -294,6 +294,7 @@
           {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
           {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
           {% if f_subs %}<input type="hidden" name="subs" value="1">{% endif %}
+          {% if cash_park_only %}<input type="hidden" name="cash_park" value="1">{% endif %}
           {% if f_query %}<input type="hidden" name="q" value="{{ f_query }}">{% endif %}
           {% if f_sort and f_sort != 'date' %}<input type="hidden" name="sort" value="{{ f_sort }}">{% endif %}
           <label class="flex items-center gap-1.5 text-xs text-base-content/70">
@@ -335,6 +336,7 @@
             {% if f_refunds %}<input type="hidden" name="refunds" value="1">{% endif %}
             {% if f_emis %}<input type="hidden" name="emis" value="1">{% endif %}
             {% if f_subs %}<input type="hidden" name="subs" value="1">{% endif %}
+            {% if cash_park_only %}<input type="hidden" name="cash_park" value="1">{% endif %}
             <div class="relative flex-1 min-w-0">
               <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base-content/50 z-10">
                 <span class="material-symbols-outlined text-lg">search</span>
@@ -366,6 +368,11 @@
           {% if triage_count or f_triage %}
           <a href="?{{ period_query }}&triage=1{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if f_triage %}is-active{% endif %}">
             <span class="material-symbols-outlined text-xs text-amber-400">help</span>Needs Check{% if triage_count %} · <span class="tabular-nums" id="expTriagePillCount">{{ triage_count }}</span>{% endif %}
+          </a>
+          {% endif %}
+          {% if cash_park and cash_park.has_activity or cash_park_only %}
+          <a href="?{{ period_query }}{% if not cash_park_only %}&cash_park=1{% endif %}{% if f_sort != 'date' %}&sort={{ f_sort }}{% endif %}" class="filter-pill !min-h-11 lg:!min-h-8 cursor-pointer {% if cash_park_only %}is-active{% endif %}">
+            <span class="material-symbols-outlined text-xs text-amber-400">local_atm</span>Cash Park{% if cash_park and cash_park.available_balance > 0 %} · <span class="tabular-nums">{{ cash_park.available_balance|inr_compact }}</span>{% endif %}
           </a>
           {% endif %}
           {% if summary.uncategorised or f_cat == 'none' %}
@@ -434,6 +441,9 @@
             {% if f_triage %}
               <span class="badge badge-xs badge-warning font-semibold">Needs Check</span>
             {% endif %}
+            {% if cash_park_only %}
+              <span class="badge badge-xs badge-warning font-semibold">Cash Park</span>
+            {% endif %}
             {% if f_sort == 'amount_desc' %}
               <span class="badge badge-xs badge-ghost font-semibold">Sorted: Highest ₹</span>
             {% elif f_sort == 'amount_asc' %}
@@ -475,7 +485,7 @@
                 </span>
                 {% endif %}
               </div>
-              {% if f_cat or f_query or f_source or f_member or f_flagged or f_triage or f_refunds or f_emis or f_subs %}
+              {% if f_cat or f_query or f_source or f_member or f_flagged or f_triage or f_refunds or f_emis or f_subs or cash_park_only %}
               <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
                 Showing {{ row_count }} filtered transaction{{ row_count|pluralize }}{% if filtered_spend_total > 0 %} ({{ filtered_spend_total|inr }}){% endif %}
               </div>
@@ -524,6 +534,46 @@
       </div>
       {% endif %}
 
+      {# Flush Hairline Cash Park Strip (shown ONLY when household has Cash Park activity) #}
+      {% if cash_park and cash_park.has_activity %}
+      <div id="expCashParkStrip" class="px-4 py-2.5 border-b border-[var(--v-hairline)] {% if cash_park.available_balance > 0 %}bg-amber-500/8{% else %}bg-emerald-500/6{% endif %} flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
+        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+          <span class="material-symbols-outlined text-base {% if cash_park.available_balance > 0 %}text-amber-400{% else %}text-emerald-400{% endif %} shrink-0">local_atm</span>
+          <div class="min-w-0 flex-1">
+            <div class="text-xs font-medium text-base-content/90 tabular-nums">
+              {% if cash_park.available_balance > 0 %}
+                Cash Park · <strong class="text-amber-300 font-bold">{{ cash_park.available_balance|inr }}</strong> unallocated of {{ cash_park.total_open_withdrawn|inr }}{% if cash_park.open_lot_count > 1 %} <span class="text-base-content/60">({{ cash_park.open_lot_count }} lots)</span>{% endif %}
+              {% else %}
+                Cash Park · <strong class="text-emerald-400 font-bold">All settled</strong> · {{ cash_park.period_withdrawn|inr }} withdrawn
+              {% endif %}
+            </div>
+            <div class="flex items-center gap-2 mt-1 max-w-xs">
+              <div class="exp-bar flex-1" style="--h:{% if cash_park.available_balance > 0 %}38{% else %}155{% endif %}">
+                <span style="width:{{ cash_park.allocated_pct|default:0 }}%"></span>
+              </div>
+              <span class="text-[11px] font-semibold tabular-nums text-base-content/65 shrink-0">{{ cash_park.allocated_pct|default:0 }}%</span>
+            </div>
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          {% if cash_park.available_balance > 0 %}
+          <button type="button"
+                  data-cp-open="allocate"
+                  class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold gap-1 cursor-pointer">
+            <span class="material-symbols-outlined text-sm">call_split</span>
+            <span>Allocate Cash</span>
+          </button>
+          {% endif %}
+          <button type="button"
+                  data-cp-open="add-lot"
+                  class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-2.5 text-xs font-semibold gap-1 cursor-pointer">
+            <span class="material-symbols-outlined text-sm">add</span>
+            <span>Add Cash</span>
+          </button>
+        </div>
+      </div>
+      {% endif %}
+
       {# Scrollable Day-Grouped Activity Feed Area (Flush Hairline Ledger, FAB-safe bottom padding) #}
       <div id="expFeedList" class="overflow-y-auto flex-1 min-h-0 pb-24 lg:pb-2 scrollbar-thin">
         {% if days %}
@@ -549,6 +599,11 @@
               {% for e in day.items %}
               <div class="exp-ledger-row flex flex-col w-full px-3.5 sm:px-4 py-2.5 bg-transparent hover:bg-[var(--v-hover)] transition-colors cursor-pointer {% if e.needs_review %}bg-amber-500/5{% endif %}"
                    data-exp-id="{{ e.pk }}"
+                   data-is-cash-park="{{ e.is_cash_park|yesno:'1,0' }}"
+                   data-cp-allocated="{{ e.cp_allocated|default:'0' }}"
+                   data-cp-remaining="{{ e.cp_remaining|default:'0' }}"
+                   data-cp-closed="{{ e.cp_closed|default:'0' }}"
+                   data-cp-funded="{{ e.cp_funded_amount|default:'0' }}"
                    onclick="Expenses.handleRowClick(event, {{ e.pk }})">
 
                 <div class="flex items-center gap-2.5 sm:gap-3 w-full min-h-12">
@@ -560,16 +615,38 @@
                   </label>
 
                   {# Category Avatar #}
-                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.category %}{{ e.category.hue }}{% elif e.is_credit_refund %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
-                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.is_credit_refund %}replay{% elif e.direction == 'CREDIT' %}swap_horiz{% else %}{{ e.icon }}{% endif %}</span>
+                  <span class="jw-type-avatar shrink-0" data-exp-avatar style="--h:{% if e.is_cash_park %}{% if e.cp_remaining > 0 %}38{% else %}155{% endif %}{% elif e.category %}{{ e.category.hue }}{% elif e.is_credit_refund %}160{% else %}40{% endif %};width:2.35rem;height:2.35rem;border-radius:.75rem">
+                    <span class="icon-filled material-symbols-outlined text-lg" data-exp-avatar-icon>{% if e.is_cash_park %}local_atm{% elif e.category and e.category.name == 'Credit Card Payment' %}credit_score{% elif e.category and e.category.kind == 'TRANSFER' %}{{ e.category.icon|default:'swap_horiz' }}{% elif e.is_credit_refund %}replay{% elif e.direction == 'CREDIT' %}swap_horiz{% else %}{{ e.icon }}{% endif %}</span>
                   </span>
 
                   {# Transaction Title & Inline Category / Source Meta #}
                   <div class="flex-1 min-w-0">
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <button type="button"
+                              data-exp-trigger="{{ e.pk }}"
+                              data-is-cash-park="{{ e.is_cash_park|yesno:'1,0' }}"
+                              data-cp-allocated="{{ e.cp_allocated|default:'0' }}"
+                              data-cp-remaining="{{ e.cp_remaining|default:'0' }}"
+                              data-cp-closed="{{ e.cp_closed|default:'0' }}"
+                              data-cp-funded="{{ e.cp_funded_amount|default:'0' }}"
                               class="text-left font-bold text-sm truncate tracking-tight text-base-content hover:text-primary transition-colors cursor-pointer bg-transparent border-0 p-0 max-w-full"
                               onclick="event.stopPropagation(); Expenses.open({{ e.pk }})">{{ e.merchant|default:"Unknown Payee" }}</button>
+                      {% if e.is_cash_park %}
+                        {% if e.cp_remaining > 0 %}
+                        <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/25 leading-none">
+                          <span class="material-symbols-outlined text-xs">local_atm</span>Cash Park
+                        </span>
+                        {% else %}
+                        <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 leading-none">
+                          <span class="material-symbols-outlined text-xs">check_circle</span>Settled
+                        </span>
+                        {% endif %}
+                      {% elif e.cp_is_funded %}
+                      <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-amber-500/12 text-amber-300 border border-amber-500/25 leading-none"
+                            title="{{ e.cp_funded_tooltip }}">
+                        <span class="material-symbols-outlined text-xs">local_atm</span>Cash Park
+                      </span>
+                      {% endif %}
                       {% if e.is_refunded %}
                       <span class="v-delta v-delta-pos text-xs py-0 px-1.5">
                         <span class="material-symbols-outlined text-xs">replay</span>Refunded
@@ -613,6 +690,11 @@
                     </div>
 
                     <div class="text-xs text-base-content/60 mt-1 flex items-center gap-1.5 flex-wrap">
+                      {% if e.is_cash_park %}
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-medium bg-base-200/80 border border-[var(--v-hairline)] text-base-content/75">
+                        Cash Park · Transfers
+                      </span>
+                      {% else %}
                       {# 1-Tap Quick Category Pill #}
                       <button type="button"
                               class="exp-quick-cat-btn inline-flex items-center gap-1 px-2 py-0.5 !min-h-11 lg:!min-h-6 rounded-lg text-xs font-medium transition-colors cursor-pointer {% if e.category %}bg-base-200/80 border border-[var(--v-hairline-strong)] text-base-content/85 hover:border-primary/40 hover:text-base-content{% else %}bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 font-semibold{% endif %}"
@@ -625,6 +707,7 @@
                         {% endif %}
                         <span class="material-symbols-outlined text-sm opacity-60 -mr-0.5">expand_more</span>
                       </button>
+                      {% endif %}
 
                       {% if e.is_refunded and e.refund_date %}
                         <span class="text-emerald-400 font-semibold tabular-nums">Refunded {{ e.refund_date|date:"d M" }}</span>
@@ -658,7 +741,9 @@
                   {# Amount Display #}
                   <div class="text-right shrink-0">
                     <div class="text-sm font-bold tabular-nums" data-exp-amount>
-                      {% if e.is_fully_refunded %}
+                      {% if e.is_cash_park %}
+                        <span class="opacity-55">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
+                      {% elif e.is_fully_refunded %}
                         <span class="line-through opacity-40 text-xs block">{{ e.amount|inr }}</span>
                         <span class="block text-xs text-emerald-400 font-bold">₹0 Net</span>
                       {% elif e.refunded_amount > 0 %}
@@ -674,9 +759,98 @@
                         <span class="text-base-content">{% if e.currency != 'INR' %}{{ e.currency }} {{ e.amount|floatformat:2 }}{% else %}{{ e.amount|inr }}{% endif %}</span>
                       {% endif %}
                     </div>
-                    {% if e.txn_time %}<div class="text-xs text-base-content/60 tabular-nums font-mono">{{ e.txn_time|time:"H:i" }}</div>{% endif %}
+                    {% if e.is_cash_park %}
+                      {% if e.cp_remaining > 0 %}
+                        <div class="text-xs font-semibold text-amber-400 tabular-nums">{{ e.cp_remaining|inr }} left</div>
+                      {% else %}
+                        <div class="text-xs font-semibold text-emerald-400 tabular-nums">Settled{% if e.cp_allocations %} · {{ e.cp_allocations|length }} split{{ e.cp_allocations|length|pluralize }}{% endif %}</div>
+                      {% endif %}
+                    {% elif e.txn_time %}
+                      <div class="text-xs text-base-content/60 tabular-nums font-mono">{{ e.txn_time|time:"H:i" }}</div>
+                    {% endif %}
                   </div>
                 </div>
+
+                {# Inline Cash Park Allocation Chips (Linked Child Spends) #}
+                {% if e.is_cash_park and e.cp_allocations %}
+                <div class="mt-2 pl-0 sm:pl-12 flex items-center gap-1.5 flex-wrap cursor-default" onclick="event.stopPropagation()">
+                  {% for a in e.cp_allocations %}
+                  <span class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-lg bg-[var(--v-elevated)] border border-[var(--v-hairline)] text-xs text-base-content/85 tabular-nums">
+                    <button type="button"
+                            data-cp-child-expense="{{ a.expense_id }}"
+                            data-cp-child-date="{{ a.txn_date|date:'Y-m-d' }}"
+                            class="text-left hover:text-primary transition-colors cursor-pointer bg-transparent border-0 p-0 inline-flex items-center gap-1"
+                            title="{% if a.category_name %}{{ a.category_name }} · {% endif %}Open {{ a.merchant }}">
+                      <span>{{ a.txn_date|date:"j M" }} · {{ a.merchant|truncatechars:20 }} · <strong class="text-base-content">{{ a.amount|inr }}</strong></span>
+                    </button>
+                    <form method="post" action="{% url 'expenses_cash_park_unlink' a.id %}" class="inline-flex">
+                      {% csrf_token %}
+                      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                      <button type="submit"
+                              class="inline-flex items-center justify-center w-7 h-7 lg:w-5 lg:h-5 rounded hover:bg-rose-500/20 hover:text-rose-400 text-base-content/50 cursor-pointer"
+                              title="Unlink allocation and return {{ a.amount|inr }} to Cash Park"
+                              aria-label="Unlink {{ a.merchant }} from Cash Park">
+                        <span class="material-symbols-outlined text-xs">close</span>
+                      </button>
+                    </form>
+                  </span>
+                  {% endfor %}
+                </div>
+                {% endif %}
+
+                {# Flush Hairline Cash Park Action Strip (Same Grammar as UPI Triage Strip) #}
+                {% if e.is_cash_park %}
+                <div data-exp-cp-strip
+                     class="mt-2.5 pt-2.5 border-t border-[var(--v-hairline-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 cursor-default"
+                     onclick="event.stopPropagation()">
+                  <div class="flex items-center gap-2.5 flex-1 min-w-0 max-w-sm">
+                    <div class="exp-bar flex-1" style="--h:{% if e.cp_remaining > 0 %}38{% else %}155{% endif %}">
+                      <span style="width:{{ e.cp_pct|default:0 }}%"></span>
+                    </div>
+                    <span class="text-xs font-semibold tabular-nums text-base-content/70 shrink-0">
+                      {{ e.cp_pct|default:0 }}%{% if e.cp_allocated > 0 %} · {{ e.cp_allocated|inr }} split{% endif %}{% if e.cp_closed > 0 %} · {{ e.cp_closed|inr }} closed{% endif %}
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2 shrink-0">
+                    {% if e.cp_remaining > 0 %}
+                    <button type="button"
+                            data-cp-open="allocate"
+                            data-cp-lot-id="{{ e.pk }}"
+                            data-cp-lot-remaining="{{ e.cp_remaining }}"
+                            class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold gap-1 cursor-pointer justify-center">
+                      <span class="material-symbols-outlined text-sm">call_split</span>
+                      <span>Allocate</span>
+                    </button>
+                    {% endif %}
+                    {% if e.cp_closed > 0 %}
+                    <form method="post" action="{% url 'expenses_cash_park_close' e.pk %}" class="inline-flex">
+                      {% csrf_token %}
+                      <input type="hidden" name="action" value="reopen">
+                      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                      <button type="submit"
+                              class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer justify-center"
+                              title="Reopen {{ e.cp_closed|inr }} closed cash back into this lot">
+                        <span class="material-symbols-outlined text-sm text-amber-400">undo</span>
+                        <span>Reopen {{ e.cp_closed|inr_compact }}</span>
+                      </button>
+                    </form>
+                    {% endif %}
+                    {% if not e.cp_allocated %}
+                    <form method="post" action="{% url 'expenses_cash_park_toggle' e.pk %}" class="inline-flex">
+                      {% csrf_token %}
+                      <input type="hidden" name="action" value="unpark">
+                      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                      <button type="submit"
+                              class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer justify-center"
+                              title="Remove from Cash Park and treat as a normal transaction">
+                        <span class="material-symbols-outlined text-sm">undo</span>
+                        <span>Not Cash Park</span>
+                      </button>
+                    </form>
+                    {% endif %}
+                  </div>
+                </div>
+                {% endif %}
 
                 {# Inline 1-Tap Triage Strip for Ambiguous UPI Outflows (Flush Hairline — Zero Nested Cards) #}
                 {% if e.is_upi_ambiguous %}
@@ -754,8 +928,75 @@
 
   </div>
 
-  {# --- RIGHT CONTEXTUAL RAIL (4 cols on lg+): Categories, Spend Pulse, 6M Trend & Dues --- #}
+  {# --- RIGHT CONTEXTUAL RAIL (4 cols on lg+): Cash Park Lots, Categories, Spend Pulse, 6M Trend & Dues --- #}
   <div id="expInsightsColumn" class="lg:col-span-4 hidden lg:flex flex-col gap-4 min-w-0 pb-24 lg:pb-0">
+
+    {# Open Cash Park Lots Panel (shown ONLY when household has open Cash Park lots) #}
+    {% if cash_park and cash_park.open_lots %}
+    <div id="expCashParkPanel" class="v-panel !self-stretch !w-full max-w-full min-w-0 animate-up">
+      <div class="v-panel-header">
+        <h2 class="v-panel-title">
+          <span class="material-symbols-outlined text-base text-amber-400">local_atm</span>
+          Cash Park Lots
+        </h2>
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/25 tabular-nums">
+          {{ cash_park.available_balance|inr }} left
+        </span>
+      </div>
+
+      <div class="divide-y divide-[var(--v-hairline-subtle)]">
+        {% for lot in cash_park.open_lots %}
+        <div class="p-3 flex flex-col gap-2">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="text-xs font-bold text-base-content truncate">{{ lot.merchant|default:"ATM Cash Withdrawal" }}</div>
+              <div class="text-xs text-base-content/60 tabular-nums mt-0.5 truncate">
+                {% if lot.is_carryover %}
+                  <span class="text-amber-300 font-semibold">Carryover · {{ lot.txn_date|date:"j M" }}</span>
+                {% else %}
+                  {{ lot.txn_date|date:"j M" }}
+                {% endif %}
+                {% if lot.source_label %} · {{ lot.source_label }}{% endif %}
+              </div>
+            </div>
+            <div class="text-right shrink-0">
+              <div class="text-xs font-bold tabular-nums text-amber-400">{{ lot.remaining|inr }} left</div>
+              <div class="text-[11px] text-base-content/50 tabular-nums">of {{ lot.amount|inr }}</div>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <div class="exp-bar flex-1" style="--h:38"><span style="width:{{ lot.pct|default:0 }}%"></span></div>
+            <span class="text-[11px] font-semibold tabular-nums text-base-content/65 shrink-0">{{ lot.pct|default:0 }}%</span>
+            <button type="button"
+                    data-cp-open="allocate"
+                    data-cp-lot-id="{{ lot.id }}"
+                    data-cp-lot-remaining="{{ lot.remaining }}"
+                    class="v-btn v-btn-secondary !min-h-10 lg:!min-h-7 px-2.5 text-xs font-semibold gap-1 cursor-pointer shrink-0">
+              <span class="material-symbols-outlined text-xs">call_split</span>
+              <span>Allocate</span>
+            </button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="p-3 border-t border-[var(--v-hairline)] flex items-center gap-2">
+        <button type="button"
+                data-cp-open="allocate"
+                class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 flex-1 text-xs font-bold justify-center gap-1 cursor-pointer">
+          <span class="material-symbols-outlined text-sm">call_split</span>
+          <span>Allocate from Pool</span>
+        </button>
+        <button type="button"
+                data-cp-open="add-lot"
+                class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs font-semibold justify-center gap-1 cursor-pointer shrink-0">
+          <span class="material-symbols-outlined text-sm">add</span>
+          <span>Add Cash</span>
+        </button>
+      </div>
+    </div>
+    {% endif %}
 
     {# Category Burn Breakdown Panel #}
     {% if summary.categories %}
@@ -941,7 +1182,7 @@
             </form>
             {% endif %}
             <button type="button"
-                    onclick="openSubPaymentModal({{ s.pk }}, '{{ s.name|escapejs }}', '{{ s.amount }}', '{{ item.paid_total }}', '{{ item.remaining }}', '{{ month_param }}')"
+                    onclick="openSubPaymentModal({{ s.pk }}, '{{ s.name|escapejs }}', '{{ s.amount }}', '{{ item.paid_total }}', '{{ item.remaining }}', '{{ month_param }}', '{{ s.payment_mode|escapejs }}')"
                     class="v-btn v-btn-ghost !min-h-10 lg:!min-h-8 px-2 text-xs gap-1 cursor-pointer text-base-content/75 hover:text-primary"
                     title="Log a partial/custom amount or link any UPI/card payment">
               <span class="material-symbols-outlined text-sm">tune</span>
@@ -1359,6 +1600,7 @@
 
 {% include 'expenses/_expense_modal.html' %}
 {% include 'expenses/_sub_payment_modal.html' %}
+{% include 'expenses/_cash_park_modal.html' %}
 {{ payload|json_script:"expense-data" }}
 {{ quick_categories|json_script:"expense-categories-data" }}
 {{ manual_subs_meta|json_script:"expense-manual-subs-meta" }}
@@ -1493,4 +1735,5 @@ function switchExpMobileTab(tab) {
 
 {% block extra_js %}
 <script src="{% static 'js/expenses.js' %}"></script>
+<script src="{% static 'js/expenses-cash-park.js' %}"></script>
 {% endblock %}

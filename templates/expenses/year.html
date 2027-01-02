@@ -149,6 +149,53 @@
   </div>
 </section>
 
+{% if summary.cash_park and summary.cash_park.has_activity %}
+{# --- COMPACT HAIRLINE CASH PARK FY SUMMARY --- #}
+<section id="yrCashParkStrip" class="v-panel mb-5 animate-up" aria-label="Cash Park annual summary">
+  <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <span class="w-8 h-8 rounded-lg {% if summary.cash_park.available_balance > 0 %}bg-amber-500/15 text-amber-400{% else %}bg-emerald-500/15 text-emerald-400{% endif %} flex items-center justify-center shrink-0">
+        <span class="material-symbols-outlined text-base">local_atm</span>
+      </span>
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="text-sm font-semibold text-base-content">Cash Park · {{ summary.label }}</span>
+          <span class="text-xs font-semibold tabular-nums {% if summary.cash_park.available_balance > 0 %}text-amber-400{% else %}text-emerald-400{% endif %}">
+            {{ summary.cash_park.allocated_pct|default:0 }}% allocated
+          </span>
+        </div>
+        <div class="exp-bar w-36 mt-1" style="--h:{% if summary.cash_park.available_balance > 0 %}38{% else %}155{% endif %}">
+          <span style="width:{{ summary.cash_park.allocated_pct|default:0 }}%"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center divide-x divide-[var(--v-hairline)]">
+      <div class="pr-3.5">
+        <div class="v-stat-label">FY Cash Withdrawn</div>
+        <div class="text-sm font-bold tabular-nums text-base-content">{{ summary.cash_park.period_withdrawn|inr }}</div>
+      </div>
+      <div class="px-3.5">
+        <div class="v-stat-label">Allocated</div>
+        <div class="text-sm font-bold tabular-nums text-emerald-400">{{ summary.cash_park.period_allocated|inr }}</div>
+      </div>
+      <div class="pl-3.5">
+        <div class="v-stat-label">Unallocated Pool</div>
+        <div class="text-sm font-bold tabular-nums {% if summary.cash_park.available_balance > 0 %}text-amber-400{% else %}text-base-content/70{% endif %}">
+          {{ summary.cash_park.available_balance|inr }}
+        </div>
+      </div>
+    </div>
+
+    <a href="{% url 'expenses_home' %}?cash_park=1"
+       class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 shrink-0">
+      <span class="material-symbols-outlined text-sm text-amber-400">local_atm</span>
+      <span>Cash Park</span>
+    </a>
+  </div>
+</section>
+{% endif %}
+
 {% if summary.total %}
 
 {# --- ANNUAL HIGHLIGHT INSIGHTS (Ruled 4-Cell Strip) --- #}

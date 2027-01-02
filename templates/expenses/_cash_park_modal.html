@@ -1,0 +1,629 @@
+{% load indian_format %}
+{# Cash Park Allocation, Linking & Lot Management Bottom-Sheet Modal (logic in static/js/expenses-cash-park.js). #}
+<dialog id="cashParkModal"
+        class="modal modal-bottom sm:modal-middle"
+        data-available="{{ cash_park.available_balance|default:'0' }}"
+        data-total-withdrawn="{{ cash_park.total_open_withdrawn|default:'0' }}"
+        data-default-date="{{ today|date:'Y-m-d' }}">
+  <div class="modal-box max-w-xl p-0 max-h-[92dvh] flex flex-col bg-base-100 border border-[var(--v-hairline-strong)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
+
+    {# Modal Header #}
+    <div class="v-modal-header flex items-center justify-between px-5 py-3.5 border-b border-[var(--v-hairline)] bg-base-200/50 shrink-0">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-lg">local_atm</span>
+        </span>
+        <div class="min-w-0">
+          <h3 class="font-bold text-base text-base-content truncate" id="cpModalTitle">Cash Park</h3>
+          <p class="text-xs text-base-content/65 truncate tabular-nums" id="cpModalBalanceSub">
+            {% if cash_park and cash_park.total_open_withdrawn > 0 %}
+              {{ cash_park.available_balance|inr }} unallocated of {{ cash_park.total_open_withdrawn|inr }}
+            {% elif cash_park and cash_park.available_balance > 0 %}
+              {{ cash_park.available_balance|inr }} unallocated
+            {% else %}
+              Park ATM withdrawals &amp; split cash spends
+            {% endif %}
+          </p>
+        </div>
+      </div>
+      <button type="button"
+              class="v-icon-btn btn btn-ghost btn-sm btn-circle !min-h-11 !min-w-11 lg:!min-h-9 lg:!min-w-9 text-base-content/60 hover:text-base-content cursor-pointer"
+              onclick="closeModal('cashParkModal')"
+              aria-label="Close">
+        <span class="material-symbols-outlined text-lg">close</span>
+      </button>
+    </div>
+
+    {# Segmented Tab Track (Flush Hairline) #}
+    <div class="px-5 py-2.5 border-b border-[var(--v-hairline)] bg-base-200/30 shrink-0">
+      <div class="grid grid-cols-3 p-1 bg-base-300/60 rounded-xl border border-[var(--v-hairline)] text-xs font-semibold gap-1"
+           role="tablist"
+           aria-label="Cash Park actions">
+        <button type="button"
+                role="tab"
+                id="cpTabBtnAllocate"
+                data-cp-tab="allocate"
+                aria-selected="true"
+                aria-controls="cpPanelAllocate"
+                class="v-segmented-item !min-h-11 lg:!min-h-8 px-2 rounded-lg transition-all bg-base-100 text-primary shadow-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1">
+          <span class="material-symbols-outlined text-sm">call_split</span>
+          <span class="truncate">Split / New</span>
+        </button>
+        <button type="button"
+                role="tab"
+                id="cpTabBtnLink"
+                data-cp-tab="link"
+                aria-selected="false"
+                aria-controls="cpPanelLink"
+                class="v-segmented-item !min-h-11 lg:!min-h-8 px-2 rounded-lg transition-all opacity-70 hover:opacity-100 cursor-pointer inline-flex items-center justify-center gap-1">
+          <span class="material-symbols-outlined text-sm">link</span>
+          <span class="truncate">Link Cash{% if cash_park_linkable_expenses %} <span class="tabular-nums opacity-75">({{ cash_park_linkable_expenses|length }})</span>{% endif %}</span>
+        </button>
+        <button type="button"
+                role="tab"
+                id="cpTabBtnAddLot"
+                data-cp-tab="add-lot"
+                aria-selected="false"
+                aria-controls="cpPanelAddLot"
+                class="v-segmented-item !min-h-11 lg:!min-h-8 px-2 rounded-lg transition-all opacity-70 hover:opacity-100 cursor-pointer inline-flex items-center justify-center gap-1">
+          <span class="material-symbols-outlined text-sm">local_atm</span>
+          <span class="truncate">Add Cash</span>
+        </button>
+      </div>
+    </div>
+
+    {# Scrollable Modal Body #}
+    <div class="overflow-y-auto px-5 py-4 flex flex-col gap-4 scrollbar-thin flex-1 min-h-0">
+
+      {# ── TAB 1: SPLIT / NEW EXPENSE ────────────────────────────── #}
+      <div id="cpPanelAllocate" data-cp-panel="allocate" role="tabpanel" aria-labelledby="cpTabBtnAllocate" class="flex flex-col gap-3.5">
+        <form method="post" id="cpAllocateForm" action="{% url 'expenses_cash_park_allocate' %}" class="flex flex-col gap-3.5">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+          {# Live Allocation Balance Bar #}
+          <div id="cpAllocStatusBar" class="px-3.5 py-2.5 rounded-xl bg-[var(--v-elevated)] border border-[var(--v-hairline)] flex flex-col gap-1.5">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <span id="cpAllocCounterText" class="text-xs font-semibold tabular-nums text-base-content">
+                Allocating ₹0 of {{ cash_park.available_balance|default:0|inr }} · {{ cash_park.available_balance|default:0|inr }} left
+              </span>
+              <span id="cpAllocScopeBadge" class="text-xs font-semibold tabular-nums text-amber-300">
+                FIFO Pool
+              </span>
+            </div>
+            <div id="cpAllocProgressTrack" class="exp-bar w-full" style="--h:38">
+              <span id="cpAllocProgressFill" style="width:0%"></span>
+            </div>
+            <p id="cpAllocOverWarn" class="hidden text-xs font-medium leading-snug tabular-nums"></p>
+          </div>
+
+          {% if not cash_park or not cash_park.available_balance or cash_park.available_balance <= 0 %}
+          <div class="px-3.5 py-3 rounded-xl bg-amber-500/8 border border-amber-500/25 flex items-center justify-between gap-3 flex-wrap text-xs">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="material-symbols-outlined text-base text-amber-400 shrink-0">local_atm</span>
+              <span class="text-base-content/85">No unallocated cash in Cash Park right now.</span>
+            </div>
+            <button type="button"
+                    data-cp-switch-tab="add-lot"
+                    class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs font-semibold cursor-pointer shrink-0">
+              + Add Cash Lot
+            </button>
+          </div>
+          {% endif %}
+
+          {# 1-Tap Recurring Cash Bills Due Chips #}
+          {% if cash_park_pending_subs %}
+          <div class="flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-base-content/75 flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-sm text-violet-400">subscriptions</span>
+                <span>Recurring Bills Due</span>
+              </span>
+              <span class="text-xs text-base-content/50">1-tap pre-fill</span>
+            </div>
+            <div id="cpPendingSubsChips" class="flex flex-wrap gap-1.5">
+              {% for sub in cash_park_pending_subs %}
+              <button type="button"
+                      data-cp-sub-chip="1"
+                      data-sub-id="{{ sub.id }}"
+                      data-sub-name="{{ sub.name }}"
+                      data-sub-cat="{{ sub.category_id|default:'' }}"
+                      data-sub-cat-name="{{ sub.category_name|default:'' }}"
+                      data-sub-amount="{{ sub.remaining_amount }}"
+                      data-sub-monthly="{{ sub.monthly_amount }}"
+                      data-sub-has-placeholder="{{ sub.has_manual_placeholder|yesno:'1,0' }}"
+                      data-sub-placeholder-id="{{ sub.placeholder_expense_id|default:'' }}"
+                      data-sub-mode="{{ sub.payment_mode|default:'CASH' }}"
+                      class="filter-pill !min-h-11 lg:!min-h-8 text-xs tabular-nums cursor-pointer gap-1.5"
+                      title="{% if sub.has_manual_placeholder %}Manual cash entry already exists this month — tap to link instead of duplicating{% else %}Fill split row for {{ sub.name }} ({{ sub.remaining_amount|inr }} remaining){% endif %}">
+                <span class="material-symbols-outlined text-xs text-violet-400">payments</span>
+                <span>{{ sub.name }}</span>
+                <span class="opacity-75">{{ sub.remaining_amount|inr_compact }}</span>
+                {% if sub.has_manual_placeholder %}
+                <span class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" aria-hidden="true"></span>
+                {% endif %}
+              </button>
+              {% endfor %}
+            </div>
+
+            {# Inline Warning when Recurring Bill Already Has Manual Placeholder This Month #}
+            <div id="cpPlaceholderWarn" class="hidden p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs flex-col gap-2">
+              <div class="flex items-start gap-2">
+                <span class="material-symbols-outlined text-base text-amber-400 shrink-0 mt-0.5">warning</span>
+                <p id="cpPlaceholderWarnText" class="text-base-content/90 leading-snug"></p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button"
+                        id="cpPlaceholderJumpBtn"
+                        class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold gap-1 cursor-pointer">
+                  <span class="material-symbols-outlined text-sm">link</span>
+                  <span>Link Existing Entry</span>
+                </button>
+                <button type="button"
+                        id="cpPlaceholderProceedBtn"
+                        class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs cursor-pointer">
+                  Add extra split anyway
+                </button>
+              </div>
+            </div>
+          </div>
+          {% endif %}
+
+          {# Quick Amount Chips #}
+          <div id="cpQuickAmtBar" class="flex items-center gap-1.5 flex-wrap">
+            <span class="text-xs font-semibold text-base-content/60 mr-0.5">Quick:</span>
+            <button type="button" data-cp-quick-amt="500" class="filter-pill !min-h-11 lg:!min-h-7 text-xs tabular-nums cursor-pointer">₹500</button>
+            <button type="button" data-cp-quick-amt="1000" class="filter-pill !min-h-11 lg:!min-h-7 text-xs tabular-nums cursor-pointer">₹1,000</button>
+            <button type="button" id="cpQuickLotLeft" data-cp-quick-amt="lot_left" class="filter-pill !min-h-11 lg:!min-h-7 text-xs tabular-nums cursor-pointer hidden">Lot Left</button>
+            <button type="button" id="cpQuickFullPool" data-cp-quick-amt="full_pool" class="filter-pill !min-h-11 lg:!min-h-7 text-xs tabular-nums cursor-pointer">Full Pool</button>
+          </div>
+
+          {# Dynamic Multi-Split Rows (Hairline-divided, zero nested cards) #}
+          <div id="cpSplitRows" class="divide-y divide-[var(--v-hairline)] border border-[var(--v-hairline)] rounded-xl overflow-hidden bg-[var(--v-sheet)]">
+            <div class="p-3.5 flex flex-col gap-2.5" data-cp-split-row>
+              <input type="hidden" name="split_manual_sub_id" value="" data-cp-field="sub_id">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="text-xs font-semibold text-base-content/70 tabular-nums" data-cp-row-label>Split #1</span>
+                  <span class="hidden inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 max-w-[180px]" data-cp-sub-tag>
+                    <span class="material-symbols-outlined text-xs shrink-0">subscriptions</span>
+                    <span class="truncate" data-cp-sub-tag-name></span>
+                    <button type="button" data-cp-clear-sub class="inline-flex items-center justify-center hover:text-rose-400 cursor-pointer bg-transparent border-0 p-0" aria-label="Unlink recurring bill from split">
+                      <span class="material-symbols-outlined text-xs">close</span>
+                    </button>
+                  </span>
+                </div>
+                <button type="button"
+                        data-cp-remove-row
+                        class="hidden v-icon-btn btn btn-ghost btn-xs !min-h-11 !min-w-11 lg:!min-h-7 lg:!min-w-7 text-base-content/50 hover:text-rose-400 cursor-pointer"
+                        aria-label="Remove split row"
+                        title="Remove split">
+                  <span class="material-symbols-outlined text-base">close</span>
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <label class="sm:col-span-7 flex flex-col gap-1">
+                  <span class="text-xs font-semibold text-base-content/70">Merchant / Spend</span>
+                  <input type="text"
+                         name="split_merchant"
+                         data-cp-field="merchant"
+                         required
+                         maxlength="120"
+                         list="expMerchantList"
+                         placeholder="e.g. Cook, Groceries, Auto"
+                         autocomplete="off"
+                         class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-sm">
+                </label>
+                <label class="sm:col-span-5 flex flex-col gap-1">
+                  <span class="text-xs font-semibold text-base-content/70">Amount (₹)</span>
+                  <div class="relative">
+                    <span class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-sm font-bold opacity-55 z-10">₹</span>
+                    <input type="text"
+                           name="split_amount"
+                           data-cp-field="amount"
+                           inputmode="decimal"
+                           required
+                           placeholder="0"
+                           autocomplete="off"
+                           class="v-input input input-bordered w-full min-h-11 lg:min-h-9 !pl-7 !pr-2.5 bg-base-100 rounded-lg text-base sm:text-sm font-bold tabular-nums">
+                  </div>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <label class="sm:col-span-5 flex flex-col gap-1">
+                  <span class="text-xs font-semibold text-base-content/70">Category</span>
+                  <select name="split_category_id"
+                          data-cp-field="category"
+                          class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs cursor-pointer">
+                    <option value="">Uncategorised</option>
+                    {% for c in spend_categories %}
+                    <option value="{{ c.pk }}">{{ c.name }}</option>
+                    {% endfor %}
+                  </select>
+                </label>
+                <label class="sm:col-span-3 flex flex-col gap-1">
+                  <span class="text-xs font-semibold text-base-content/70">Date</span>
+                  <input type="date"
+                         name="split_date"
+                         data-cp-field="date"
+                         value="{{ today|date:'Y-m-d' }}"
+                         class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs tabular-nums">
+                </label>
+                <label class="sm:col-span-4 flex flex-col gap-1">
+                  <span class="text-xs font-semibold text-base-content/70">Notes</span>
+                  <input type="text"
+                         name="split_notes"
+                         data-cp-field="notes"
+                         maxlength="255"
+                         placeholder="Optional"
+                         class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <button type="button"
+                    id="cpAddSplitBtn"
+                    class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs font-semibold gap-1 cursor-pointer">
+              <span class="material-symbols-outlined text-sm">add</span>
+              <span>Add another split</span>
+            </button>
+            <span class="text-xs text-base-content/55 tabular-nums" id="cpSplitCountHint">1 split</span>
+          </div>
+
+          {# Subtle Source Lot Selector Disclosure #}
+          <details id="cpSourceDetails" class="text-xs bg-base-200/50 rounded-xl px-3.5 py-2 border border-[var(--v-hairline)] group">
+            <summary class="cursor-pointer font-semibold text-base-content/75 hover:text-base-content min-h-11 lg:min-h-8 flex items-center justify-between gap-2 list-none">
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class="material-symbols-outlined text-sm text-amber-400 shrink-0">local_atm</span>
+                <span class="truncate">Source: <strong id="cpSourceSummaryText" class="text-base-content">Auto (FIFO — oldest lot first)</strong></span>
+              </span>
+              <span class="material-symbols-outlined text-sm opacity-50 group-open:rotate-180 transition-transform shrink-0">expand_more</span>
+            </summary>
+            <div class="pt-2.5 pb-1 mt-1 border-t border-[var(--v-hairline)] flex flex-col gap-2">
+              <select name="withdrawal_id"
+                      id="cpWithdrawalSelect"
+                      aria-label="Source Cash Park withdrawal lot"
+                      class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs tabular-nums cursor-pointer">
+                <option value="" data-remaining="{{ cash_park.available_balance|default:'0' }}" data-label="Auto (FIFO — oldest lot first)">Auto (FIFO — oldest lot first)</option>
+                {% if cash_park and cash_park.open_lots %}
+                  {% for lot in cash_park.open_lots %}
+                  <option value="{{ lot.id }}"
+                          data-remaining="{{ lot.remaining }}"
+                          data-label="{{ lot.txn_date|date:'j M' }} · {{ lot.merchant|truncatechars:22 }}">
+                    {{ lot.txn_date|date:"j M" }} · {{ lot.merchant|truncatechars:24 }} · {{ lot.remaining|inr }} left{% if lot.is_carryover %} (Carryover){% endif %}
+                  </option>
+                  {% endfor %}
+                {% endif %}
+              </select>
+              <label id="cpStrictLotRow" class="hidden items-center gap-2 cursor-pointer text-xs text-base-content/75 min-h-9 lg:min-h-6">
+                <input type="checkbox" name="strict_lot" id="cpStrictLotCb" value="1" class="checkbox checkbox-xs checkbox-primary rounded shrink-0">
+                <span>Strictly use only this lot (do not overflow FIFO into other open lots)</span>
+              </label>
+            </div>
+          </details>
+
+          <button type="submit"
+                  id="cpAllocateSubmitBtn"
+                  {% if not cash_park or not cash_park.available_balance or cash_park.available_balance <= 0 %}disabled{% endif %}
+                  class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 w-full justify-center text-xs font-bold gap-1.5 cursor-pointer">
+            <span class="material-symbols-outlined text-base">call_split</span>
+            <span id="cpAllocateSubmitText">Allocate Cash</span>
+          </button>
+        </form>
+      </div>
+
+      {# ── TAB 2: LINK EXISTING CASH ─────────────────────────────── #}
+      <div id="cpPanelLink" data-cp-panel="link" role="tabpanel" aria-labelledby="cpTabBtnLink" class="hidden flex-col gap-3">
+        <p class="text-xs text-base-content/65 leading-relaxed">
+          Fund an existing manual or cash expense from Cash Park without creating a duplicate ledger entry.
+        </p>
+
+        {% if cash_park and cash_park.open_lots %}
+        <label class="flex flex-col gap-1">
+          <span class="text-xs font-semibold text-base-content/70">Deduct From</span>
+          <select id="cpLinkLotSelect"
+                  class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-xs tabular-nums cursor-pointer">
+            <option value="">Auto (FIFO — oldest lot first)</option>
+            {% for lot in cash_park.open_lots %}
+            <option value="{{ lot.id }}">
+              {{ lot.txn_date|date:"j M" }} · {{ lot.merchant|truncatechars:24 }} · {{ lot.remaining|inr }} left{% if lot.is_carryover %} (Carryover){% endif %}
+            </option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endif %}
+
+        {% if cash_park_linkable_expenses %}
+        <div class="divide-y divide-[var(--v-hairline-subtle)] border border-[var(--v-hairline)] rounded-xl overflow-hidden bg-[var(--v-sheet)]">
+          {% for le in cash_park_linkable_expenses %}
+          <div data-cp-linkable-id="{{ le.id }}"
+               class="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-[var(--v-hover)] transition-colors">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-xs sm:text-sm font-bold text-base-content truncate">{{ le.merchant|default:"Cash Expense" }}</span>
+                {% if le.manual_sub_name %}
+                <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 leading-none">
+                  <span class="material-symbols-outlined text-xs">subscriptions</span>{{ le.manual_sub_name }}
+                </span>
+                {% endif %}
+                {% if le.category_name %}
+                <span class="px-1.5 py-0.5 rounded-md text-[11px] font-medium bg-base-200/80 border border-[var(--v-hairline)] text-base-content/75 leading-none">
+                  {{ le.category_name }}
+                </span>
+                {% endif %}
+              </div>
+              <div class="text-xs text-base-content/60 tabular-nums mt-0.5">
+                {{ le.txn_date|date:"j M" }} · <strong class="text-base-content">{{ le.unfunded|inr }}</strong>{% if le.funded > 0 %} unfunded of {{ le.amount|inr }}{% endif %}
+              </div>
+            </div>
+
+            <form method="post" action="{% url 'expenses_cash_park_link' %}" class="shrink-0">
+              {% csrf_token %}
+              <input type="hidden" name="expense_id" value="{{ le.id }}">
+              <input type="hidden" name="withdrawal_id" value="" data-cp-link-withdrawal>
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit"
+                      {% if not cash_park or not cash_park.available_balance or cash_park.available_balance <= 0 %}disabled{% endif %}
+                      class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold gap-1 cursor-pointer">
+                <span class="material-symbols-outlined text-sm">link</span>
+                <span>Link</span>
+              </button>
+            </form>
+          </div>
+          {% endfor %}
+        </div>
+        {% else %}
+        <div class="v-empty py-8 px-4 text-center flex flex-col items-center gap-2 rounded-xl border border-[var(--v-hairline)] bg-[var(--v-sheet)]">
+          <span class="material-symbols-outlined text-2xl opacity-45">link_off</span>
+          <p class="text-xs font-semibold text-base-content/80">No unlinked cash expenses in this period</p>
+          <p class="text-xs text-base-content/55 max-w-xs">Log a fresh spend straight from your Cash Park balance instead.</p>
+          <button type="button"
+                  data-cp-switch-tab="allocate"
+                  class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs font-semibold mt-1 cursor-pointer">
+            Switch to Split / New
+          </button>
+        </div>
+        {% endif %}
+      </div>
+
+      {# ── TAB 3: ADD CASH LOT ───────────────────────────────────── #}
+      <div id="cpPanelAddLot" data-cp-panel="add-lot" role="tabpanel" aria-labelledby="cpTabBtnAddLot" class="hidden flex-col gap-3">
+        <p class="text-xs text-base-content/65 leading-relaxed">
+          Manually park cash on hand (ATM withdrawal without email alert or cash pool) so you can split expenses against it.
+        </p>
+
+        <form method="post" id="cpAddLotForm" action="{% url 'expenses_cash_park_add_lot' %}" class="flex flex-col gap-3">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+          <div class="flex flex-col gap-1">
+            <label for="cpAddLotAmount" class="text-xs font-semibold text-base-content/75">Cash Amount (₹)</label>
+            <div class="relative">
+              <span class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-lg font-bold opacity-55 z-10">₹</span>
+              <input type="text"
+                     name="amount"
+                     id="cpAddLotAmount"
+                     inputmode="decimal"
+                     required
+                     placeholder="e.g. 15000"
+                     autocomplete="off"
+                     class="v-input input input-bordered w-full min-h-11 lg:min-h-10 !pl-9 !pr-3 text-lg font-extrabold tabular-nums bg-base-100 rounded-xl">
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="flex flex-col gap-1">
+              <span class="text-xs font-semibold text-base-content/75">Withdrawal Date</span>
+              <input type="date"
+                     name="txn_date"
+                     id="cpAddLotDate"
+                     value="{{ today|date:'Y-m-d' }}"
+                     class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm tabular-nums">
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-xs font-semibold text-base-content/75">Label / Source</span>
+              <input type="text"
+                     name="merchant"
+                     id="cpAddLotMerchant"
+                     value="Cash Withdrawal"
+                     maxlength="120"
+                     placeholder="Cash Withdrawal"
+                     class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm">
+            </label>
+          </div>
+
+          {% if payment_sources %}
+          <label class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-base-content/75">Account / Card (Optional)</span>
+            <select name="payment_source_id"
+                    id="cpAddLotSource"
+                    class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-xs cursor-pointer">
+              <option value="">Default Cash / Bank</option>
+              {% for s in payment_sources %}
+              <option value="{{ s.pk }}">{{ s.display_name }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          {% endif %}
+
+          <label class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-base-content/75">Notes (Optional)</span>
+            <input type="text"
+                   name="notes"
+                   id="cpAddLotNotes"
+                   maxlength="255"
+                   placeholder="e.g. ATM near home, monthly household cash"
+                   class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-xl text-base sm:text-sm">
+          </label>
+
+          <button type="submit"
+                  class="v-btn v-btn-primary !min-h-11 lg:!min-h-9 w-full justify-center text-xs font-bold gap-1.5 cursor-pointer mt-1">
+            <span class="material-symbols-outlined text-base">local_atm</span>
+            <span>Add to Cash Park</span>
+          </button>
+        </form>
+      </div>
+
+      {# ── FOOTER DISCLOSURE: RETURN / CLOSE REMAINDER ───────────── #}
+      {% if cash_park and cash_park.open_lots %}
+      <details id="cpCloseRemainderDetails" class="pt-3 border-t border-[var(--v-hairline)] text-xs group">
+        <summary class="cursor-pointer font-semibold text-base-content/70 hover:text-base-content min-h-11 lg:min-h-8 flex items-center justify-between gap-2 list-none">
+          <span class="flex items-center gap-1.5">
+            <span class="material-symbols-outlined text-sm text-base-content/60">undo</span>
+            <span>Return / Close Remainder</span>
+            <span class="text-base-content/45 font-normal">(CDM redeposit)</span>
+          </span>
+          <span class="material-symbols-outlined text-sm opacity-50 group-open:rotate-180 transition-transform">expand_more</span>
+        </summary>
+
+        <form method="post"
+              id="cpCloseRemainderForm"
+              action="{% url 'expenses_cash_park_close' cash_park.open_lots.0.id %}"
+              data-close-url-template="{% url 'expenses_cash_park_close' 0 %}"
+              class="pt-3 flex flex-col gap-2.5">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+          <input type="hidden" name="action" id="cpCloseActionInput" value="close">
+
+          <p class="text-xs text-base-content/60 leading-snug">
+            Reversibly close unused cash on a lot (e.g., deposited back to bank) without counting it as spend.
+          </p>
+
+          <label class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-base-content/70">Select Lot</span>
+            <select id="cpCloseLotSelect"
+                    class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs tabular-nums cursor-pointer">
+              {% for lot in cash_park.open_lots %}
+              <option value="{{ lot.id }}"
+                      data-close-url="{% url 'expenses_cash_park_close' lot.id %}"
+                      data-remaining="{{ lot.remaining }}"
+                      data-closed="{{ lot.closed|default:'0' }}">
+                {{ lot.txn_date|date:"j M" }} · {{ lot.merchant|truncatechars:22 }} · {{ lot.remaining|inr }} left{% if lot.closed > 0 %} ({{ lot.closed|inr }} closed){% endif %}
+              </option>
+              {% endfor %}
+            </select>
+          </label>
+
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+            <label class="sm:col-span-6 flex flex-col gap-1">
+              <span class="text-xs font-semibold text-base-content/70">Partial Amount (Optional)</span>
+              <input type="text"
+                     name="amount"
+                     id="cpCloseAmountInput"
+                     inputmode="decimal"
+                     placeholder="Blank = full remainder"
+                     autocomplete="off"
+                     class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs tabular-nums">
+            </label>
+            <div class="sm:col-span-6 flex items-center gap-2">
+              <button type="submit"
+                      id="cpCloseLotSubmitBtn"
+                      class="v-btn v-btn-secondary !min-h-11 lg:!min-h-9 flex-1 text-xs font-semibold justify-center gap-1 cursor-pointer">
+                <span class="material-symbols-outlined text-sm">undo</span>
+                <span>Close Remainder</span>
+              </button>
+              <button type="button"
+                      id="cpReopenLotBtn"
+                      class="hidden v-btn v-btn-ghost !min-h-11 lg:!min-h-9 px-2.5 text-xs text-amber-300 hover:bg-amber-500/10 cursor-pointer shrink-0">
+                Reopen
+              </button>
+            </div>
+          </div>
+        </form>
+      </details>
+      {% endif %}
+
+    </div>
+  </div>
+  <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+
+{# Cloneable template for additional split rows #}
+<template id="cpSplitRowTemplate">
+  <div class="p-3.5 flex flex-col gap-2.5" data-cp-split-row>
+    <input type="hidden" name="split_manual_sub_id" value="" data-cp-field="sub_id">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="text-xs font-semibold text-base-content/70 tabular-nums" data-cp-row-label>Split #2</span>
+        <span class="hidden inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/25 max-w-[180px]" data-cp-sub-tag>
+          <span class="material-symbols-outlined text-xs shrink-0">subscriptions</span>
+          <span class="truncate" data-cp-sub-tag-name></span>
+          <button type="button" data-cp-clear-sub class="inline-flex items-center justify-center hover:text-rose-400 cursor-pointer bg-transparent border-0 p-0" aria-label="Unlink recurring bill from split">
+            <span class="material-symbols-outlined text-xs">close</span>
+          </button>
+        </span>
+      </div>
+      <button type="button"
+              data-cp-remove-row
+              class="v-icon-btn btn btn-ghost btn-xs !min-h-11 !min-w-11 lg:!min-h-7 lg:!min-w-7 text-base-content/50 hover:text-rose-400 cursor-pointer"
+              aria-label="Remove split row"
+              title="Remove split">
+        <span class="material-symbols-outlined text-base">close</span>
+      </button>
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+      <label class="sm:col-span-7 flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/70">Merchant / Spend</span>
+        <input type="text"
+               name="split_merchant"
+               data-cp-field="merchant"
+               required
+               maxlength="120"
+               list="expMerchantList"
+               placeholder="e.g. Maid, Vegetables, Auto"
+               autocomplete="off"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-sm">
+      </label>
+      <label class="sm:col-span-5 flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/70">Amount (₹)</span>
+        <div class="relative">
+          <span class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-sm font-bold opacity-55 z-10">₹</span>
+          <input type="text"
+                 name="split_amount"
+                 data-cp-field="amount"
+                 inputmode="decimal"
+                 required
+                 placeholder="0"
+                 autocomplete="off"
+                 class="v-input input input-bordered w-full min-h-11 lg:min-h-9 !pl-7 !pr-2.5 bg-base-100 rounded-lg text-base sm:text-sm font-bold tabular-nums">
+        </div>
+      </label>
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+      <label class="sm:col-span-5 flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/70">Category</span>
+        <select name="split_category_id"
+                data-cp-field="category"
+                class="v-input select select-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs cursor-pointer">
+          <option value="">Uncategorised</option>
+          {% for c in spend_categories %}
+          <option value="{{ c.pk }}">{{ c.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="sm:col-span-3 flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/70">Date</span>
+        <input type="date"
+               name="split_date"
+               data-cp-field="date"
+               value="{{ today|date:'Y-m-d' }}"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs tabular-nums">
+      </label>
+      <label class="sm:col-span-4 flex flex-col gap-1">
+        <span class="text-xs font-semibold text-base-content/70">Notes</span>
+        <input type="text"
+               name="split_notes"
+               data-cp-field="notes"
+               maxlength="255"
+               placeholder="Optional"
+               class="v-input input input-bordered w-full min-h-11 lg:min-h-9 bg-base-100 rounded-lg text-base sm:text-xs">
+      </label>
+    </div>
+  </div>
+</template>
