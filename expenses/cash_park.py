@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 ZERO = Decimal('0.00')
 QUANT = Decimal('0.01')
+MAX_AMOUNT = Decimal('9999999999.99')
 INVESTMENT_CATEGORY = 'Investments'
 CASH_WALLET_LABEL = 'Cash Wallet'
 
@@ -32,7 +33,7 @@ def _gf(qs: QuerySet, group: AccountGroup | None) -> QuerySet:
     return qs.filter(group=group)
 
 
-def _q2(value: Decimal | str | int | float) -> Decimal:
+def _q2(value: Decimal | str | int | float, *, check_max: bool = True) -> Decimal:
     """Quantize a numeric value to 2 decimal places as Decimal."""
     try:
         dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
@@ -40,7 +41,15 @@ def _q2(value: Decimal | str | int | float) -> Decimal:
         raise CashParkError('Enter a valid amount.') from exc
     if not dec.is_finite():
         raise CashParkError('Enter a valid amount.')
-    return dec.quantize(QUANT)
+    if check_max and abs(dec) > MAX_AMOUNT:
+        raise CashParkError(f'Amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
+    try:
+        quantized = dec.quantize(QUANT)
+    except InvalidOperation as exc:
+        raise CashParkError('Enter a valid amount.') from exc
+    if check_max and abs(quantized) > MAX_AMOUNT:
+        raise CashParkError(f'Amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
+    return quantized
 
 
 def _maybe_lock(qs: QuerySet) -> QuerySet:
@@ -368,14 +377,14 @@ def cash_park_summary(
             period_lots.append(info)
             relevant_lots[lot.pk] = info
 
-    available_balance = _q2(sum((l['remaining'] for l in open_lots), ZERO))
-    total_open_withdrawn = _q2(sum((l['amount'] for l in open_lots), ZERO))
-    total_open_allocated = _q2(sum((l['allocated'] for l in open_lots), ZERO))
+    available_balance = _q2(sum((l['remaining'] for l in open_lots), ZERO), check_max=False)
+    total_open_withdrawn = _q2(sum((l['amount'] for l in open_lots), ZERO), check_max=False)
+    total_open_allocated = _q2(sum((l['allocated'] for l in open_lots), ZERO), check_max=False)
 
-    period_withdrawn = _q2(sum((l['amount'] for l in period_lots), ZERO))
-    period_allocated = _q2(sum((l['allocated'] for l in period_lots), ZERO))
-    period_closed = _q2(sum((l['closed'] for l in period_lots), ZERO))
-    period_remaining = _q2(sum((l['remaining'] for l in period_lots), ZERO))
+    period_withdrawn = _q2(sum((l['amount'] for l in period_lots), ZERO), check_max=False)
+    period_allocated = _q2(sum((l['allocated'] for l in period_lots), ZERO), check_max=False)
+    period_closed = _q2(sum((l['closed'] for l in period_lots), ZERO), check_max=False)
+    period_remaining = _q2(sum((l['remaining'] for l in period_lots), ZERO), check_max=False)
 
     period_spent = (
         _gf(
@@ -391,7 +400,7 @@ def cash_park_summary(
         ).aggregate(t=Sum('amount'))['t']
         or ZERO
     )
-    period_spent = _q2(period_spent)
+    period_spent = _q2(period_spent, check_max=False)
 
     rel_withdrawn = sum((l['amount'] for l in relevant_lots.values()), ZERO)
     rel_used = sum((l['allocated'] + l['closed'] for l in relevant_lots.values()), ZERO)
@@ -463,7 +472,7 @@ def _locked_open_lots(
         if rem > ZERO:
             available_lots.append([lot, rem])
             total_available += rem
-    return available_lots, _q2(total_available)
+    return available_lots, _q2(total_available, check_max=False)
 
 
 def _parse_split_date(raw: Any, fallback: datetime.date) -> datetime.date:
@@ -598,7 +607,7 @@ def allocate_new_expenses_from_cash_park(
         })
         total_requested += amt
 
-    total_requested = _q2(total_requested)
+    total_requested = _q2(total_requested, check_max=False)
 
     from .ingestion import manual_merchant
     from .subscriptions import log_manual_subscription_expense
@@ -701,7 +710,7 @@ def allocate_new_expenses_from_cash_park(
         'expenses': created_expenses,
         'allocations': pending_allocs,
         'allocated_total': total_requested,
-        'available_balance': _q2(total_available - total_requested),
+        'available_balance': _q2(total_available - total_requested, check_max=False),
     }
 
 
@@ -809,7 +818,7 @@ def link_existing_expense_to_cash_park(
         'expense': locked_exp,
         'allocations': touched,
         'linked_amount': target,
-        'available_balance': _q2(total_available - target),
+        'available_balance': _q2(total_available - target, check_max=False),
     }
 
 

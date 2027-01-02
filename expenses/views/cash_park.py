@@ -11,6 +11,7 @@ from django.views.decorators.http import require_POST
 from pftracker.utils import safe_redirect
 
 from ..cash_park import (
+    MAX_AMOUNT,
     ZERO,
     CashParkError,
     _get_transfers_category,
@@ -40,11 +41,21 @@ def _clean_decimal(raw: str | None) -> Decimal | None:
     if not text:
         return None
     try:
-        val = Decimal(text).quantize(Decimal('0.01'))
+        dec = Decimal(text)
     except (InvalidOperation, ValueError) as exc:
         raise CashParkError('Enter a valid amount.') from exc
-    if not val.is_finite() or val <= ZERO:
+    if not dec.is_finite() or dec <= ZERO:
         raise CashParkError('Amount must be greater than zero.')
+    if dec > MAX_AMOUNT:
+        raise CashParkError(f'Amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
+    try:
+        val = dec.quantize(Decimal('0.01'))
+    except InvalidOperation as exc:
+        raise CashParkError('Enter a valid amount.') from exc
+    if val <= ZERO:
+        raise CashParkError('Amount must be greater than zero.')
+    if val > MAX_AMOUNT:
+        raise CashParkError(f'Amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
     return val
 
 

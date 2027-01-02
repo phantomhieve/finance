@@ -24,6 +24,7 @@ from ..cash_park import (
     annotate_feed_cash_park,
     cleanup_allocations_for_soft_deleted_expense,
     cleanup_allocations_for_soft_deleted_expenses,
+    get_or_create_cash_payment_source,
     link_existing_expense_to_cash_park,
     linkable_cash_expenses,
     lot_allocated_amount,
@@ -338,6 +339,11 @@ def expenses_home(request):
             )
             if prog['status'] in ('PENDING', 'PARTIAL'):
                 rem_amt = prog['remaining'] if prog['remaining'] > Decimal('0.00') else s.amount
+                has_unfunded_placeholder = bool(
+                    prog['has_manual_placeholder']
+                    and placeholder is not None
+                    and placeholder_unfunded > Decimal('0.00')
+                )
                 cash_park_pending_subs.append({
                     'id': s.pk,
                     'name': s.name,
@@ -345,8 +351,8 @@ def expenses_home(request):
                     'category_name': s.category.name if s.category_id and s.category else '',
                     'remaining_amount': rem_amt,
                     'monthly_amount': s.amount,
-                    'has_manual_placeholder': prog['has_manual_placeholder'],
-                    'placeholder_expense_id': placeholder.pk if placeholder is not None else None,
+                    'has_manual_placeholder': has_unfunded_placeholder,
+                    'placeholder_expense_id': placeholder.pk if has_unfunded_placeholder else None,
                     'payment_mode': s.payment_mode,
                 })
             elif prog['status'] == 'CASH' and prog['has_manual_placeholder'] and placeholder_unfunded > Decimal('0.00'):
@@ -547,12 +553,17 @@ def _save_expense(request, form, previous_category=None, creating=False, previou
             obj.emi_component = ''
     new_category = obj.category
     if not creating and obj.is_cash_park:
+        if obj.direction != 'DEBIT':
+            raise CashParkError(
+                'Unpark this Cash Park withdrawal before changing its direction.'
+            )
+        if new_category is None or new_category.name != 'Transfers':
+            raise CashParkError(
+                'Unpark this Cash Park withdrawal before recategorising.'
+            )
+        obj.manual_subscription = None
         allocated = lot_allocated_amount(obj.group, obj.pk)
         closed = max(Decimal('0.00'), obj.cash_park_closed_amount or Decimal('0.00'))
-        if obj.direction != 'DEBIT' and (allocated > Decimal('0.00') or closed > Decimal('0.00')):
-            raise CashParkError(
-                'Cannot change direction of a Cash Park withdrawal that has allocations or closed balance.'
-            )
         if obj.net_amount < allocated + closed:
             raise CashParkError(
                 f'Amount cannot be less than ₹{allocated + closed:,.0f} already allocated or closed from this Cash Park withdrawal.'
@@ -599,7 +610,7 @@ def _save_expense(request, form, previous_category=None, creating=False, previou
         _expenses(request).filter(
             is_emi=True, emi_reference=obj.emi_reference
         ).exclude(pk=obj.pk).update(emi_total_installments=obj.emi_total_installments)
-    if new_category and (creating or new_category.pk != previous_category or remember):
+    if new_category and not obj.is_cash_park and (creating or new_category.pk != previous_category or remember):
         res = learn_category_detailed(obj, new_category, request.user, apply_to_similar=bool(remember), learn_rule=True)
         if res.rule_status == 'conflicted':
             cats_str = ' / '.join(res.conflict_categories[:4])
@@ -664,6 +675,16 @@ def expense_add(request):
                 cp_linked = res['linked_amount']
             except CashParkError:
                 cp_linked = Decimal('0.00')
+            if cp_linked > Decimal('0.00'):
+                update_fields = ['updated_at']
+                if not obj.channel or obj.channel == 'OTHER':
+                    obj.channel = 'CASH'
+                    update_fields.append('channel')
+                if not obj.payment_source_id:
+                    obj.payment_source = get_or_create_cash_payment_source(group)
+                    update_fields.append('payment_source')
+                if len(update_fields) > 1:
+                    obj.save(update_fields=update_fields)
         if cp_linked > Decimal('0.00'):
             messages.success(
                 request,
@@ -701,6 +722,12 @@ def expense_edit(request, pk):
 def expense_quick_category(request, pk):
     """Inline 1-tap category reassignment for fast ledger triage (AJAX JSON or redirect)."""
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    if expense.is_cash_park:
+        return _json_error_or_redirect(
+            request,
+            'Unpark this Cash Park withdrawal before recategorising.',
+            status=400,
+        )
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
     wants_json = _wants_json(request)
@@ -767,6 +794,12 @@ def expense_quick_category(request, pk):
 def expense_triage(request, pk):
     """1-tap triage for ambiguous UPI outflows and review-flagged rows (Expense vs Transfer vs CC Payment)."""
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    if expense.is_cash_park:
+        return _json_error_or_redirect(
+            request,
+            'Unpark this Cash Park withdrawal before recategorising.',
+            status=400,
+        )
     decision = (request.POST.get('decision') or '').strip().lower()
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
@@ -891,7 +924,16 @@ def expense_bulk_action(request):
             messages.error(request, 'Choose a category for the selected transactions.')
             return safe_redirect(request, 'expenses_home')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
-        updated = qs.update(
+        non_park_items = [e for e in items if not e.is_cash_park]
+        skipped_park = len(items) - len(non_park_items)
+        if not non_park_items:
+            messages.error(
+                request,
+                'Unpark Cash Park withdrawals before recategorising.',
+            )
+            return safe_redirect(request, 'expenses_home')
+        non_park_ids = [e.pk for e in non_park_items]
+        updated = qs.filter(is_cash_park=False).update(
             category=category,
             category_source='USER',
             category_confidence=1.0,
@@ -900,22 +942,22 @@ def expense_bulk_action(request):
         )
         group = _group(request)
         if category.kind != 'SPEND':
-            non_park_ids = [e.pk for e in items if not e.is_cash_park]
-            if non_park_ids:
-                CashParkAllocation.objects.filter(group=group, expense_id__in=non_park_ids).delete()
+            CashParkAllocation.objects.filter(group=group, expense_id__in=non_park_ids).delete()
         if category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'):
-            dates = [e.txn_date for e in items]
+            dates = [e.txn_date for e in non_park_items]
             settle_internal_movements(group, min(dates), until=max(dates))
             auto_track_statement_payments(group)
         elif category.kind == 'SPEND':
-            item_ids = [e.pk for e in items]
-            Expense.objects.filter(group=group, paired_expense_id__in=item_ids).update(
+            Expense.objects.filter(group=group, paired_expense_id__in=non_park_ids).update(
                 paired_expense=None, updated_at=timezone.now(),
             )
-        messages.success(
-            request,
-            f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',
-        )
+        msg = f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.'
+        if skipped_park:
+            msg += (
+                f' Skipped {skipped_park} Cash Park withdrawal'
+                f'{"s" if skipped_park != 1 else ""} (unpark first to recategorise).'
+            )
+        messages.success(request, msg)
     elif action == 'review':
         updated = qs.update(flag_reviewed=True, review_reason='', updated_at=timezone.now())
         messages.success(

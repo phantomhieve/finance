@@ -18,7 +18,9 @@ from tracker.models import AccountGroup, User
 from . import anomaly, subscriptions as subs_svc, sync
 from .analytics import fy_summary, month_summary, range_summary
 from .cash_park import (
+    MAX_AMOUNT,
     CashParkError,
+    _q2,
     allocate_new_expenses_from_cash_park,
     annotate_feed_cash_park,
     cash_park_summary,
@@ -43,7 +45,7 @@ from .models import (
     ManualSubscription,
     PaymentSource,
 )
-from .parsing import ParsedTransaction
+from .parsing import ParsedTransaction, parse_time
 
 
 class CashParkBaseTestCase(TestCase):
@@ -1197,3 +1199,353 @@ class CashParkSecurityMailOnlyAndBackfillTests(CashParkBaseTestCase):
         self.assertEqual(pending[0]['sub'].pk, maid.pk)
         self.assertEqual(len(pending[0]['candidates']), 1)
         self.assertEqual(sugg[upi_cand.pk]['sub'].pk, maid.pk)
+
+
+class CashParkVerifierRegressionTests(CashParkBaseTestCase):
+    """Targeted regression tests for verifier-5 findings (amount ceiling, lot invariants, subs parity, placeholder gating, cash wallet default)."""
+
+    def test_amount_ceiling_enforced_across_cash_park_endpoints_service_and_subscription_log(self):
+        lot = self._make_atm_lot(Decimal('10000.00'), txn_date=datetime.date(2027, 1, 2))
+        cash_exp = Expense.objects.create(
+            group=self.group, amount=Decimal('2000.00'), direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 3), merchant='Vegetable Stall',
+            category=self.cats['Groceries'], source='MANUAL', channel='CASH',
+        )
+        cook = ManualSubscription.objects.create(
+            group=self.group, name='Cook', amount=Decimal('15000.00'),
+            category=self.cats['Househelp'], frequency='MONTHLY', payment_mode='CASH',
+            start_date=datetime.date(2027, 1, 1), is_active=True,
+        )
+
+        # Direct _q2 boundary: exact MAX_AMOUNT allowed; over-ceiling, rounding-over-ceiling, and huge exponents rejected
+        self.assertEqual(_q2(MAX_AMOUNT), Decimal('9999999999.99'))
+        for bad in ('999999999999', '9999999999.999', '1e100', 'NaN', 'Infinity'):
+            with self.assertRaises(CashParkError):
+                _q2(bad)
+
+        # POST /expenses/cash-park/add-lot/ with overflow amounts -> HTTP 400 & zero DB writes
+        before_count = Expense.objects.filter(group=self.group).count()
+        for bad_amt in ('999999999999', '9999999999.999', '1e100'):
+            resp = self.client.post(
+                reverse('expenses_cash_park_add_lot'),
+                {'amount': bad_amt, 'merchant': 'Overflow Lot', 'txn_date': '2027-01-04'},
+                HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+            )
+            self.assertEqual(resp.status_code, 400)
+            self.assertFalse(resp.json()['ok'])
+        self.assertEqual(Expense.objects.filter(group=self.group).count(), before_count)
+
+        # POST /expenses/cash-park/allocate/ with overflow amount -> HTTP 400
+        resp_alloc = self.client.post(
+            reverse('expenses_cash_park_allocate'),
+            {
+                'split_merchant': ['Overflow Spend'],
+                'split_amount': ['999999999999'],
+                'split_category_id': [str(self.cats['Groceries'].pk)],
+                'split_date': ['2027-01-04'],
+            },
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_alloc.status_code, 400)
+        self.assertFalse(resp_alloc.json()['ok'])
+
+        # POST /expenses/cash-park/link/ with overflow amount -> HTTP 400
+        resp_link = self.client.post(
+            reverse('expenses_cash_park_link'),
+            {'expense_id': str(cash_exp.pk), 'amount': '999999999999'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_link.status_code, 400)
+        self.assertFalse(resp_link.json()['ok'])
+
+        # POST /expenses/cash-park/<pk>/close/ with overflow amount -> HTTP 400
+        resp_close = self.client.post(
+            reverse('expenses_cash_park_close', args=[lot.pk]),
+            {'action': 'close', 'amount': '999999999999'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_close.status_code, 400)
+        self.assertFalse(resp_close.json()['ok'])
+        lot.refresh_from_db()
+        self.assertEqual(lot.cash_park_closed_amount, Decimal('0.00'))
+
+        # POST /expenses/subscriptions/<pk>/log/ with overflow/huge amount -> rejected & no row created
+        for bad_amt in ('999999999999', '9999999999.999', '1e100', 'NaN'):
+            resp_sub = self.client.post(
+                reverse('expenses_subscription_log', args=[cook.pk]),
+                {'m': '2027-01', 'amount': bad_amt},
+            )
+            self.assertEqual(resp_sub.status_code, 302)
+        self.assertEqual(Expense.objects.filter(group=self.group, manual_subscription=cook).count(), 0)
+
+        # DB is clean and GET /expenses/ renders cleanly without Decimal readback crash
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2027, 1, 15)):
+            resp_home = self.client.get(reverse('expenses_home') + '?m=2027-01')
+            self.assertEqual(resp_home.status_code, 200)
+            self.assertEqual(resp_home.context['cash_park']['available_balance'], Decimal('10000.00'))
+
+    def test_cash_park_lot_invariants_locked_across_edit_quick_category_triage_and_bulk(self):
+        # Unallocated lot (allocated=0, closed=0) — every mutation path must still preserve invariants
+        lot = self._make_atm_lot(Decimal('15000.00'), txn_date=datetime.date(2027, 1, 2))
+        regular = Expense.objects.create(
+            group=self.group, amount=Decimal('450.00'), direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 3), merchant='Corner Store',
+            category=None, source='MANUAL', channel='CASH',
+        )
+
+        # 1. expense_quick_category rejects Cash Park lot with HTTP 400
+        resp_qc = self.client.post(
+            reverse('expense_quick_category', args=[lot.pk]),
+            {'category': str(self.cats['Househelp'].pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_qc.status_code, 400)
+        self.assertIn('Unpark', resp_qc.json()['error'])
+        lot.refresh_from_db()
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 2. expense_triage rejects Cash Park lot with HTTP 400
+        resp_tr = self.client.post(
+            reverse('expense_triage', args=[lot.pk]),
+            {'decision': 'expense', 'category': str(self.cats['Groceries'].pk)},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_tr.status_code, 400)
+        self.assertIn('Unpark', resp_tr.json()['error'])
+        lot.refresh_from_db()
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 3. expense_edit rejects direction='CREDIT' even when allocated=0, closed=0
+        self.client.post(
+            reverse('expense_edit', args=[lot.pk]),
+            {
+                'amount': '15000',
+                'direction': 'CREDIT',
+                'txn_date': '2027-01-02',
+                'merchant': 'Ramnagariya',
+                'category': str(self.cats['Transfers'].pk),
+            },
+        )
+        lot.refresh_from_db()
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.direction, 'DEBIT')
+        self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 4. expense_edit rejects changing category to Groceries OR clearing category
+        for bad_cat in (str(self.cats['Groceries'].pk), ''):
+            self.client.post(
+                reverse('expense_edit', args=[lot.pk]),
+                {
+                    'amount': '15000',
+                    'direction': 'DEBIT',
+                    'txn_date': '2027-01-02',
+                    'merchant': 'Ramnagariya',
+                    'category': bad_cat,
+                },
+            )
+            lot.refresh_from_db()
+            self.assertTrue(lot.is_cash_park)
+            self.assertEqual(lot.direction, 'DEBIT')
+            self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 5. Valid edit on Cash Park lot (updating notes/merchant while keeping DEBIT + Transfers) succeeds
+        self.client.post(
+            reverse('expense_edit', args=[lot.pk]),
+            {
+                'amount': '15000',
+                'direction': 'DEBIT',
+                'txn_date': '2027-01-02',
+                'merchant': 'HDFC ATM Main',
+                'notes': 'Evening withdrawal',
+                'category': str(self.cats['Transfers'].pk),
+            },
+        )
+        lot.refresh_from_db()
+        self.assertEqual(lot.merchant, 'HDFC ATM Main')
+        self.assertEqual(lot.notes, 'Evening withdrawal')
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 6. expense_bulk_action(categorise) on ONLY Cash Park lot leaves it untouched
+        self.client.post(
+            reverse('expense_bulk_action'),
+            {'action': 'categorise', 'ids': [str(lot.pk)], 'category': str(self.cats['Groceries'].pk)},
+        )
+        lot.refresh_from_db()
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.direction, 'DEBIT')
+        self.assertEqual(lot.category, self.cats['Transfers'])
+
+        # 7. expense_bulk_action(categorise) on MIXED selection updates non-Cash-Park row and skips lot
+        self.client.post(
+            reverse('expense_bulk_action'),
+            {
+                'action': 'categorise',
+                'ids': [str(lot.pk), str(regular.pk)],
+                'category': str(self.cats['Groceries'].pk),
+            },
+        )
+        lot.refresh_from_db()
+        regular.refresh_from_db()
+        self.assertTrue(lot.is_cash_park)
+        self.assertEqual(lot.category, self.cats['Transfers'])
+        self.assertEqual(regular.category, self.cats['Groceries'])
+
+    def test_subscriptions_hub_renders_cash_park_checkbox_and_payment_mode_arg(self):
+        self._make_atm_lot(Decimal('12000.00'), txn_date=datetime.date(2027, 1, 2))
+        ManualSubscription.objects.create(
+            group=self.group,
+            name='Cook',
+            amount=Decimal('15000.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            start_date=datetime.date(2027, 1, 1),
+            is_active=True,
+        )
+        ManualSubscription.objects.create(
+            group=self.group,
+            name='Broadband',
+            amount=Decimal('1199.00'),
+            category=self.cats['Bills & Utilities'],
+            frequency='MONTHLY',
+            payment_mode='ONLINE',
+            start_date=datetime.date(2027, 1, 1),
+            is_active=True,
+        )
+
+        with mock.patch('expenses.views.subscriptions.timezone.localdate', return_value=datetime.date(2027, 1, 15)):
+            resp = self.client.get(reverse('expenses_subscriptions') + '?fy=2026')
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn('cash_park', resp.context)
+            self.assertEqual(resp.context['cash_park']['available_balance'], Decimal('12000.00'))
+            html = resp.content.decode('utf-8')
+            self.assertIn('id="subPayCashParkRow"', html)
+            self.assertIn("'2027-01', 'CASH')", html)
+            self.assertIn("'2027-01', 'ONLINE')", html)
+
+    def test_partial_subscription_with_fully_funded_placeholder_gates_has_manual_placeholder(self):
+        self._make_atm_lot(Decimal('20000.00'), txn_date=datetime.date(2027, 1, 2))
+        cook = ManualSubscription.objects.create(
+            group=self.group,
+            name='Cook',
+            amount=Decimal('15000.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            start_date=datetime.date(2027, 1, 1),
+            is_active=True,
+        )
+        maid = ManualSubscription.objects.create(
+            group=self.group,
+            name='Maid',
+            amount=Decimal('6000.00'),
+            category=self.cats['Househelp'],
+            frequency='MONTHLY',
+            payment_mode='CASH',
+            start_date=datetime.date(2027, 1, 1),
+            is_active=True,
+        )
+        # Create canonical manual placeholder (dedupe_key='msub:...') for Cook at ₹5,000 (PARTIAL vs ₹15k plan)
+        # and fund it 100% from Cash Park
+        cook_ph = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('5000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 5),
+            merchant='Cook',
+            category=self.cats['Househelp'],
+            manual_subscription=cook,
+            dedupe_key=f'msub:{cook.pk}:2027-01',
+            source='MANUAL',
+            channel='CASH',
+        )
+        link_existing_expense_to_cash_park(self.group, cook_ph, user=self.user)
+
+        # Create canonical manual placeholder for Maid at ₹2,000 (PARTIAL vs ₹6k plan) and leave it UNFUNDED
+        maid_ph = Expense.objects.create(
+            group=self.group,
+            amount=Decimal('2000.00'),
+            direction='DEBIT',
+            txn_date=datetime.date(2027, 1, 6),
+            merchant='Maid',
+            category=self.cats['Househelp'],
+            manual_subscription=maid,
+            dedupe_key=f'msub:{maid.pk}:2027-01',
+            source='MANUAL',
+            channel='CASH',
+        )
+
+        # Verify both subscriptions are truly PARTIAL with canonical manual placeholders
+        cook_prog = subs_svc.subscription_month_progress(cook, 2027, 1)
+        maid_prog = subs_svc.subscription_month_progress(maid, 2027, 1)
+        self.assertEqual(cook_prog['status'], 'PARTIAL')
+        self.assertTrue(cook_prog['has_manual_placeholder'])
+        self.assertEqual(maid_prog['status'], 'PARTIAL')
+        self.assertTrue(maid_prog['has_manual_placeholder'])
+
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2027, 1, 15)):
+            resp = self.client.get(reverse('expenses_home') + '?m=2027-01')
+            self.assertEqual(resp.status_code, 200)
+            by_sub = {item['id']: item for item in resp.context['cash_park_pending_subs']}
+            linkable_ids = {item['id'] for item in resp.context['cash_park_linkable_expenses']}
+
+            # Cook placeholder is 100% funded -> absent from Link Cash tab & must NOT emit has_manual_placeholder=True
+            self.assertNotIn(cook_ph.pk, linkable_ids)
+            self.assertFalse(by_sub[cook.pk]['has_manual_placeholder'])
+            self.assertIsNone(by_sub[cook.pk]['placeholder_expense_id'])
+            self.assertEqual(by_sub[cook.pk]['remaining_amount'], Decimal('10000.00'))
+
+            # Maid placeholder still has ₹2,000 unfunded -> present in Link Cash tab & points to it
+            self.assertIn(maid_ph.pk, linkable_ids)
+            self.assertTrue(by_sub[maid.pk]['has_manual_placeholder'])
+            self.assertEqual(by_sub[maid.pk]['placeholder_expense_id'], maid_ph.pk)
+
+    def test_expense_add_deduct_cash_park_sets_cash_channel_and_cash_wallet_source(self):
+        self._make_atm_lot(Decimal('10000.00'), txn_date=datetime.date(2027, 1, 2))
+
+        # Without explicit payment_source -> defaults channel='CASH' and Cash Wallet PaymentSource
+        self.client.post(
+            reverse('expense_add'),
+            {
+                'amount': '1200',
+                'direction': 'DEBIT',
+                'txn_date': '2027-01-04',
+                'merchant': 'Local Grocer',
+                'category': str(self.cats['Groceries'].pk),
+                'deduct_cash_park': '1',
+            },
+        )
+        exp = Expense.objects.get(group=self.group, merchant='Local Grocer')
+        self.assertEqual(exp.channel, 'CASH')
+        self.assertIsNotNone(exp.payment_source)
+        self.assertEqual(exp.payment_source.kind, 'CASH')
+        self.assertEqual(exp.payment_source.nickname, 'Cash Wallet')
+        self.assertEqual(CashParkAllocation.objects.filter(expense=exp).count(), 1)
+
+        # With explicit payment_source -> preserves chosen payment_source while still setting channel='CASH'
+        self.client.post(
+            reverse('expense_add'),
+            {
+                'amount': '800',
+                'direction': 'DEBIT',
+                'txn_date': '2027-01-05',
+                'merchant': 'Fruit Stand',
+                'category': str(self.cats['Groceries'].pk),
+                'payment_source': str(self.debit_card.pk),
+                'deduct_cash_park': '1',
+            },
+        )
+        exp2 = Expense.objects.get(group=self.group, merchant='Fruit Stand')
+        self.assertEqual(exp2.channel, 'CASH')
+        self.assertEqual(exp2.payment_source_id, self.debit_card.pk)
+
+    def test_parse_time_possessive_whitespace_preserves_punctuation_and_meridiem(self):
+        self.assertEqual(parse_time('19:03:34 (IST)'), datetime.time(19, 3, 34))
+        self.assertEqual(parse_time('19:03:34 - HDFC'), datetime.time(19, 3, 34))
+        self.assertEqual(parse_time('19:03:34 '), datetime.time(19, 3, 34))
+        self.assertEqual(parse_time('7:05 PM'), datetime.time(19, 5, 0))
+        self.assertEqual(parse_time('12:15 am'), datetime.time(0, 15, 0))
+        self.assertEqual(parse_time('19:03:34 amount Rs 500'), datetime.time(19, 3, 34))

@@ -496,7 +496,7 @@ def parse_date(text: str | None, reference: datetime.date | None = None) -> date
     return None
 
 
-_TIME_RE = re.compile(r'\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!:\d)\s*([AaPp][Mm])?\b')
+_TIME_RE = re.compile(r'\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!:\d)(?:\s*+([AaPp][Mm]))?\b')
 
 
 def parse_time(text: str | None) -> datetime.time | None:
