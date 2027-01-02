@@ -1549,3 +1549,28 @@ class CashParkVerifierRegressionTests(CashParkBaseTestCase):
         self.assertEqual(parse_time('7:05 PM'), datetime.time(19, 5, 0))
         self.assertEqual(parse_time('12:15 am'), datetime.time(0, 15, 0))
         self.assertEqual(parse_time('19:03:34 amount Rs 500'), datetime.time(19, 3, 34))
+
+    def test_inline_allocate_click_delegation_capture_and_submit_guard(self):
+        """Inline Allocate & child chips sit inside onclick='event.stopPropagation()' strips,
+        so CashPark must use capture-phase delegation and handle already-loaded documents."""
+        from pathlib import Path
+        from django.conf import settings
+
+        cp_js = (Path(settings.BASE_DIR) / 'static/js/expenses-cash-park.js').read_text(encoding='utf-8')
+        core_js = (Path(settings.BASE_DIR) / 'static/js/vault-core.js').read_text(encoding='utf-8')
+
+        # Both delegated click handlers use capture phase (`}, true);`)
+        self.assertEqual(cp_js.count('}, true);'), 2)
+        self.assertIn("if (document.readyState === 'loading')", cp_js)
+        self.assertIn('evt.stopPropagation();', cp_js)
+        # Global form submit loader respects defaultPrevented
+        self.assertIn('if (e.defaultPrevented) return;', core_js)
+
+        # Verify rendered inline Allocate button includes data-cp-open + lot id
+        lot = self._make_atm_lot(Decimal('15000.00'), txn_date=datetime.date(2027, 1, 2))
+        with mock.patch('expenses.views.ledger.timezone.localdate', return_value=datetime.date(2027, 1, 2)):
+            resp = self.client.get(reverse('expenses_home') + '?m=2027-01')
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode('utf-8')
+            self.assertIn('data-cp-open="allocate"', html)
+            self.assertIn(f'data-cp-lot-id="{lot.pk}"', html)

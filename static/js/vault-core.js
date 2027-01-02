@@ -87,6 +87,7 @@ var Vault = (function(){
   });
 
   document.addEventListener('submit', function(e) {
+    if (e.defaultPrevented) return;
     var form = e.target;
     if (form.method === 'dialog') return;
     if (form.dataset.vaultSubmitting === '1') {
