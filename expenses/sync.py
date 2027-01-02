@@ -1,4 +1,5 @@
 """Pull bank/card emails from connected Gmail accounts and turn them into expenses."""
+import contextlib
 import datetime
 import logging
 import time
@@ -11,10 +12,10 @@ from django.utils import timezone
 from . import ai
 from .anomaly import ai_detect_anomalies_for_expenses
 from .gmail import GmailAuthError, GmailClient, GmailError, decode_body, message_parts
-from .models import CardStatement, Expense, GmailAccount, ManualSubscription, ProcessedEmail
+from .models import CardStatement, Expense, ManualSubscription, ProcessedEmail
 from .parsing import (
     ParsedTransaction, classify, looks_like_card_statement, mask_sensitive, normalize_merchant,
-    parse_card_payment, parse_date, parse_transaction, to_decimal,
+    parse_card_payment, parse_channel, parse_date, parse_transaction, to_decimal,
 )
 from .services import build_expense, categories_by_name
 from .statements import (
@@ -26,10 +27,13 @@ logger = logging.getLogger(__name__)
 
 # Content-based so it keeps working as banks move sender domains (e.g. to *.bank.in).
 GMAIL_QUERY = (
-    '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR statement '
-    'OR "e-statement" OR estatement OR "card bill" OR "monthly bill" OR "bill for your" OR ebill OR "e-bill" '
-    'OR "postpaid bill" OR "mobile bill" OR "broadband bill" OR payment OR UPI OR purchase OR withdrawal) '
-    '"has been debited" "has been credited" "spent on your" "is debited" "is credited" "has been used for"} '
+    '{subject:(debited OR credited OR spent OR transaction OR txn OR alert OR "credit card" OR "debit card" '
+    'OR "account update" OR instaalert OR statement OR "e-statement" OR estatement OR "card bill" '
+    'OR "monthly bill" OR "bill for your" OR ebill OR "e-bill" OR "postpaid bill" OR "mobile bill" '
+    'OR "broadband bill" OR payment OR UPI OR purchase OR withdrawal) '
+    '"has been debited" "has been credited" "spent on your" "is debited" "is credited" "has been used for" '
+    '"was used for" "thank you for using your" "atm withdrawal" "cash withdrawal" '
+    '"withdrawn from" "withdrawn at"} '
     '-category:social -category:promotions -in:chats'
 )
 OVERLAP_HOURS = 48
@@ -72,20 +76,35 @@ def _ai_parsed(subject, body, received_date):
         return None
     display, key = normalize_merchant(found.merchant or '')
     instrument = found.instrument if found.instrument in ('CREDIT_CARD', 'DEBIT_CARD', 'BANK_ACCOUNT', 'UPI') else 'OTHER'
+    channel = parse_channel(f'{subject}\n{body}', instrument)
+    if channel == 'OTHER' and instrument == 'UPI':
+        channel = 'UPI'
     return ParsedTransaction(
         amount=amount, direction='CREDIT' if (found.direction or '').upper() == 'CREDIT' else 'DEBIT',
         txn_date=parse_date(found.date or '', received_date) or received_date,
         merchant=display, merchant_raw=(found.merchant or '')[:255], merchant_key=key,
         currency=(found.currency or 'INR').upper()[:3], instrument=instrument,
-        channel='CARD' if instrument in ('CREDIT_CARD', 'DEBIT_CARD') else ('UPI' if instrument == 'UPI' else 'OTHER'),
+        channel=channel,
         last4=(found.last4 or '')[-4:],
     )
 
 
-def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(), fetch_pdf=None, cats=None, subs=None):
+def ingest_email(
+    account,
+    message_id,
+    sender,
+    subject,
+    body,
+    received_at,
+    pdfs=(),
+    fetch_pdf=None,
+    cats=None,
+    subs=None,
+    skip_seen_check: bool = False,
+):
     """Process one email. Returns (kind, expense_or_None). Idempotent per (account, message_id)."""
     group = account.group
-    if ProcessedEmail.objects.filter(gmail_account=account, message_id=message_id).exists():
+    if not skip_seen_check and ProcessedEmail.objects.filter(gmail_account=account, message_id=message_id).exists():
         return 'SEEN', None
 
     kind = classify(sender, subject, body)
@@ -123,11 +142,13 @@ def ingest_email(account, message_id, sender, subject, body, received_at, pdfs=(
         else:
             kind = 'ERROR'
 
-    try:
-        ProcessedEmail.objects.create(gmail_account=account, message_id=message_id, kind=kind if kind != 'SEEN' else 'IGNORED',
-                                      subject=mask_sensitive(subject)[:255])
-    except IntegrityError:
-        pass
+    with contextlib.suppress(IntegrityError):
+        ProcessedEmail.objects.create(
+            gmail_account=account,
+            message_id=message_id,
+            kind=kind if kind != 'SEEN' else 'IGNORED',
+            subject=mask_sensitive(subject)[:255],
+        )
     return kind, expense
 
 
@@ -172,6 +193,7 @@ def sync_account(account, time_budget=None, max_messages=MAX_MESSAGES):
                     if pdf.get('attachment_id') else decode_body(pdf.get('data') or ''),
                     cats,
                     subs,
+                    skip_seen_check=True,
                 )
             except GmailAuthError:
                 raise
@@ -326,31 +348,3 @@ def backfill_statements(account, since, time_budget=None, max_messages=BACKFILL_
     if result.statements:
         _post_ingest(group, since)
     return result
-
-
-def sync_group(group, time_budget=None):
-    accounts = list(GmailAccount.objects.filter(group=group, is_active=True))
-    if not accounts:
-        return {}
-    if len(accounts) == 1:
-        return {accounts[0].email: sync_account(accounts[0], time_budget=time_budget)}
-
-    from pftracker.concurrency import DjangoSafeThreadPoolExecutor
-
-    results = {}
-    with DjangoSafeThreadPoolExecutor(max_workers=min(4, len(accounts))) as executor:
-        future_map = {
-            executor.submit(sync_account, account, time_budget=time_budget): account
-            for account in accounts
-        }
-        for future in future_map:
-            account = future_map[future]
-            try:
-                results[account.email] = future.result()
-            except Exception as exc:
-                logger.exception("Failed to sync account %s in sync_group", account.email)
-                res = SyncResult()
-                res.error = str(exc)
-                res.complete = False
-                results[account.email] = res
-    return results

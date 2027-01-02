@@ -194,14 +194,18 @@ _AMOUNT_CORE = r'(?:INR\.?|Rs\.?|₹|INR[ \t]*+[:\-]|Rs[ \t]*+[:\-])\s*+(' + _AM
 _AMOUNT_RE = re.compile(_AMOUNT_CORE, re.I)
 
 # Transaction-linked amount search: binds directly to debit/credit verbs to avoid available balance
+# (strictly linear O(N) via possessive quantifiers; requires currency prefix after bare withdrawal / used for)
 _TXN_AMOUNT_RE = re.compile(
-    r'\b(?:debited(?:\s++(?:by|with|for))?'
-    r'|spent|charged|withdrawn|deducted|paid'
+    r'\b(?:'
+    r'(?:debited(?:\s++(?:by|with|for))?'
+    r'|spent|charged|withdrawn(?:\s++(?:of|for))?|deducted|paid'
     r'|credited(?:\s++(?:with|by))?'
     r'|received|refunded'
-    r'|(?:payment|txn|transaction)\s++of'
+    r'|(?:payment|txn|transaction|purchase|withdrawal)\s++of'
     r'|amount\s*+[:\-])'
-    r'(?:\s*+(?:INR\.?|Rs\.?|₹))?\s*+(' + _AMOUNT_NUM + r')',
+    r'(?:\s*+(?:INR\.?|Rs\.?|₹))?'
+    r'|(?:(?:payment|txn|transaction|purchase|withdrawal)\s++for|withdrawal(?:\s*+[:\-])?|used\s++for)\s*+(?:INR\.?|Rs\.?|₹)'
+    r')\s*+(' + _AMOUNT_NUM + r')',
     re.I,
 )
 
@@ -217,13 +221,18 @@ _FOREIGN_AMOUNT_RE = re.compile(
 )
 
 _DEBIT_WORDS = re.compile(
-    r'\b(debited|spent|used\s+for|been\s+used|for\s+using|withdrawn|deducted|charged|paid|payment\s+made|sent\s+to|transfer(?:red)?\s+to|purchase|transaction\s+of|txn\s+of)\b',
+    r'\b(debited|spent|used\s++for|been\s++used|for\s++using|withdrawn'
+    r'|(?:atm|cash)\s++withdrawal|withdrawal\s++(?:of|for|from)'
+    r'|deducted|charged|paid|payment\s++made|sent\s++to|transfer(?:red)?\s++to'
+    r'|purchase|transaction\s++of|txn\s++of)\b',
     re.I,
 )
 
 # High-confidence explicit debit phrases
 _DEBIT_EXPLICIT_RE = re.compile(
-    r'\b(debited\s+(?:from|with|for)|debited\s+to\s+your\s+account|spent\s+(?:at|on|for)|charged\s+to|paid\s+to|transferred\s+to|withdrawn\s+from)\b',
+    r'\b(debited\s++(?:from|with|for)|debited\s++to\s++your\s++account|spent\s++(?:at|on|for)'
+    r'|charged\s++to|paid\s++to|transferred\s++to|withdrawn\s++from'
+    r'|(?:atm|cash)\s++withdrawal|withdrawal\s++(?:of|for|from))\b',
     re.I,
 )
 
@@ -487,7 +496,7 @@ def parse_date(text: str | None, reference: datetime.date | None = None) -> date
     return None
 
 
-_TIME_RE = re.compile(r'\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\s*([AaPp][Mm])?\b')
+_TIME_RE = re.compile(r'\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!:\d)\s*([AaPp][Mm])?\b')
 
 
 def parse_time(text: str | None) -> datetime.time | None:
@@ -616,13 +625,26 @@ def _strip_email_footer(text: str | None) -> str:
     return s.strip()
 
 
+_CHANNEL_ATM_EXPLICIT_RE = re.compile(
+    r'\b(?:atm\s++(?:cash\s++)?withdrawal|cash\s++withdrawal|cash\s++wdl'
+    r'|nfs[*/]cash|atm[/-]cash|cash\s++dispensed)\b'
+    r'|\b(?:cashwdl|atmwdl)'
+    r'|\b(?:atw|nwd)-',
+    re.I,
+)
+_CHANNEL_UPI_RE = re.compile(r'\b(?:upi|vpa)\b|@[a-z]{2,}(?!\.[a-z]{2,})\b', re.I)
+_CHANNEL_ATM_BARE_RE = re.compile(r'\batm\b', re.I)
+
+
 def parse_channel(text: str | None, instrument: str) -> str:
     """Identify payment channel: UPI, ATM, IMPS, AUTO_DEBIT, NETBANKING, CARD, OTHER."""
     cleaned = _EMAIL_ADDR_RE.sub(' ', _strip_email_footer(text))
     t = cleaned.lower()
-    if re.search(r'\b(upi|vpa)\b|@[a-z]{2,}(?!\.[a-z]{2,})\b', t):
+    if _CHANNEL_ATM_EXPLICIT_RE.search(t):
+        return 'ATM'
+    if _CHANNEL_UPI_RE.search(t):
         return 'UPI'
-    if re.search(r'\b(atm|cash\s+wdl|cash\s+withdrawal|nfs\*cash)\b', t):
+    if _CHANNEL_ATM_BARE_RE.search(t):
         return 'ATM'
     if re.search(r'\b(imps|neft|rtgs)\b', t):
         return 'IMPS'
@@ -685,9 +707,12 @@ _MERCHANT_PATTERNS = [
     re.compile(r'merchant(?:\s++name)?\s*+[:\-]\s*+(.{2,60}?)' + _STOP, re.I),
     # ICICI / Axis: "Info: UPI-12345-MERCHANT" / "Info: AMAZON" (structured field beats generic "at ...")
     re.compile(r'\binfo\s*+[:\-]\s*+(.{2,80}?)' + _STOP, re.I),
-    # ICICI: "on 05-Oct-25 on AMAZON. Avl Limit"; "on 05-Oct-25 at AMAZON"
+    # ICICI: "on 05-Oct-25 on AMAZON. Avl Limit"; "on 05-Oct-25 at AMAZON";
+    # ICICI debit card: "on 02-Jan-2027 at 19:03:34 at JAIPUR ATM"
     re.compile(
-        r'\bon\s++\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4}(?:[\s,:]++\d{1,2}:\d{2}(?::\d{2})?)?\s++(?:on|at)\s++(.{2,60}?)'
+        r'\bon\s++(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4})'
+        r'(?:(?:[ \t,:]++|[ \t]++at[ \t]++)\d{1,2}:\d{2}(?::\d{2})?(?:[ \t]*+[AP]M)?(?:[ \t]++IST)?)?'
+        r'\s++(?:on|at)\s++(.{2,60}?)'
         + _STOP,
         re.I,
     ),
