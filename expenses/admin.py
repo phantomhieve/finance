@@ -2,8 +2,9 @@ from django.contrib import admin
 from unfold.admin import ModelAdmin, TabularInline
 
 from .models import (
-    BrandKnowledge, CardStatement, CategoryTemplate, Expense, ExpenseAuditRun, ExpenseCategory,
-    GmailAccount, KeywordKnowledge, MerchantRule, PaymentSource, ProcessedEmail, StatementLine,
+    BrandKnowledge, CardStatement, CashParkAllocation, CategoryTemplate, Expense, ExpenseAuditRun,
+    ExpenseCategory, GmailAccount, KeywordKnowledge, ManualSubscription, MerchantRule,
+    PaymentSource, ProcessedEmail, StatementLine,
 )
 
 
@@ -55,7 +56,7 @@ class CardStatementAdmin(ModelAdmin):
 class ExpenseAdmin(ModelAdmin):
     list_display = ('txn_date', 'merchant', 'amount', 'direction', 'category', 'category_source',
                     'payment_source', 'member', 'source', 'is_flagged', 'is_deleted')
-    list_filter = ('source', 'direction', 'category_source', 'is_flagged', 'is_deleted', 'category', 'group')
+    list_filter = ('source', 'direction', 'category_source', 'is_cash_park', 'is_flagged', 'is_deleted', 'category', 'group')
     search_fields = ('merchant', 'merchant_raw', 'notes', 'reference')
     date_hierarchy = 'txn_date'
     raw_id_fields = ('statement',)
@@ -124,5 +125,23 @@ class ExpenseAuditRunAdmin(ModelAdmin):
 
     def has_add_permission(self, request):
         return False
+
+
+@admin.register(ManualSubscription)
+class ManualSubscriptionAdmin(ModelAdmin):
+    list_display = (
+        'name', 'group', 'amount', 'frequency', 'payment_mode', 'category',
+        'billing_day', 'auto_log', 'is_active',
+    )
+    list_filter = ('is_active', 'frequency', 'payment_mode', 'auto_log', 'group')
+    search_fields = ('name', 'match_keyword', 'notes')
+
+
+@admin.register(CashParkAllocation)
+class CashParkAllocationAdmin(ModelAdmin):
+    list_display = ('id', 'group', 'withdrawal', 'expense', 'amount', 'created_by', 'created_at')
+    list_filter = ('group',)
+    raw_id_fields = ('withdrawal', 'expense')
+    readonly_fields = ('created_by', 'created_at')
 
 

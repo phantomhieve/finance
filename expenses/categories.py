@@ -154,9 +154,6 @@ def has_refund_credit_cue(
     return bool(rx.search(combined))
 
 
-_has_refund_credit_cue = has_refund_credit_cue
-
-
 def _member_tokens_cache_key(group_id: int) -> str:
     return f'exp_group_member_tokens:{group_id}'
 
@@ -396,6 +393,8 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
     - Leaves category None (source NONE) when nothing matches so settlement / UPI triage / AI can handle it.
     """
     cats = cats or categories_by_name(expense.group)
+    if getattr(expense, 'is_cash_park', False):
+        return
 
     if expense.direction == 'DEBIT':
         mkey = (expense.merchant_key or '').strip().upper()
@@ -471,7 +470,7 @@ def categorise_expense(expense: Expense, cats: dict[str, ExpenseCategory] | None
         name = 'Refunds'
     else:
         combined = f'{expense.merchant} {expense.merchant_raw} {expense.email_subject} {expense.notes}'.lower()
-        is_refund_kw = _has_refund_credit_cue(
+        is_refund_kw = has_refund_credit_cue(
             expense.merchant, expense.merchant_raw, expense.email_subject, expense.notes,
         )
         is_explicit_cc = _is_cc_bill_payment(expense) or any(kw in combined for kw in _CC_BILL_CREDIT_KEYWORDS)
@@ -619,7 +618,9 @@ def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys:
             history_by_key[mk].append(((dt.year, dt.month), amt, cat_name or ''))
 
     active_manual_subs = list(
-        ManualSubscription.objects.filter(group=group, is_active=True).only('name', 'match_keyword', 'amount')
+        ManualSubscription.objects.filter(group=group, is_active=True)
+        .select_related('category')
+        .only('id', 'name', 'match_keyword', 'amount', 'category_id', 'category__name')
     )
 
     hints: dict[int, str] = {}
@@ -698,9 +699,12 @@ def _recurring_hints(group: AccountGroup, eligible: list[Expense], generic_keys:
                         continue
                     if inferred_cat and inferred_cat != sub_cat_name and not notes_low:
                         continue
-                    if 'gemini' in token and mkey != 'GOOGLEGEMINI':
-                        if (raw_words & _GEMINI_RETAIL_EXCLUSIONS) or not _is_google_gemini_descriptor(mkey, raw_words):
-                            continue
+                    if (
+                        'gemini' in token
+                        and mkey != 'GOOGLEGEMINI'
+                        and ((raw_words & _GEMINI_RETAIL_EXCLUSIONS) or not _is_google_gemini_descriptor(mkey, raw_words))
+                    ):
+                        continue
                     if re.search(rf'(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])', raw_low):
                         matched_sub_hint = True
                         break
@@ -736,7 +740,10 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
     never blindly auto-categorise conflicted merchants or opaque/ambiguous UPI debits."""
     raw_eligible = [
         e for e in pending
-        if not e.is_deleted and e.category_id is None and e.category_source == 'NONE'
+        if not e.is_deleted
+        and e.category_id is None
+        and e.category_source == 'NONE'
+        and not getattr(e, 'is_cash_park', False)
     ]
     if not raw_eligible:
         return 0
@@ -785,6 +792,8 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         mkey_u = (e.merchant_key or '').strip().upper()
         is_cacheable_key = bool(
             mkey_u
+            and e.channel != 'ATM'
+            and not getattr(e, 'is_cash_park', False)
             and mkey_u not in _GENERIC_MERCHANT_KEYS
             and mkey_u not in _BARE_GATEWAY_KEYS
             and not _is_masked_or_personal_vpa(e.merchant or '', mkey_u)
@@ -864,6 +873,8 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
         if (
             ai_sub_id is not None
             and lead.direction == 'DEBIT'
+            and lead.channel != 'ATM'
+            and not getattr(lead, 'is_cash_park', False)
             and confidence >= 0.75
             and not ai_needs_review
             and lead_canon_key not in NON_SUBSCRIPTION_RETAIL_KEYS
@@ -874,6 +885,27 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
 
                 if not _conflicts_with_subscription_rule(cand_sub, lead):
                     matched_ai_sub = cand_sub
+
+        # Never silently auto-file ATM cash withdrawals as Transfers or unprompted spend guesses
+        # (Cash Park / user notes handle ATM cash), and never auto-cache AI rules for ATM localities.
+        if lead.direction == 'DEBIT' and (lead.channel == 'ATM' or getattr(lead, 'is_cash_park', False)):
+            if getattr(lead, 'is_cash_park', False):
+                continue
+            if (
+                name in ('Transfers', 'Uncategorised', 'Uncategorized', '')
+                or ai_needs_review
+                or confidence < 0.65
+                or not (lead.notes or '').strip()
+            ):
+                Expense.objects.filter(
+                    pk__in=row_pks,
+                    is_deleted=False,
+                    category__isnull=True,
+                    category_source='NONE',
+                ).update(review_reason='LOW_CONFIDENCE', updated_at=now)
+                for e in group_rows:
+                    e.review_reason = 'LOW_CONFIDENCE'
+                continue
 
         # Never silently assign Transfers or low-confidence guesses on unpaired UPI debits: ask the user instead!
         if lead.direction == 'DEBIT' and lead.channel == 'UPI' and matched_ai_sub is None and (
@@ -949,10 +981,12 @@ def categorise_expenses_with_ai(group: AccountGroup, pending: list[Expense]) -> 
                                 matched_ai_sub, ym_pair[0], ym_pair[1], trigger_expense=e,
                             )
 
-        # Only cache high-confidence (>=0.85) AI rules for DEBIT SPEND on non-gateway, non-platform, non-VPA merchants.
+        # Only cache high-confidence (>=0.85) AI rules for DEBIT SPEND on non-gateway, non-platform, non-VPA, non-ATM merchants.
         if (
             has_real_key
             and lead.direction == 'DEBIT'
+            and lead.channel != 'ATM'
+            and not getattr(lead, 'is_cash_park', False)
             and target_cat.kind == 'SPEND'
             and confidence >= 0.85
             and not ai_needs_review
@@ -1037,6 +1071,10 @@ def learn_category_detailed(
 
     # Never let CREDIT refunds / INCOME entries create or conflict DEBIT merchant rules.
     if expense.direction != 'DEBIT' or category.kind == 'INCOME':
+        return LearnResult(refiled=0, rule_status='unchanged')
+
+    # Never create, update, or conflict a MerchantRule for ATM withdrawals or Cash Park lots.
+    if expense.channel == 'ATM' or getattr(expense, 'is_cash_park', False):
         return LearnResult(refiled=0, rule_status='unchanged')
 
     existing_rule = (

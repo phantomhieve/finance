@@ -14,6 +14,7 @@ from decimal import Decimal
 
 from django.utils import timezone
 
+from .analytics import INVESTMENT_CATEGORY, shift_month
 from .models import Expense
 
 ZERO = Decimal('0.00')
@@ -21,9 +22,7 @@ MAX_PROJECTION_MONTHS = 360
 
 
 def _add_months(d: datetime.date, months: int) -> datetime.date:
-    idx = d.year * 12 + (d.month - 1) + months
-    year, month = divmod(idx, 12)
-    month += 1
+    year, month = shift_month(d.year, d.month, months)
     return datetime.date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
 
 
@@ -34,7 +33,7 @@ def _loans(group, hide_investments: bool = False):
         .exclude(emi_reference='').exclude(emi_component='PURCHASE')
     )
     if hide_investments:
-        rows = rows.exclude(category__name='Investments')
+        rows = rows.exclude(category__name=INVESTMENT_CATEGORY)
     rows = rows.select_related('payment_source', 'category').order_by('txn_date', 'id')
     by_ref = defaultdict(list)
     for e in rows:
@@ -158,7 +157,7 @@ def emi_projection(group, start, end, today=None, ongoing=None, hide_investments
             .exclude(emi_reference='').exclude(emi_component='PURCHASE')
         )
         if hide_investments:
-            month_debits = month_debits.exclude(category__name='Investments')
+            month_debits = month_debits.exclude(category__name=INVESTMENT_CATEGORY)
         month_debits = month_debits.select_related('payment_source')
         ongoing_by_loan = defaultdict(lambda: {
             'ref': '', 'num': None, 'total_installments': None,

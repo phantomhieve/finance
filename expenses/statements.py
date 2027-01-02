@@ -19,14 +19,15 @@ import io
 import itertools
 import logging
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Max, Min, Q
 from django.utils import timezone
 
 from . import ai, crypto
+from .analytics import INVESTMENT_CATEGORY
 from .models import CardStatement, Expense, ExpenseCategory, PaymentSource, StatementLine
 from .parsing import (
     ParsedLine, ParsedTransaction, is_statement_payment_description, normalize_merchant, parse_date,
@@ -83,9 +84,8 @@ def pdf_text(data, password=''):
 
     with cfg_ctx:
         reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
-            if not reader.decrypt(password or ''):
-                raise PdfPasswordRequired()
+        if reader.is_encrypted and not reader.decrypt(password or ''):
+            raise PdfPasswordRequired()
         # Card statements are a few pages; cap both page count and extracted text size to bound work.
         chunks = []
         total_chars = 0
@@ -204,10 +204,18 @@ def find_duplicate(statement, lines=None):
     if lines:
         keys = Counter((ln.txn_date, ln.amount, ln.is_credit) for ln in lines)
         lo, hi = min(ln.txn_date for ln in lines), max(ln.txn_date for ln in lines)
-        for other in family.filter(lines__txn_date__range=(lo, hi)).distinct()[:12]:
-            theirs = Counter(other.lines.values_list('txn_date', 'amount', 'is_credit'))
-            if sum((keys & theirs).values()) >= DUPLICATE_LINE_SHARE * sum(keys.values()):
-                return other
+        candidates = list(family.filter(lines__txn_date__range=(lo, hi)).distinct()[:12])
+        if candidates:
+            lines_by_stmt: dict[int, Counter] = defaultdict(Counter)
+            for stmt_id, txn_date, amount, is_credit in StatementLine.objects.filter(
+                statement_id__in=[other.pk for other in candidates]
+            ).order_by().values_list('statement_id', 'txn_date', 'amount', 'is_credit'):
+                lines_by_stmt[stmt_id][(txn_date, amount, is_credit)] += 1
+            threshold = DUPLICATE_LINE_SHARE * sum(keys.values())
+            for other in candidates:
+                theirs = lines_by_stmt.get(other.pk)
+                if theirs and sum((keys & theirs).values()) >= threshold:
+                    return other
     return None
 
 
@@ -228,11 +236,11 @@ def _mark_duplicate(statement, original):
 def _absorb_shells(statement):
     """Retire totals-only / unreadable copies of this cycle so it is reminded and counted once."""
     end = statement.period_end or statement.statement_date
-    if not end and statement.lines.exists():
-        dates = list(statement.lines.values_list('txn_date', flat=True))
-        if dates:
-            statement.period_start = min(dates)
-            statement.period_end = max(dates)
+    if not end:
+        bounds = statement.lines.aggregate(min_date=Min('txn_date'), max_date=Max('txn_date'))
+        if bounds['min_date'] is not None and bounds['max_date'] is not None:
+            statement.period_start = bounds['min_date']
+            statement.period_end = bounds['max_date']
             statement.statement_date = statement.period_end
             statement.save(update_fields=['statement_date', 'period_start', 'period_end'])
             end = statement.period_end
@@ -742,7 +750,7 @@ def reconcile_refunds(group, since_days=None):
             paired_expense__isnull=True,
         )
         .exclude(
-            Q(category__name='Investments')
+            Q(category__name=INVESTMENT_CATEGORY)
             | Q(category__kind='TRANSFER')
             | Q(category__name='Credit Card Payment')
         )
@@ -943,9 +951,8 @@ def due_reminders(group, today=None):
                .exclude(status='DUPLICATE')
                .select_related('payment_source')):
         days_left = (st.due_date - today).days
-        if days_left in REMINDER_DAYS or days_left < 0:
-            if st.reminder_sent_on != today:
-                out.append((st, days_left))
+        if (days_left in REMINDER_DAYS or days_left < 0) and st.reminder_sent_on != today:
+            out.append((st, days_left))
     return out
 
 
@@ -1131,9 +1138,10 @@ def auto_track_statement_payments(group, since_days=60):
                 c.updated_at = now
                 modified_expenses[c.pk] = c
 
-            if twin_debit and cc_payment_cat:
-                if upgrade_paired_cc_debit(twin_debit, cc_payment_cat, source_tag='MATCH', confidence=1.0, now=now):
-                    modified_expenses[twin_debit.pk] = twin_debit
+            if twin_debit and cc_payment_cat and upgrade_paired_cc_debit(
+                twin_debit, cc_payment_cat, source_tag='MATCH', confidence=1.0, now=now
+            ):
+                modified_expenses[twin_debit.pk] = twin_debit
 
         total_paid = sum((c.amount for c in card_credits), Decimal('0.00'))
 

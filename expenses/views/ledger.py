@@ -8,7 +8,7 @@ from itertools import groupby
 from django.contrib import messages
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q
 from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -19,10 +19,21 @@ from pftracker.utils import fy_start_year, safe_redirect
 from tracker.services import parse_fy_param
 
 from ..anomaly import ai_audit_expenses, apply_flags, audit_cooldown_status
+from ..cash_park import (
+    CashParkError,
+    annotate_feed_cash_park,
+    cleanup_allocations_for_soft_deleted_expense,
+    cleanup_allocations_for_soft_deleted_expenses,
+    get_or_create_cash_payment_source,
+    link_existing_expense_to_cash_park,
+    linkable_cash_expenses,
+    lot_allocated_amount,
+    trim_cash_park_allocations_to,
+)
 from ..categories import SYSTEM_CATEGORIES, categories_by_name, learn_category_detailed
 from ..emi import emi_projection
 from ..forms import ExpenseForm
-from ..models import CardStatement, Expense, GmailAccount, PaymentSource
+from ..models import CardStatement, CashParkAllocation, Expense, GmailAccount, PaymentSource
 from ..parsing import is_cc_bill_payment
 from ..services import (
     _canonical_merchant_key,
@@ -65,6 +76,27 @@ from ._common import (
 )
 
 
+def _category_payload(category) -> dict | None:
+    """Serialize an ExpenseCategory for JSON triage / quick-category responses."""
+    if category is None:
+        return None
+    return {
+        'id': category.pk,
+        'name': category.name,
+        'icon': category.icon or 'category',
+        'hue': category.hue,
+        'kind': category.kind,
+    }
+
+
+def _json_error_or_redirect(request, error_msg: str, *, fallback: str = 'expenses_home', status: int = 400):
+    """Return a JSON 4xx response for AJAX requests or flash + safe redirect for standard forms."""
+    if _wants_json(request):
+        return JsonResponse({'ok': False, 'error': error_msg}, status=status)
+    messages.error(request, error_msg)
+    return safe_redirect(request, fallback)
+
+
 @_require_expenses
 def expenses_home(request):
     group = _group(request)
@@ -103,6 +135,7 @@ def expenses_home(request):
     f_refunds = request.GET.get('refunds') == '1'
     f_emis = request.GET.get('emis') == '1'
     f_subs = request.GET.get('subs') == '1'
+    cash_park_only = request.GET.get('cash_park') == '1'
     f_query = request.GET.get('q', '').strip()
     raw_sort = request.GET.get('sort', 'date').strip()
     f_sort = raw_sort if raw_sort in ('date', 'amount_desc', 'amount_asc') else 'date'
@@ -139,10 +172,22 @@ def expenses_home(request):
         qs = qs.filter(is_emi=True)
     if f_subs:
         qs = qs.filter(subscription_q())
+    if cash_park_only:
+        qs = qs.filter(
+            Q(is_cash_park=True)
+            | Exists(
+                CashParkAllocation.objects.filter(
+                    group=group,
+                    expense_id=OuterRef('pk'),
+                    withdrawal__is_deleted=False,
+                )
+            )
+        )
     if f_query:
         qs = qs.filter(Q(merchant__icontains=f_query) | Q(notes__icontains=f_query) | Q(merchant_raw__icontains=f_query))
 
     rows = _collapse_transfer_legs(list(qs), group, summary['start'], summary['end'], hide_investments=hide_inv)
+    annotate_feed_cash_park(rows, group)
     filtered_spend_rows = [e for e in rows if e.is_spend and e.currency == 'INR']
     filtered_spend_total = sum((e.net_amount for e in filtered_spend_rows), Decimal('0.00'))
     filtered_spend_count = len(filtered_spend_rows)
@@ -184,12 +229,14 @@ def expenses_home(request):
         group, summary['start'], summary['end'], today=today,
         ongoing=summary['emi_summary']['ongoing'], hide_investments=hide_inv,
     )
-    pending_subs = pending_subscriptions_for_month(group, year, month, hide_investments=hide_inv) if not is_custom_range else []
+    is_filtered = bool(
+        f_cat or f_merchant or f_member or f_source or f_flagged or f_triage
+        or f_refunds or f_emis or f_subs or cash_park_only or f_query or f_sort != 'date'
+    )
 
     active_manual_subs = list(
-        _visible_subscriptions(request).filter(is_active=True).select_related('category')
+        _visible_subscriptions(request).filter(is_active=True).select_related('category', 'payment_source')
     )
-    sub_suggestions = suggest_subscriptions_for_expenses(group, rows, hide_investments=hide_inv)
     linked_month_rows: list[Expense] = []
     if active_manual_subs:
         linked_month_rows = list(
@@ -197,6 +244,7 @@ def expenses_home(request):
             .filter(
                 is_deleted=False,
                 direction='DEBIT',
+                is_cash_park=False,
                 txn_date__year=year,
                 txn_date__month=month,
             )
@@ -204,8 +252,41 @@ def expenses_home(request):
                 Q(manual_subscription_id__in=[s.pk for s in active_manual_subs])
                 | Q(dedupe_key__startswith='msub:')
             )
-            .select_related('category')
+            .select_related('category', 'payment_source')
+            .order_by('txn_date', 'id')
         )
+    month_debits_for_subs = (
+        [
+            e for e in rows
+            if e.direction == 'DEBIT'
+            and e.source != 'MANUAL'
+            and not e.is_cash_park
+            and e.channel != 'ATM'
+            and e.manual_subscription_id is None
+        ]
+        if (not is_custom_range and not is_filtered)
+        else None
+    )
+    pending_subs = (
+        pending_subscriptions_for_month(
+            group,
+            year,
+            month,
+            hide_investments=hide_inv,
+            active_subs=active_manual_subs,
+            linked_rows=linked_month_rows,
+            month_debits=month_debits_for_subs,
+        )
+        if not is_custom_range
+        else []
+    )
+    sub_suggestions = suggest_subscriptions_for_expenses(
+        group,
+        rows,
+        hide_investments=hide_inv,
+        active_subs=active_manual_subs,
+        linked_rows=(linked_month_rows if not is_custom_range else None),
+    )
     sub_progress_by_id: dict[int, dict] = {}
     manual_subs_meta: dict[str, dict] = {}
     for s in active_manual_subs:
@@ -234,10 +315,77 @@ def expenses_home(request):
         )
     unlinked_month_expenses = [
         e for e in rows
-        if e.direction == 'DEBIT' and e.source != 'MANUAL' and e.manual_subscription_id is None
+        if e.direction == 'DEBIT'
+        and e.source != 'MANUAL'
+        and e.manual_subscription_id is None
+        and not e.is_cash_park
+        and e.channel != 'ATM'
     ][:25]
+    cash_park_linkable_expenses = linkable_cash_expenses(
+        group, summary['start'], summary['end'], limit=25, hide_investments=hide_inv,
+    )
+    linkable_unfunded_by_id = {item['id']: item['unfunded'] for item in cash_park_linkable_expenses}
+    cash_park_pending_subs: list[dict] = []
+    if not is_custom_range:
+        for s in active_manual_subs:
+            if not s.due_in_month(year, month):
+                continue
+            prog = sub_progress_by_id[s.pk]
+            placeholder = prog['placeholder']
+            placeholder_unfunded = (
+                linkable_unfunded_by_id.get(placeholder.pk, Decimal('0.00'))
+                if placeholder is not None
+                else Decimal('0.00')
+            )
+            if prog['status'] in ('PENDING', 'PARTIAL'):
+                rem_amt = prog['remaining'] if prog['remaining'] > Decimal('0.00') else s.amount
+                has_unfunded_placeholder = bool(
+                    prog['has_manual_placeholder']
+                    and placeholder is not None
+                    and placeholder_unfunded > Decimal('0.00')
+                )
+                cash_park_pending_subs.append({
+                    'id': s.pk,
+                    'name': s.name,
+                    'category_id': s.category_id,
+                    'category_name': s.category.name if s.category_id and s.category else '',
+                    'remaining_amount': rem_amt,
+                    'monthly_amount': s.amount,
+                    'has_manual_placeholder': has_unfunded_placeholder,
+                    'placeholder_expense_id': placeholder.pk if has_unfunded_placeholder else None,
+                    'payment_mode': s.payment_mode,
+                })
+            elif prog['status'] == 'CASH' and prog['has_manual_placeholder'] and placeholder_unfunded > Decimal('0.00'):
+                cash_park_pending_subs.append({
+                    'id': s.pk,
+                    'name': s.name,
+                    'category_id': s.category_id,
+                    'category_name': s.category.name if s.category_id and s.category else '',
+                    'remaining_amount': placeholder_unfunded,
+                    'monthly_amount': s.amount,
+                    'has_manual_placeholder': True,
+                    'placeholder_expense_id': placeholder.pk,
+                    'payment_mode': s.payment_mode,
+                })
+    spend_categories = [c for c in categories if c.kind == 'SPEND']
+    payload = {}
+    for e in rows:
+        item = _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl, triage_tmpl)
+        item.update({
+            'is_cash_park': bool(e.is_cash_park),
+            'cp_allocated': str(e.cp_allocated),
+            'cp_remaining': str(e.cp_remaining),
+            'cp_closed': str(e.cp_closed),
+            'cp_funded_amount': str(e.cp_funded_amount),
+        })
+        payload[str(e.pk)] = item
     context = {
         'summary': summary,
+        'cash_park': summary['cash_park'],
+        'cash_park_only': cash_park_only,
+        'cash_park_linkable_expenses': cash_park_linkable_expenses,
+        'cash_park_pending_subs': cash_park_pending_subs,
+        'spend_categories': spend_categories,
         'emi_plan': emi_plan,
         'pending_subs': pending_subs,
         'active_manual_subs': active_manual_subs,
@@ -245,7 +393,7 @@ def expenses_home(request):
         'unlinked_month_expenses': unlinked_month_expenses,
         'days': days,
         'row_count': len(rows),
-        'payload': {str(e.pk): _expense_payload(e, edit_tmpl, delete_tmpl, review_tmpl, triage_tmpl) for e in rows},
+        'payload': payload,
         'month_param': f'{year:04d}-{month:02d}',
         'period_query': period_query,
         'is_custom_range': is_custom_range,
@@ -271,7 +419,7 @@ def expenses_home(request):
         'merchant_summary': merchant_summary,
         'filtered_spend_total': filtered_spend_total,
         'filtered_spend_count': filtered_spend_count,
-        'is_filtered': bool(f_cat or f_merchant or f_member or f_source or f_flagged or f_triage or f_refunds or f_emis or f_subs or f_query or f_sort != 'date'),
+        'is_filtered': is_filtered,
         'triage_count': triage_count,
         'upi_triage_count': upi_triage_count,
         'quick_categories': [
@@ -321,6 +469,7 @@ def expenses_year(request):
     manual_subs = summary['subscriptions'].get('manual_subscriptions', [])
     return render(request, 'expenses/year.html', {
         'summary': summary,
+        'cash_park': summary['cash_park'],
         'fy_start': fy_start,
         'fy_options': available_fys(group, hide_investments=hide_inv),
         'today': today,
@@ -403,6 +552,22 @@ def _save_expense(request, form, previous_category=None, creating=False, previou
         elif not obj.is_emi:
             obj.emi_component = ''
     new_category = obj.category
+    if not creating and obj.is_cash_park:
+        if obj.direction != 'DEBIT':
+            raise CashParkError(
+                'Unpark this Cash Park withdrawal before changing its direction.'
+            )
+        if new_category is None or new_category.name != 'Transfers':
+            raise CashParkError(
+                'Unpark this Cash Park withdrawal before recategorising.'
+            )
+        obj.manual_subscription = None
+        allocated = lot_allocated_amount(obj.group, obj.pk)
+        closed = max(Decimal('0.00'), obj.cash_park_closed_amount or Decimal('0.00'))
+        if obj.net_amount < allocated + closed:
+            raise CashParkError(
+                f'Amount cannot be less than ₹{allocated + closed:,.0f} already allocated or closed from this Cash Park withdrawal.'
+            )
     obj.save()
     if linked_sub and obj.direction == 'DEBIT':
         sub_linked_now = creating or linked_sub.pk != previous_sub_id
@@ -445,7 +610,7 @@ def _save_expense(request, form, previous_category=None, creating=False, previou
         _expenses(request).filter(
             is_emi=True, emi_reference=obj.emi_reference
         ).exclude(pk=obj.pk).update(emi_total_installments=obj.emi_total_installments)
-    if new_category and (creating or new_category.pk != previous_category or remember):
+    if new_category and not obj.is_cash_park and (creating or new_category.pk != previous_category or remember):
         res = learn_category_detailed(obj, new_category, request.user, apply_to_similar=bool(remember), learn_rule=True)
         if res.rule_status == 'conflicted':
             cats_str = ' / '.join(res.conflict_categories[:4])
@@ -477,6 +642,17 @@ def _save_expense(request, form, previous_category=None, creating=False, previou
         obj.category_confidence = None
         obj.review_reason = ''
         obj.save(update_fields=['category_source', 'category_confidence', 'review_reason', 'updated_at'])
+    if not creating and not obj.is_cash_park:
+        if (
+            obj.direction != 'DEBIT'
+            or obj.currency != 'INR'
+            or (obj.category_id and obj.category and obj.category.kind != 'SPEND')
+        ):
+            trimmed = trim_cash_park_allocations_to(obj, Decimal('0.00'))
+        else:
+            trimmed = trim_cash_park_allocations_to(obj, obj.net_amount)
+        if trimmed > Decimal('0.00'):
+            messages.info(request, f'Returned ₹{trimmed:,.0f} back to Cash Park.')
     apply_flags(obj, hide_investments=_hides_investments(request))
     _unlink_stale_pair_if_non_transfer(obj)
     if _settle_if_transfer_or_credit(obj):
@@ -491,7 +667,31 @@ def expense_add(request):
     form = ExpenseForm(request.POST, group=group, hide_investments=_hides_investments(request))
     if form.is_valid():
         obj = _save_expense(request, form, creating=True)
-        messages.success(request, f'Added ₹{obj.amount:,.0f} at {obj.merchant}.')
+        deduct_cp = (request.POST.get('deduct_cash_park') or '').strip().lower() in ('1', 'true', 'on', 'yes')
+        cp_linked = Decimal('0.00')
+        if deduct_cp and obj.is_spend and obj.currency == 'INR':
+            try:
+                res = link_existing_expense_to_cash_park(group, obj, user=request.user)
+                cp_linked = res['linked_amount']
+            except CashParkError:
+                cp_linked = Decimal('0.00')
+            if cp_linked > Decimal('0.00'):
+                update_fields = ['updated_at']
+                if not obj.channel or obj.channel == 'OTHER':
+                    obj.channel = 'CASH'
+                    update_fields.append('channel')
+                if not obj.payment_source_id:
+                    obj.payment_source = get_or_create_cash_payment_source(group)
+                    update_fields.append('payment_source')
+                if len(update_fields) > 1:
+                    obj.save(update_fields=update_fields)
+        if cp_linked > Decimal('0.00'):
+            messages.success(
+                request,
+                f'Added ₹{obj.amount:,.0f} at {obj.merchant} (₹{cp_linked:,.0f} deducted from Cash Park).',
+            )
+        else:
+            messages.success(request, f'Added ₹{obj.amount:,.0f} at {obj.merchant}.')
     else:
         messages.error(request, 'Could not add expense — ' + _form_errors(form))
     return safe_redirect(request, 'expenses_home')
@@ -506,7 +706,11 @@ def expense_edit(request, pk):
     previous_sub_id = expense.manual_subscription_id
     form = ExpenseForm(request.POST, instance=expense, group=group, hide_investments=_hides_investments(request))
     if form.is_valid():
-        obj = _save_expense(request, form, previous_category, previous_sub_id=previous_sub_id)
+        try:
+            obj = _save_expense(request, form, previous_category, previous_sub_id=previous_sub_id)
+        except CashParkError as exc:
+            messages.error(request, str(exc))
+            return safe_redirect(request, 'expenses_home')
         messages.success(request, f'Updated {obj.merchant}.')
     else:
         messages.error(request, 'Could not update expense — ' + _form_errors(form))
@@ -518,6 +722,12 @@ def expense_edit(request, pk):
 def expense_quick_category(request, pk):
     """Inline 1-tap category reassignment for fast ledger triage (AJAX JSON or redirect)."""
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    if expense.is_cash_park:
+        return _json_error_or_redirect(
+            request,
+            'Unpark this Cash Park withdrawal before recategorising.',
+            status=400,
+        )
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
     wants_json = _wants_json(request)
@@ -535,28 +745,21 @@ def expense_quick_category(request, pk):
         cat_payload = None
     else:
         if not cat_raw.isdigit():
-            if wants_json:
-                return JsonResponse({'ok': False, 'error': 'Invalid category.'}, status=400)
-            messages.error(request, 'Invalid category.')
-            return safe_redirect(request, 'expenses_home')
+            return _json_error_or_redirect(request, 'Invalid category.')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
         res = learn_category_detailed(expense, category, request.user, apply_to_similar=remember, learn_rule=True)
         learned = res.refiled
         rule_status = res.rule_status
         conflict_categories = list(res.conflict_categories or [])
+        if not expense.is_cash_park and category.kind != 'SPEND':
+            trim_cash_park_allocations_to(expense, Decimal('0.00'))
         _unlink_stale_pair_if_non_transfer(expense)
         settled_ids = _settle_if_transfer_or_credit(expense)
         if settled_ids:
             expense.refresh_from_db()
             if expense.category is not None:
                 category = expense.category
-        cat_payload = {
-            'id': category.pk,
-            'name': category.name,
-            'icon': category.icon or 'category',
-            'hue': category.hue,
-            'kind': category.kind,
-        }
+        cat_payload = _category_payload(category)
 
     if wants_json:
         return JsonResponse({
@@ -591,16 +794,19 @@ def expense_quick_category(request, pk):
 def expense_triage(request, pk):
     """1-tap triage for ambiguous UPI outflows and review-flagged rows (Expense vs Transfer vs CC Payment)."""
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
+    if expense.is_cash_park:
+        return _json_error_or_redirect(
+            request,
+            'Unpark this Cash Park withdrawal before recategorising.',
+            status=400,
+        )
     decision = (request.POST.get('decision') or '').strip().lower()
     cat_raw = (request.POST.get('category') or '').strip()
     remember = request.POST.get('remember') in ('1', 'true', 'on', 'yes')
     wants_json = _wants_json(request)
 
     if decision not in ('expense', 'transfer', 'cc_payment'):
-        if wants_json:
-            return JsonResponse({'ok': False, 'error': 'Invalid triage decision.'}, status=400)
-        messages.error(request, 'Invalid triage decision.')
-        return safe_redirect(request, 'expenses_home')
+        return _json_error_or_redirect(request, 'Invalid triage decision.')
 
     prev_is_spend = expense.is_spend
     category = None
@@ -608,24 +814,15 @@ def expense_triage(request, pk):
         cats = categories_by_name(expense.group)
         category = cats.get('Transfers') or _visible_categories(request, kind='TRANSFER').filter(name='Transfers').first()
         if category is None:
-            if wants_json:
-                return JsonResponse({'ok': False, 'error': 'Transfers category is not configured.'}, status=400)
-            messages.error(request, 'Transfers category is not configured.')
-            return safe_redirect(request, 'expenses_home')
+            return _json_error_or_redirect(request, 'Transfers category is not configured.')
     elif decision == 'cc_payment':
         cats = categories_by_name(expense.group)
         category = cats.get('Credit Card Payment') or _visible_categories(request, kind='TRANSFER').filter(name='Credit Card Payment').first()
         if category is None:
-            if wants_json:
-                return JsonResponse({'ok': False, 'error': 'Credit Card Payment category is not configured.'}, status=400)
-            messages.error(request, 'Credit Card Payment category is not configured.')
-            return safe_redirect(request, 'expenses_home')
+            return _json_error_or_redirect(request, 'Credit Card Payment category is not configured.')
     elif cat_raw:
         if not cat_raw.isdigit():
-            if wants_json:
-                return JsonResponse({'ok': False, 'error': 'Invalid category.'}, status=400)
-            messages.error(request, 'Invalid category.')
-            return safe_redirect(request, 'expenses_home')
+            return _json_error_or_redirect(request, 'Invalid category.')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
 
     learned = 0
@@ -654,6 +851,9 @@ def expense_triage(request, pk):
         expense.review_reason = ''
         expense.save(update_fields=['category', 'category_source', 'category_confidence', 'review_reason', 'updated_at'])
 
+    if not expense.is_cash_park and category is not None and category.kind != 'SPEND':
+        trim_cash_park_allocations_to(expense, Decimal('0.00'))
+
     _unlink_stale_pair_if_non_transfer(expense)
     settled_ids: list[int] = []
     if decision in ('transfer', 'cc_payment') or (
@@ -665,17 +865,7 @@ def expense_triage(request, pk):
             if expense.category is not None:
                 category = expense.category
 
-    cat_payload = (
-        {
-            'id': category.pk,
-            'name': category.name,
-            'icon': category.icon or 'category',
-            'hue': category.hue,
-            'kind': category.kind,
-        }
-        if category is not None
-        else None
-    )
+    cat_payload = _category_payload(category)
     spend_changed = prev_is_spend != expense.is_spend
 
     if wants_json:
@@ -734,7 +924,16 @@ def expense_bulk_action(request):
             messages.error(request, 'Choose a category for the selected transactions.')
             return safe_redirect(request, 'expenses_home')
         category = get_object_or_404(_visible_categories(request), pk=int(cat_raw))
-        updated = qs.update(
+        non_park_items = [e for e in items if not e.is_cash_park]
+        skipped_park = len(items) - len(non_park_items)
+        if not non_park_items:
+            messages.error(
+                request,
+                'Unpark Cash Park withdrawals before recategorising.',
+            )
+            return safe_redirect(request, 'expenses_home')
+        non_park_ids = [e.pk for e in non_park_items]
+        updated = qs.filter(is_cash_park=False).update(
             category=category,
             category_source='USER',
             category_confidence=1.0,
@@ -742,19 +941,23 @@ def expense_bulk_action(request):
             updated_at=timezone.now(),
         )
         group = _group(request)
+        if category.kind != 'SPEND':
+            CashParkAllocation.objects.filter(group=group, expense_id__in=non_park_ids).delete()
         if category.kind == 'TRANSFER' or category.name in ('Credit Card Payment', 'Transfers'):
-            dates = [e.txn_date for e in items]
+            dates = [e.txn_date for e in non_park_items]
             settle_internal_movements(group, min(dates), until=max(dates))
             auto_track_statement_payments(group)
         elif category.kind == 'SPEND':
-            item_ids = [e.pk for e in items]
-            Expense.objects.filter(group=group, paired_expense_id__in=item_ids).update(
+            Expense.objects.filter(group=group, paired_expense_id__in=non_park_ids).update(
                 paired_expense=None, updated_at=timezone.now(),
             )
-        messages.success(
-            request,
-            f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.',
-        )
+        msg = f'Categorised {updated} transaction{"s" if updated != 1 else ""} as {category.name}.'
+        if skipped_park:
+            msg += (
+                f' Skipped {skipped_park} Cash Park withdrawal'
+                f'{"s" if skipped_park != 1 else ""} (unpark first to recategorise).'
+            )
+        messages.success(request, msg)
     elif action == 'review':
         updated = qs.update(flag_reviewed=True, review_reason='', updated_at=timezone.now())
         messages.success(
@@ -773,6 +976,7 @@ def expense_bulk_action(request):
                 removed += _expenses(request).filter(pk__in=imported_ids).update(
                     is_deleted=True, updated_at=timezone.now(),
                 )
+                cleanup_allocations_for_soft_deleted_expenses(_group(request), imported_ids)
         messages.success(
             request,
             f'Removed {removed} transaction{"s" if removed != 1 else ""}.',
@@ -784,11 +988,13 @@ def expense_bulk_action(request):
 @require_POST
 def expense_delete(request, pk):
     expense = get_object_or_404(_expenses(request), pk=pk, is_deleted=False)
-    if expense.source == 'MANUAL':
-        expense.delete()
-    else:
-        expense.is_deleted = True
-        expense.save(update_fields=['is_deleted', 'updated_at'])
+    with transaction.atomic():
+        if expense.source == 'MANUAL':
+            expense.delete()
+        else:
+            expense.is_deleted = True
+            expense.save(update_fields=['is_deleted', 'updated_at'])
+            cleanup_allocations_for_soft_deleted_expense(expense)
     messages.success(request, f'Removed {expense.merchant}.')
     return safe_redirect(request, 'expenses_home')
 

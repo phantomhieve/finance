@@ -1,3 +1,4 @@
+{% load indian_format %}
 {# Add / edit bottom sheet. Populated by static/js/expenses.js from the #expense-data payload. #}
 <dialog id="expenseModal" class="modal modal-bottom sm:modal-middle">
   <div class="modal-box max-w-lg p-0 max-h-[92dvh] flex flex-col bg-base-100 border border-[var(--v-hairline)] shadow-2xl rounded-t-2xl sm:rounded-2xl overflow-hidden">
@@ -16,6 +17,44 @@
     <form method="post" id="expenseForm" action="{% url 'expense_add' %}" class="overflow-y-auto px-5 py-4 flex flex-col gap-3.5 scrollbar-thin">
       {% csrf_token %}
       <input type="hidden" name="next" value="{{ request.get_full_path }}">
+
+      {# Cash Park Lot Status Box (shown when editing a Cash Park withdrawal) #}
+      <div id="expCashParkBox" class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs hidden flex-col gap-2.5">
+        <div class="flex items-start gap-2.5">
+          <span class="material-symbols-outlined text-base text-amber-400 shrink-0 mt-0.5">local_atm</span>
+          <div class="flex-1 min-w-0">
+            <p class="font-bold text-amber-300">Cash Park Withdrawal</p>
+            <p id="expCashParkStatusText" class="text-xs text-base-content/85 mt-0.5 tabular-nums"></p>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button"
+                  id="expCpAllocateBtn"
+                  data-cp-open="allocate"
+                  data-cp-lot-id=""
+                  data-cp-lot-remaining=""
+                  class="v-btn v-btn-primary !min-h-11 lg:!min-h-8 px-3 text-xs font-bold gap-1 cursor-pointer">
+            <span class="material-symbols-outlined text-sm">call_split</span>
+            <span>Allocate Cash</span>
+          </button>
+          <button type="submit"
+                  form="expCashParkToggleForm"
+                  id="expCpUnparkBtn"
+                  class="v-btn v-btn-secondary !min-h-11 lg:!min-h-8 px-3 text-xs gap-1 cursor-pointer">
+            <span class="material-symbols-outlined text-sm">undo</span>
+            <span>Remove from Cash Park</span>
+          </button>
+          <span id="expCpUnparkHint" class="hidden text-xs text-base-content/65">
+            Unlink splits first to remove from Cash Park.
+          </span>
+        </div>
+      </div>
+
+      {# Cash Park Funded Notice (shown when editing a spend funded by Cash Park) #}
+      <div id="expCashParkFundedBox" class="p-3 rounded-xl bg-amber-500/8 border border-amber-500/20 text-xs hidden items-center gap-2.5 text-amber-200">
+        <span class="material-symbols-outlined text-base text-amber-400 shrink-0">local_atm</span>
+        <span id="expCashParkFundedText" class="font-semibold tabular-nums"></span>
+      </div>
 
       {# Ambiguous UPI Triage Box #}
       <div id="expTriageBox" class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs hidden flex-col gap-2.5 text-amber-200">
@@ -114,6 +153,17 @@
           </select>
         </label>
       </div>
+
+      {# Optional Deduct from Cash Park when adding a new manual debit #}
+      {% if cash_park and cash_park.available_balance > 0 %}
+      <label id="expDeductCashParkRow" class="hidden items-center gap-2.5 cursor-pointer p-3 min-h-11 rounded-xl bg-amber-500/8 border border-amber-500/20">
+        <input type="checkbox" name="deduct_cash_park" id="expDeductCashPark" value="1" class="checkbox checkbox-sm checkbox-warning rounded shrink-0 cursor-pointer">
+        <span class="text-xs leading-snug text-base-content/90">
+          <strong class="text-amber-300 font-semibold">Funded from Cash Park</strong>
+          <span class="text-base-content/65 tabular-nums">({{ cash_park.available_balance|inr }} left)</span>
+        </span>
+      </label>
+      {% endif %}
 
       {# Recurring Bill / Partial Payment Link (shown for DEBIT when household has manual subscriptions) #}
       {% if active_manual_subs %}
@@ -226,6 +276,18 @@
         </dl>
       </details>
 
+      {# Subtle Move to Cash Park action when editing a non-parked DEBIT #}
+      <div id="expMoveToCashParkRow" class="hidden items-center justify-between gap-2 px-3 py-2 rounded-xl bg-base-200/40 border border-[var(--v-hairline)] text-xs">
+        <span class="text-base-content/70">Is this an ATM / cash withdrawal?</span>
+        <button type="submit"
+                form="expCashParkToggleForm"
+                id="expMoveToCashParkBtn"
+                class="btn btn-ghost btn-xs !min-h-11 lg:!min-h-8 px-2.5 text-xs text-amber-300 hover:bg-amber-500/10 gap-1 cursor-pointer rounded-lg shrink-0">
+          <span class="material-symbols-outlined text-sm">local_atm</span>
+          <span>Move to Cash Park</span>
+        </button>
+      </div>
+
       {# Actions Bar #}
       <div class="v-modal-footer flex items-center gap-2 pt-3 border-t border-[var(--v-hairline)]">
         <button type="button" id="expDeleteBtn" class="btn btn-ghost btn-sm !min-h-11 lg:!min-h-9 px-3 text-error/85 hover:text-error hover:bg-error/10 hidden cursor-pointer gap-1 rounded-lg" onclick="Expenses.remove()">
@@ -239,6 +301,11 @@
 
     <form method="post" id="expReviewForm" class="hidden">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"></form>
     <form method="post" id="expDeleteForm" class="hidden">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"></form>
+    <form method="post" id="expCashParkToggleForm" class="hidden" data-toggle-url-template="{% url 'expenses_cash_park_toggle' 0 %}">
+      {% csrf_token %}
+      <input type="hidden" name="action" id="expCashParkToggleAction" value="park">
+      <input type="hidden" name="next" value="{{ request.get_full_path }}">
+    </form>
   </div>
   <form method="dialog" class="modal-backdrop"><button>close</button></form>
 </dialog>

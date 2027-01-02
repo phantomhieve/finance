@@ -306,6 +306,12 @@ class Expense(models.Model):
     emi_total_installments = models.PositiveSmallIntegerField(null=True, blank=True)
     emi_component = models.CharField(max_length=16, blank=True)
 
+    # Cash Park (ATM / cash withdrawal funding lots)
+    is_cash_park = models.BooleanField(default=False, db_index=True)
+    cash_park_closed_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+    )
+
     is_flagged = models.BooleanField(default=False)
     flag_reasons = models.JSONField(default=list, blank=True)
     flag_reviewed = models.BooleanField(default=False)
@@ -325,6 +331,7 @@ class Expense(models.Model):
             models.Index(fields=['group', 'is_deleted', 'direction', 'txn_date'], name='exp_grp_del_dir_date_idx'),
             models.Index(fields=['group', 'is_deleted', 'is_flagged'], name='exp_grp_del_flag_idx'),
             models.Index(fields=['group', 'is_deleted', 'review_reason'], name='exp_grp_del_rev_idx'),
+            models.Index(fields=['group', 'is_deleted', 'is_cash_park'], name='exp_grp_del_cpark_idx'),
             models.Index(fields=['group', 'is_emi', 'emi_reference'], name='exp_grp_emi_ref_idx'),
         ]
         constraints = [
@@ -379,7 +386,7 @@ class Expense(models.Model):
 
     @property
     def is_spend(self):
-        if self.direction != 'DEBIT':
+        if self.direction != 'DEBIT' or self.is_cash_park:
             return False
         if self.refunded_amount >= self.amount and self.amount > 0:
             return False
@@ -646,3 +653,42 @@ class ManualSubscription(models.Model):
 
     def __str__(self):
         return f'{self.name} ({self.amount} {self.get_frequency_display()})'
+
+
+class CashParkAllocation(models.Model):
+    """Links a Cash Park withdrawal lot (`is_cash_park=True`) to a categorized SPEND expense."""
+
+    group = models.ForeignKey(
+        'tracker.AccountGroup', on_delete=models.CASCADE, related_name='cash_park_allocations',
+    )
+    withdrawal = models.ForeignKey(
+        Expense, on_delete=models.CASCADE, related_name='cash_allocations_out',
+    )
+    expense = models.ForeignKey(
+        Expense, on_delete=models.CASCADE, related_name='cash_allocations_in',
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['created_at', 'id']
+        indexes = [
+            models.Index(fields=['group', 'withdrawal'], name='cpalloc_grp_wdl_idx'),
+            models.Index(fields=['group', 'expense'], name='cpalloc_grp_exp_idx'),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['withdrawal', 'expense'],
+                name='unique_cash_park_alloc_pair',
+            ),
+            models.CheckConstraint(
+                condition=Q(amount__gt=Decimal('0.00')),
+                name='cash_park_alloc_amount_positive',
+            ),
+        ]
+
+    def __str__(self):
+        return f'CashParkAllocation #{self.pk}: ₹{self.amount} (wdl={self.withdrawal_id} → exp={self.expense_id})'

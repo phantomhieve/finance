@@ -280,7 +280,7 @@
                 </form>
               {% endif %}
               <button type="button"
-                      onclick="openSubPaymentModal({{ ms.pk }}, '{{ ms.name|escapejs }}', '{{ ms.amount }}', '{{ ms.current_month_paid }}', '{{ ms.current_month_remaining }}', '{{ month_param }}')"
+                      onclick="openSubPaymentModal({{ ms.pk }}, '{{ ms.name|escapejs }}', '{{ ms.amount }}', '{{ ms.current_month_paid }}', '{{ ms.current_month_remaining }}', '{{ month_param }}', '{{ ms.payment_mode|escapejs }}')"
                       class="v-btn v-btn-ghost !min-h-11 lg:!min-h-8 px-2.5 text-xs gap-1 cursor-pointer text-base-content/75 hover:text-primary"
                       title="Log partial/custom payment or link an existing UPI/card transaction">
                 <span class="material-symbols-outlined text-sm">tune</span>

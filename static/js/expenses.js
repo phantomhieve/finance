@@ -156,7 +156,86 @@ var Expenses = (function () {
   }
 
   function safeExpenseUrl(url, fallback) {
-    return (typeof url === 'string' && /^\/expenses\/\d+\/[a-z-]+\/$/.test(url)) ? url : fallback;
+    return (typeof url === 'string' && /^\/expenses\/\d+\/(?:[a-z-]+\/)+$/.test(url)) ? url : fallback;
+  }
+
+  function getCashParkMeta(expId) {
+    var safeId = parseInt(expId, 10);
+    var row = (!isNaN(safeId) && safeId > 0)
+      ? document.querySelector('.exp-ledger-row[data-exp-id="' + safeId + '"]')
+      : null;
+    var ds = row ? row.dataset : null;
+    return {
+      isCashPark: ds ? ds.isCashPark === '1' : !!(current && current.is_cash_park),
+      allocated: parseFloat((ds && ds.cpAllocated) || (current && current.cp_allocated) || 0) || 0,
+      remaining: parseFloat((ds && ds.cpRemaining) || (current && current.cp_remaining) || 0) || 0,
+      closed: parseFloat((ds && ds.cpClosed) || (current && current.cp_closed) || 0) || 0,
+      funded: parseFloat((ds && ds.cpFunded) || (current && current.cp_funded_amount) || 0) || 0,
+    };
+  }
+
+  function syncCashParkModalUI() {
+    var isCredit = !!($('expDirCredit') && $('expDirCredit').checked);
+    var toggleForm = $('expCashParkToggleForm');
+    var toggleAction = $('expCashParkToggleAction');
+    var deductCb = $('expDeductCashPark');
+
+    if (current) {
+      var expId = parseInt(current.id, 10);
+      var cp = getCashParkMeta(expId);
+      toggle('expDeductCashParkRow', false, 'flex');
+      if (deductCb) deductCb.checked = false;
+
+      if (toggleForm && !isNaN(expId) && expId > 0) {
+        var tmpl = toggleForm.dataset.toggleUrlTemplate || '/expenses/0/cash-park/toggle/';
+        var targetUrl = tmpl.replace('/0/', '/' + expId + '/');
+        toggleForm.action = safeExpenseUrl(targetUrl, '/expenses/' + expId + '/cash-park/toggle/');
+      }
+
+      if (cp.isCashPark) {
+        var statusParts = [inr(cp.allocated) + ' allocated'];
+        statusParts.push(cp.remaining > 0 ? (inr(cp.remaining) + ' left') : 'Settled');
+        if (cp.closed > 0) statusParts.push(inr(cp.closed) + ' closed');
+        setText('expCashParkStatusText', statusParts.join(' · '));
+        toggle('expCashParkBox', true, 'flex');
+
+        var allocBtn = $('expCpAllocateBtn');
+        if (allocBtn) {
+          allocBtn.dataset.cpLotId = String(expId);
+          allocBtn.dataset.cpLotRemaining = String(cp.remaining);
+          allocBtn.classList.toggle('hidden', cp.remaining <= 0);
+        }
+        var unparkBtn = $('expCpUnparkBtn');
+        var unparkHint = $('expCpUnparkHint');
+        if (toggleAction) toggleAction.value = 'unpark';
+        if (unparkBtn) {
+          unparkBtn.classList.toggle('hidden', cp.allocated > 0);
+          unparkBtn.disabled = cp.allocated > 0;
+        }
+        if (unparkHint) unparkHint.classList.toggle('hidden', cp.allocated <= 0);
+
+        toggle('expCashParkFundedBox', false, 'flex');
+        toggle('expMoveToCashParkRow', false, 'flex');
+      } else {
+        toggle('expCashParkBox', false, 'flex');
+        if (cp.funded > 0) {
+          setText('expCashParkFundedText', 'Funded from Cash Park (' + inr(cp.funded) + ')');
+          toggle('expCashParkFundedBox', true, 'flex');
+        } else {
+          toggle('expCashParkFundedBox', false, 'flex');
+        }
+        var canPark = !isCredit && cp.funded <= 0;
+        if (toggleAction) toggleAction.value = 'park';
+        toggle('expMoveToCashParkRow', canPark, 'flex');
+      }
+    } else {
+      toggle('expCashParkBox', false, 'flex');
+      toggle('expCashParkFundedBox', false, 'flex');
+      toggle('expMoveToCashParkRow', false, 'flex');
+      var showDeduct = !isCredit;
+      toggle('expDeductCashParkRow', showDeduct, 'flex');
+      if (!showDeduct && deductCb) deductCb.checked = false;
+    }
   }
 
   function open(id) {
@@ -257,15 +336,22 @@ var Expenses = (function () {
       toggle('expDeleteBtn', false, 'inline-flex');
     }
     syncRemember();
+    syncCashParkModalUI();
     openModal('expenseModal');
     if (!current) setTimeout(function () { $('expAmount').focus(); }, 60);
   }
 
   function remove() {
     if (!current) return;
-    var msg = current.source === 'Manual'
-      ? 'Delete this expense? This cannot be undone.'
-      : 'Remove this ' + current.source.toLowerCase() + ' transaction? It will not be re-imported on the next sync.';
+    var cp = getCashParkMeta(current.id);
+    var msg;
+    if (cp.isCashPark) {
+      msg = 'Remove this Cash Park withdrawal? Any logged cash expenses linked to it will stay in your ledger.';
+    } else if (current.source === 'Manual') {
+      msg = 'Delete this expense? This cannot be undone.';
+    } else {
+      msg = 'Remove this ' + current.source.toLowerCase() + ' transaction? It will not be re-imported on the next sync.';
+    }
     confirmDelete('expDeleteForm', msg);
   }
 
@@ -1171,8 +1257,14 @@ var Expenses = (function () {
     if (merchant) merchant.addEventListener('input', syncRemember);
     if (category) category.addEventListener('change', syncRemember);
     if (amount) amount.addEventListener('input', syncManualSubHint);
-    if ($('expDirDebit')) $('expDirDebit').addEventListener('change', syncManualSubHint);
-    if ($('expDirCredit')) $('expDirCredit').addEventListener('change', syncManualSubHint);
+    if ($('expDirDebit')) {
+      $('expDirDebit').addEventListener('change', syncManualSubHint);
+      $('expDirDebit').addEventListener('change', syncCashParkModalUI);
+    }
+    if ($('expDirCredit')) {
+      $('expDirCredit').addEventListener('change', syncManualSubHint);
+      $('expDirCredit').addEventListener('change', syncCashParkModalUI);
+    }
 
     var quickSearch = $('quickCatSearch');
     if (quickSearch) {
@@ -1292,7 +1384,6 @@ var Expenses = (function () {
     remove: remove,
     toggleEmi: toggleEmi,
     syncEmiPending: syncEmiPending,
-    syncManualSubHint: syncManualSubHint,
     onManualSubChange: onManualSubChange,
     setYearChartMode: setYearChartMode,
     handleRowClick: handleRowClick,

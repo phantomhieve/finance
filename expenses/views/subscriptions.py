@@ -13,6 +13,13 @@ from pftracker.utils import fy_label, fy_start_year, safe_redirect
 from tracker.services import parse_fy_param
 
 from ..analytics import ZERO, _spend, _sum, subscription_summary
+from ..cash_park import (
+    MAX_AMOUNT,
+    CashParkError,
+    cash_park_summary,
+    get_or_create_cash_payment_source,
+    link_existing_expense_to_cash_park,
+)
 from ..forms import ManualSubscriptionForm
 from ..models import ManualSubscription, PaymentSource
 from ..services import available_fys, ensure_default_categories
@@ -55,6 +62,7 @@ def expenses_subscriptions(request):
     manual_subs = subs.get('manual_subscriptions', [])
     return render(request, 'expenses/subscriptions.html', {
         'summary': summary,
+        'cash_park': cash_park_summary(group, start, end),
         'subs': subs,
         'fy_start': fy_start,
         'fy_options': available_fys(group, hide_investments=hide_inv),
@@ -110,16 +118,30 @@ def subscription_log(request, pk):
     today = timezone.localdate()
     year, month = _parse_month(request.POST.get('m'), today)
 
-    raw_amount = (request.POST.get('amount') or '').strip().replace(',', '').replace('₹', '')
+    raw_amount = (request.POST.get('amount') or '').strip().replace(',', '').replace('₹', '').strip()
     custom_amount: Decimal | None = None
     if raw_amount:
         try:
-            custom_amount = Decimal(raw_amount).quantize(Decimal('0.01'))
+            dec_amount = Decimal(raw_amount)
         except (InvalidOperation, ValueError):
+            messages.error(request, 'Enter a valid payment amount.')
+            return safe_redirect(request, 'expenses_subscriptions')
+        if not dec_amount.is_finite():
+            messages.error(request, 'Enter a valid payment amount.')
+            return safe_redirect(request, 'expenses_subscriptions')
+        if dec_amount > MAX_AMOUNT:
+            messages.error(request, f'Payment amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
+            return safe_redirect(request, 'expenses_subscriptions')
+        try:
+            custom_amount = dec_amount.quantize(Decimal('0.01'))
+        except InvalidOperation:
             messages.error(request, 'Enter a valid payment amount.')
             return safe_redirect(request, 'expenses_subscriptions')
         if custom_amount <= Decimal('0.00'):
             messages.error(request, 'Payment amount must be greater than zero.')
+            return safe_redirect(request, 'expenses_subscriptions')
+        if custom_amount > MAX_AMOUNT:
+            messages.error(request, f'Payment amount cannot exceed ₹{MAX_AMOUNT:,.2f}.')
             return safe_redirect(request, 'expenses_subscriptions')
 
     custom_date = _parse_date(request.POST.get('txn_date'))
@@ -138,21 +160,38 @@ def subscription_log(request, pk):
     )
     mo_lbl = datetime.date(year, month, 1).strftime('%B %Y')
     if created:
+        deduct_cp = (request.POST.get('deduct_cash_park') or '').strip().lower() in ('1', 'true', 'on', 'yes')
+        cp_linked = Decimal('0.00')
+        if deduct_cp and expense.is_spend and expense.currency == 'INR':
+            group = _group(request)
+            try:
+                cp_res = link_existing_expense_to_cash_park(group, expense, user=request.user)
+                cp_linked = cp_res['linked_amount']
+            except CashParkError:
+                cp_linked = Decimal('0.00')
+            if cp_linked > Decimal('0.00'):
+                update_fields = ['channel', 'updated_at']
+                expense.channel = 'CASH'
+                if not expense.payment_source_id:
+                    expense.payment_source = get_or_create_cash_payment_source(group)
+                    update_fields.append('payment_source')
+                expense.save(update_fields=update_fields)
+        cp_suffix = f' (₹{cp_linked:,.0f} deducted from Cash Park)' if cp_linked > Decimal('0.00') else ''
         prog = subscription_month_progress(sub, year, month, hide_investments=_hides_investments(request))
         if prog['status'] == 'PARTIAL':
             messages.success(
                 request,
                 f'Logged partial payment ₹{expense.amount:,.0f} for "{sub.name}" '
-                f'(₹{prog["paid_total"]:,.0f} / ₹{sub.amount:,.0f} paid · ₹{prog["remaining"]:,.0f} remaining in {mo_lbl}).',
+                f'(₹{prog["paid_total"]:,.0f} / ₹{sub.amount:,.0f} paid · ₹{prog["remaining"]:,.0f} remaining in {mo_lbl}){cp_suffix}.',
             )
         elif prog['payment_count'] > 1:
             messages.success(
                 request,
                 f'Logged ₹{expense.amount:,.0f} for "{sub.name}" — settled for {mo_lbl} '
-                f'(₹{prog["paid_total"]:,.0f} across {prog["payment_count"]} payments).',
+                f'(₹{prog["paid_total"]:,.0f} across {prog["payment_count"]} payments){cp_suffix}.',
             )
         else:
-            messages.success(request, f'Logged "{sub.name}" (₹{expense.amount:,.0f}) into {mo_lbl} expenses.')
+            messages.success(request, f'Logged "{sub.name}" (₹{expense.amount:,.0f}) into {mo_lbl} expenses{cp_suffix}.')
     else:
         messages.info(request, f'"{sub.name}" is already fully tracked for {mo_lbl}.')
     return safe_redirect(request, 'expenses_subscriptions')

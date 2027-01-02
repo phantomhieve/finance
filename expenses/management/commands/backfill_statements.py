@@ -1,7 +1,7 @@
 import datetime
 import logging
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from expenses.models import GmailAccount
@@ -43,13 +43,17 @@ class Command(BaseCommand):
         since_opt = options.get('since')
         if since_opt:
             parts = since_opt.strip().split('-')
-            if len(parts) == 2:
-                since = datetime.date(int(parts[0]), int(parts[1]), 1)
-            elif len(parts) == 3:
-                since = datetime.date(int(parts[0]), int(parts[1]), int(parts[2]))
-            else:
-                self.stderr.write(self.style.ERROR(f'Invalid --since date "{since_opt}". Use YYYY-MM-DD or YYYY-MM.'))
-                return
+            try:
+                if len(parts) == 2:
+                    since = datetime.date(int(parts[0]), int(parts[1]), 1)
+                elif len(parts) == 3:
+                    since = datetime.date(int(parts[0]), int(parts[1]), int(parts[2]))
+                else:
+                    raise ValueError('expected YYYY-MM or YYYY-MM-DD')
+            except ValueError as exc:
+                raise CommandError(
+                    f'Invalid --since date "{since_opt}". Use YYYY-MM-DD or YYYY-MM.'
+                ) from exc
         else:
             since = timezone.localdate() - datetime.timedelta(days=180)
 

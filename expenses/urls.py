@@ -15,6 +15,14 @@ urlpatterns = [
     path('<int:pk>/review/', views.expense_review, name='expense_review'),
     path('emis/set-tenure/', views.expense_set_emi_tenure, name='expense_set_emi_tenure'),
     path('ai-audit/', views.expenses_ai_audit, name='expenses_ai_audit'),
+
+    path('cash-park/allocate/', views.cash_park_allocate, name='expenses_cash_park_allocate'),
+    path('cash-park/link/', views.cash_park_link, name='expenses_cash_park_link'),
+    path('cash-park/add-lot/', views.cash_park_add_lot, name='expenses_cash_park_add_lot'),
+    path('cash-park/allocations/<int:pk>/unlink/', views.cash_park_unlink, name='expenses_cash_park_unlink'),
+    path('<int:pk>/cash-park/toggle/', views.cash_park_toggle, name='expenses_cash_park_toggle'),
+    path('<int:pk>/cash-park/close/', views.cash_park_close, name='expenses_cash_park_close'),
+
     path('subscriptions/', views.expenses_subscriptions, name='expenses_subscriptions'),
     path('subscriptions/add/', views.subscription_save, name='expenses_subscription_add'),
     path('subscriptions/<int:pk>/edit/', views.subscription_save, name='expenses_subscription_edit'),

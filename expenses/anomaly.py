@@ -4,9 +4,13 @@ from __future__ import annotations
 import datetime
 import logging
 import statistics
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
+from django.db.models import Min
 from django.utils import timezone
 
 from . import ai
@@ -24,8 +28,134 @@ LARGE_FLOOR = Decimal('2000')
 NEW_MERCHANT_LARGE = Decimal('10000')
 DUPLICATE_WINDOW_DAYS = 2
 DUPLICATE_FLOOR = Decimal('500')
+ATM_DISTINCT_TXN_SECONDS = 30
 RAPID_WINDOW_MINUTES = 15
 RAPID_COUNT = 3
+
+
+@dataclass(slots=True, frozen=True)
+class _HistoryRow:
+    pk: int
+    txn_date: datetime.date
+    txn_time: datetime.time | None
+    amount: Decimal
+    currency: str
+    category_id: int | None
+    category_name: str | None
+    category_source: str
+    merchant_key: str
+    payment_source_id: int | None
+    source: str
+    reference: str
+
+
+class _BatchHistory:
+    """Precomputed 180-day debit history and earliest merchant dates for an anomaly batch."""
+
+    def __init__(
+        self,
+        group_id: int,
+        rows: list[_HistoryRow],
+        earliest_by_merchant: dict[str, datetime.date],
+    ) -> None:
+        self.group_id = group_id
+        self.rows = rows
+        self.earliest_by_merchant = earliest_by_merchant
+        self.by_cat_curr: dict[tuple[int, str], list[_HistoryRow]] = defaultdict(list)
+        self.by_merch_curr: dict[tuple[str, str], list[_HistoryRow]] = defaultdict(list)
+        self.by_merch_amt: dict[tuple[str, Decimal], list[_HistoryRow]] = defaultdict(list)
+        self.by_ps_date: dict[tuple[int, datetime.date], list[_HistoryRow]] = defaultdict(list)
+        for row in rows:
+            if row.category_id is not None:
+                self.by_cat_curr[(row.category_id, row.currency)].append(row)
+            if row.merchant_key:
+                self.by_merch_curr[(row.merchant_key, row.currency)].append(row)
+                if row.source != 'STATEMENT':
+                    self.by_merch_amt[(row.merchant_key, row.amount)].append(row)
+            if row.payment_source_id is not None and row.txn_time is not None:
+                self.by_ps_date[(row.payment_source_id, row.txn_date)].append(row)
+
+
+def _build_batch_history(
+    target_group: AccountGroup,
+    expense_list: list[Expense],
+    *,
+    hide_investments: bool = False,
+) -> _BatchHistory:
+    min_date = min(e.txn_date for e in expense_list)
+    max_date = max(e.txn_date for e in expense_list)
+    since = min_date - datetime.timedelta(days=LOOKBACK_DAYS)
+    until = max_date + datetime.timedelta(days=DUPLICATE_WINDOW_DAYS)
+
+    qs = Expense.objects.filter(
+        group=target_group,
+        is_deleted=False,
+        direction='DEBIT',
+        txn_date__gte=since,
+        txn_date__lte=until,
+    )
+    if hide_investments:
+        qs = qs.exclude(category__name=INVESTMENT_CATEGORY)
+
+    rows = [
+        _HistoryRow(
+            pk=pk,
+            txn_date=txn_date,
+            txn_time=txn_time,
+            amount=amount,
+            currency=currency,
+            category_id=category_id,
+            category_name=category_name,
+            category_source=category_source,
+            merchant_key=merchant_key,
+            payment_source_id=payment_source_id,
+            source=source,
+            reference=reference,
+        )
+        for (
+            pk, txn_date, txn_time, amount, currency,
+            category_id, category_name, category_source,
+            merchant_key, payment_source_id, source, reference,
+        ) in qs.values_list(
+            'pk', 'txn_date', 'txn_time', 'amount', 'currency',
+            'category_id', 'category__name', 'category_source',
+            'merchant_key', 'payment_source_id', 'source', 'reference',
+        )
+    ]
+
+    large_merchant_keys = {
+        e.merchant_key
+        for e in expense_list
+        if e.merchant_key and e.amount >= NEW_MERCHANT_LARGE
+    }
+    earliest_by_merchant: dict[str, datetime.date] = {}
+    if large_merchant_keys:
+        earliest_qs = Expense.objects.filter(
+            group=target_group,
+            merchant_key__in=large_merchant_keys,
+        )
+        if hide_investments:
+            earliest_qs = earliest_qs.exclude(category__name=INVESTMENT_CATEGORY)
+        earliest_by_merchant = dict(
+            earliest_qs.values('merchant_key')
+            .annotate(first_date=Min('txn_date'))
+            .values_list('merchant_key', 'first_date')
+        )
+
+    return _BatchHistory(target_group.pk, rows, earliest_by_merchant)
+
+
+def _is_distinct_atm_txn(
+    expense: Expense,
+    other_date: datetime.date,
+    other_time: datetime.time | None,
+) -> bool:
+    """Return True when two ATM withdrawals have distinct timestamps >= 30s apart."""
+    if expense.channel != 'ATM' or expense.txn_time is None or other_time is None:
+        return False
+    dt_exp = datetime.datetime.combine(expense.txn_date, expense.txn_time)
+    dt_other = datetime.datetime.combine(other_date, other_time)
+    return abs((dt_exp - dt_other).total_seconds()) >= ATM_DISTINCT_TXN_SECONDS
 
 
 def _history(expense: Expense, *, hide_investments: bool = False):
@@ -49,29 +179,50 @@ def _large_for_category(expense: Expense, history, *, hide_investments: bool = F
         return None
     if expense.category.name == 'Credit Card Payment':
         return None
-    # Legitimate subscription plan tier upgrades or monthly->annual switches (e.g. ₹1,800 -> ₹6,000)
-    # at an already-seen subscription merchant should not trigger false fraud alerts.
-    if expense.category.name == 'Subscriptions' and expense.merchant_key:
-        prior_sub_amounts = [
-            amt for amt in history.filter(
-                merchant_key=expense.merchant_key,
-                currency=expense.currency,
-            ).exclude(
-                txn_date__year=expense.txn_date.year,
-                txn_date__month=expense.txn_date.month,
-            ).values_list('amount', flat=True)
-            if amt and amt > 0
+    if isinstance(history, _BatchHistory):
+        since = expense.txn_date - datetime.timedelta(days=LOOKBACK_DAYS)
+        if expense.category.name == 'Subscriptions' and expense.merchant_key:
+            prior_sub_amounts = [
+                row.amount
+                for row in history.by_merch_curr.get((expense.merchant_key, expense.currency), ())
+                if row.pk != expense.pk
+                and since <= row.txn_date <= expense.txn_date
+                and not (row.txn_date.year == expense.txn_date.year and row.txn_date.month == expense.txn_date.month)
+                and row.amount > 0
+            ]
+            if prior_sub_amounts:
+                max_prior = max(prior_sub_amounts)
+                if expense.amount <= max_prior * Decimal('15') and expense.amount <= Decimal('50000'):
+                    return None
+        amounts = [
+            float(row.amount)
+            for row in history.by_cat_curr.get((expense.category_id, expense.currency), ())
+            if row.pk != expense.pk and since <= row.txn_date <= expense.txn_date
         ]
-        if prior_sub_amounts:
-            max_prior = max(prior_sub_amounts)
-            if expense.amount <= max_prior * Decimal('15') and expense.amount <= Decimal('50000'):
-                return None
-    amounts = [
-        float(a)
-        for a in history.filter(category_id=expense.category_id, currency=expense.currency).values_list(
-            'amount', flat=True
-        )
-    ]
+    else:
+        # Legitimate subscription plan tier upgrades or monthly->annual switches (e.g. ₹1,800 -> ₹6,000)
+        # at an already-seen subscription merchant should not trigger false fraud alerts.
+        if expense.category.name == 'Subscriptions' and expense.merchant_key:
+            prior_sub_amounts = [
+                amt for amt in history.filter(
+                    merchant_key=expense.merchant_key,
+                    currency=expense.currency,
+                ).exclude(
+                    txn_date__year=expense.txn_date.year,
+                    txn_date__month=expense.txn_date.month,
+                ).values_list('amount', flat=True)
+                if amt and amt > 0
+            ]
+            if prior_sub_amounts:
+                max_prior = max(prior_sub_amounts)
+                if expense.amount <= max_prior * Decimal('15') and expense.amount <= Decimal('50000'):
+                    return None
+        amounts = [
+            float(a)
+            for a in history.filter(category_id=expense.category_id, currency=expense.currency).values_list(
+                'amount', flat=True
+            )
+        ]
     if len(amounts) < MIN_HISTORY:
         return None
     median = statistics.median(amounts)
@@ -89,6 +240,11 @@ def _new_merchant_large(expense: Expense, history, *, hide_investments: bool = F
     if not expense.merchant_key or expense.amount < NEW_MERCHANT_LARGE:
         return None
     if expense.category_id and expense.category.name == 'Credit Card Payment':
+        return None
+    if isinstance(history, _BatchHistory):
+        earliest = history.earliest_by_merchant.get(expense.merchant_key)
+        if earliest is None or earliest >= expense.txn_date:
+            return f'First-ever payment to {expense.merchant} and it is a large one'
         return None
     seen_qs = (
         Expense.objects.filter(
@@ -109,6 +265,20 @@ def _duplicate(expense: Expense, history, *, hide_investments: bool = False) -> 
     if expense.source == 'STATEMENT' or expense.amount < DUPLICATE_FLOOR or not expense.merchant_key:
         return None
     window = datetime.timedelta(days=DUPLICATE_WINDOW_DAYS)
+    if isinstance(history, _BatchHistory):
+        lo_date = expense.txn_date - window
+        hi_date = expense.txn_date + window
+        for row in history.by_merch_amt.get((expense.merchant_key, expense.amount), ()):
+            if row.pk == expense.pk:
+                continue
+            if row.txn_date < lo_date or row.txn_date > hi_date:
+                continue
+            if expense.reference and row.reference == expense.reference:
+                continue
+            if _is_distinct_atm_txn(expense, row.txn_date, row.txn_time):
+                continue
+            return 'Possible double charge — same amount at the same merchant within 2 days'
+        return None
     dupes = (
         Expense.objects.filter(
             group=expense.group,
@@ -126,6 +296,11 @@ def _duplicate(expense: Expense, history, *, hide_investments: bool = False) -> 
         dupes = dupes.exclude(category__name=INVESTMENT_CATEGORY)
     if expense.reference:
         dupes = dupes.exclude(reference=expense.reference)
+    if expense.channel == 'ATM' and expense.txn_time is not None:
+        for other_date, other_time in dupes.values_list('txn_date', 'txn_time'):
+            if not _is_distinct_atm_txn(expense, other_date, other_time):
+                return 'Possible double charge — same amount at the same merchant within 2 days'
+        return None
     if dupes.exists():
         return 'Possible double charge — same amount at the same merchant within 2 days'
     return None
@@ -151,12 +326,19 @@ def _rapid_fire(expense: Expense, history, *, hide_investments: bool = False) ->
     hi = (moment + datetime.timedelta(minutes=RAPID_WINDOW_MINUTES)).time()
     if lo > hi:  # window crosses midnight — skip rather than mis-count
         return None
-    burst = history.filter(
-        payment_source_id=expense.payment_source_id,
-        txn_date=expense.txn_date,
-        txn_time__gte=lo,
-        txn_time__lte=hi,
-    ).count()
+    if isinstance(history, _BatchHistory):
+        burst = sum(
+            1
+            for row in history.by_ps_date.get((expense.payment_source_id, expense.txn_date), ())
+            if row.pk != expense.pk and row.txn_time is not None and lo <= row.txn_time <= hi
+        )
+    else:
+        burst = history.filter(
+            payment_source_id=expense.payment_source_id,
+            txn_date=expense.txn_date,
+            txn_time__gte=lo,
+            txn_time__lte=hi,
+        ).count()
     if burst + 1 >= RAPID_COUNT:
         return f'{burst + 1} charges on the same card within {RAPID_WINDOW_MINUTES} minutes'
     return None
@@ -165,11 +347,24 @@ def _rapid_fire(expense: Expense, history, *, hide_investments: bool = False) ->
 RULES = [_large_for_category, _new_merchant_large, _duplicate, _foreign, _odd_hour, _rapid_fire]
 
 
-def evaluate(expense: Expense, *, hide_investments: bool = False) -> list[str]:
+def evaluate(
+    expense: Expense,
+    *,
+    hide_investments: bool = False,
+    _batch: _BatchHistory | None = None,
+) -> list[str]:
     """Deterministic rule-based evaluation (baseline statistical heuristics)."""
-    if expense.direction != 'DEBIT' or expense.is_deleted or expense.category_source == 'MATCH':
+    if (
+        expense.direction != 'DEBIT'
+        or expense.is_deleted
+        or expense.category_source == 'MATCH'
+        or getattr(expense, 'is_cash_park', False)
+    ):
         return []
-    history = _history(expense, hide_investments=hide_investments)
+    if _batch is not None and _batch.group_id == expense.group_id:
+        history = _batch
+    else:
+        history = _history(expense, hide_investments=hide_investments)
     return [reason for rule in RULES if (reason := rule(expense, history, hide_investments=hide_investments))]
 
 
@@ -197,13 +392,17 @@ def ai_detect_anomalies_for_expenses(
     """
     expense_list = [
         e for e in expenses
-        if e.direction == 'DEBIT' and not e.is_deleted and e.category_source != 'MATCH'
+        if e.direction == 'DEBIT'
+        and not e.is_deleted
+        and e.category_source != 'MATCH'
+        and not getattr(e, 'is_cash_park', False)
         and not (hide_investments and e.category_id and e.category and e.category.name == INVESTMENT_CATEGORY)
     ]
     if not expense_list:
         return {}
 
     target_group = group or expense_list[0].group
+    batch_ctx = _build_batch_history(target_group, expense_list, hide_investments=hide_investments)
 
     # When AI is offline, use deterministic heuristic rules
     if not ai.ai_available():
@@ -211,7 +410,7 @@ def ai_detect_anomalies_for_expenses(
         to_update: list[Expense] = []
         now = timezone.now()
         for e in expense_list:
-            reasons = evaluate(e, hide_investments=hide_investments)
+            reasons = evaluate(e, hide_investments=hide_investments, _batch=batch_ctx)
             if reasons:
                 results[e.pk] = reasons
                 if not (e.flag_reviewed and set(reasons) <= set(e.flag_reasons or [])):
@@ -227,7 +426,7 @@ def ai_detect_anomalies_for_expenses(
     items: list[dict[str, Any]] = []
     rule_hints_by_id: dict[int | None, list[str]] = {}
     for e in expense_list:
-        rule_hints = evaluate(e, hide_investments=hide_investments)
+        rule_hints = evaluate(e, hide_investments=hide_investments, _batch=batch_ctx)
         rule_hints_by_id[e.pk] = rule_hints
         items.append({
             'id': e.pk,
@@ -245,36 +444,28 @@ def ai_detect_anomalies_for_expenses(
         })
 
     # Compute compact 180-day per-category medians strictly for categories present in this batch
-    # (naturally respecting any hide_investments filtering applied by the caller).
+    # from the already-prefetched debit history (zero extra SQL queries).
     category_medians: dict[str, float] = {}
     cat_ids = {e.category_id for e in expense_list if e.category_id is not None}
     if cat_ids:
         batch_pks = {e.pk for e in expense_list if e.pk is not None}
         max_date = max(e.txn_date for e in expense_list)
         since_date = max_date - datetime.timedelta(days=LOOKBACK_DAYS)
-        hist_qs = (
-            Expense.objects.filter(
-                group=target_group,
-                is_deleted=False,
-                direction='DEBIT',
-                currency='INR',
-                category_id__in=cat_ids,
-                txn_date__gte=since_date,
-                txn_date__lte=max_date,
-            )
-            .exclude(category_source='MATCH')
-        )
-        if hide_investments:
-            hist_qs = hist_qs.exclude(category__name=INVESTMENT_CATEGORY)
-        hist_rows = hist_qs.values_list('pk', 'category__name', 'amount')
         prior_by_cat: dict[str, list[float]] = {}
         all_by_cat: dict[str, list[float]] = {}
-        for pk, cat_name, amt in hist_rows:
-            if cat_name and amt and amt > 0:
-                val = float(amt)
-                all_by_cat.setdefault(cat_name, []).append(val)
-                if pk not in batch_pks:
-                    prior_by_cat.setdefault(cat_name, []).append(val)
+        for row in batch_ctx.rows:
+            if (
+                row.currency == 'INR'
+                and row.category_id in cat_ids
+                and row.category_source != 'MATCH'
+                and since_date <= row.txn_date <= max_date
+                and row.category_name
+                and row.amount > 0
+            ):
+                val = float(row.amount)
+                all_by_cat.setdefault(row.category_name, []).append(val)
+                if row.pk not in batch_pks:
+                    prior_by_cat.setdefault(row.category_name, []).append(val)
         for cat_name, all_vals in all_by_cat.items():
             prior_vals = prior_by_cat.get(cat_name, [])
             sample = prior_vals if len(prior_vals) >= MIN_HISTORY else all_vals
