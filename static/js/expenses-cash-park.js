@@ -520,9 +520,13 @@ var CashPark = (function () {
     }
   }
 
+  var initialized = false;
+
   function init() {
+    if (initialized) return;
     var modal = $('cashParkModal');
     if (!modal) return;
+    initialized = true;
     readModalMeta();
 
     // Bind initial server-rendered split rows
@@ -656,14 +660,19 @@ var CashPark = (function () {
         var submitBtn = $('cpAllocateSubmitBtn');
         if (submitBtn && submitBtn.disabled) {
           evt.preventDefault();
+          evt.stopPropagation();
         }
       });
     }
 
-    // Delegated listener for any [data-cp-open] button across the page
+    // Delegated listener for any [data-cp-open] button across the page.
+    // Registered in capture phase so buttons inside onclick="event.stopPropagation()"
+    // row strips (e.g. [data-exp-cp-strip]) still open the modal without triggering
+    // the parent ledger row's click handler.
     document.addEventListener('click', function (evt) {
       var trigger = evt.target && evt.target.closest ? evt.target.closest('[data-cp-open]') : null;
       if (!trigger) return;
+      evt.preventDefault();
       evt.stopPropagation();
       var insideExpenseModal = trigger.closest('#expenseModal');
       if (insideExpenseModal && typeof closeModal === 'function') {
@@ -674,18 +683,23 @@ var CashPark = (function () {
         lotId: trigger.dataset.cpLotId || '',
         lotRemaining: trigger.dataset.cpLotRemaining || '',
       });
-    });
+    }, true);
 
-    // Delegated listener for allocation child chips
+    // Delegated listener for allocation child chips (capture phase for same reason).
     document.addEventListener('click', function (evt) {
       var chip = evt.target && evt.target.closest ? evt.target.closest('[data-cp-child-expense]') : null;
       if (!chip) return;
+      evt.preventDefault();
       evt.stopPropagation();
       openChildExpense(chip.dataset.cpChildExpense, chip.dataset.cpChildDate || '');
-    });
+    }, true);
   }
 
-  document.addEventListener('DOMContentLoaded', init);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 
   return {
     open: open,
