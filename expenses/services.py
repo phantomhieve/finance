@@ -1,9 +1,10 @@
-"""Business logic facade for the expense tracker: categories, ingestion, and analytics.
+"""Business logic facade for the expense tracker: categories, ingestion, settlement, and analytics.
 
 This module unifies:
 - .categories: Default household categories, automated rules, and AI batch categorisation.
-- .ingestion: Transaction creation, payment source resolution, and self-transfer settlement.
-- .analytics: Monthly summaries, Indian FY metrics, trend curves, and pace tracking.
+- .ingestion: Transaction creation and payment source resolution.
+- .settlement: Self-transfer settlement, CC bill pairing, and feed leg collapsing.
+- .analytics & .analytics_subs: Monthly summaries, Indian FY metrics, trend curves, and subscriptions.
 """
 from __future__ import annotations
 
@@ -30,6 +31,14 @@ from .analytics import (
     range_summary,
     shift_month,
     spend_q,
+)
+from .analytics_subs import (
+    SUBSCRIPTION_BRANDS,
+    _is_meaningful_price_change,
+    _is_tier_amount_token,
+    _prev_token_bounds,
+    _resolve_subscription_service,
+    _strip_tier_suffix,
     subscription_q,
     subscription_summary,
 )
@@ -43,12 +52,20 @@ from .categories import (
     learn_category,
 )
 from .ingestion import (
-    SETTLE_WINDOW_DAYS,
-    _statement_paid_by,
     build_expense,
     manual_merchant,
     resolve_payment_source,
+)
+from .settlement import (
+    EXACT_AMOUNT_TOLERANCE,
+    SETTLE_WINDOW_DAYS,
+    TRANSFER_CATEGORY_NAMES,
+    _collapse_transfer_legs,
+    _statement_paid_by,
+    is_transfer_category,
+    score_cc_bill_candidates,
     settle_internal_movements,
+    transfer_category_q,
 )
 from .statements import reconcile_refunds
 
@@ -75,9 +92,16 @@ __all__ = [
     "range_summary",
     "monthly_trend",
     "fy_summary",
+    "available_fys",
+    # Subscription Analytics
+    "SUBSCRIPTION_BRANDS",
+    "_is_meaningful_price_change",
+    "_is_tier_amount_token",
+    "_prev_token_bounds",
+    "_strip_tier_suffix",
+    "_resolve_subscription_service",
     "subscription_q",
     "subscription_summary",
-    "available_fys",
     # Categories & Learning
     "DEFAULT_CATEGORIES",
     "ensure_default_categories",
@@ -86,10 +110,16 @@ __all__ = [
     "categorise_expense",
     "ai_categorise_pending",
     "learn_category",
-    # Ingestion & Transfers
+    # Ingestion & Settlement
     "SETTLE_WINDOW_DAYS",
+    "EXACT_AMOUNT_TOLERANCE",
+    "TRANSFER_CATEGORY_NAMES",
+    "is_transfer_category",
+    "transfer_category_q",
     "_statement_paid_by",
+    "score_cc_bill_candidates",
     "settle_internal_movements",
+    "_collapse_transfer_legs",
     "resolve_payment_source",
     "build_expense",
     "manual_merchant",

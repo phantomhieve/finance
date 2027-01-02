@@ -1,9 +1,7 @@
 """Shared guards, queryset scoping, payload builders, and rate-limit helpers for expenses views."""
 from __future__ import annotations
 
-from collections import defaultdict
 import datetime
-from decimal import Decimal
 from functools import wraps
 import time
 from urllib.parse import quote
@@ -16,17 +14,19 @@ from django.urls import reverse
 
 from pftracker.utils import feature_enabled
 
-from ..ingestion import (
-    EXACT_AMOUNT_TOLERANCE,
-    SETTLE_WINDOW_DAYS,
-    is_card_payment_credit,
-    is_cc_bill_debit_eligible,
-    is_known_retail_merchant,
-    is_strong_cc_expense,
-    match_cc_bill_delta,
-)
 from ..models import Expense, ExpenseCategory, ManualSubscription
 from ..services import INVESTMENT_CATEGORY
+from ..settlement import (
+    _COLLAPSE_WINDOW_DAYS as _COLLAPSE_WINDOW_DAYS,
+    _EXACT_TOLERANCE as _EXACT_TOLERANCE,
+    _attach_pair_meta as _attach_pair_meta,
+    _can_pair_debit as _can_pair_debit,
+    _collapse_transfer_legs as _collapse_transfer_legs,
+    _is_cc_bill_debit_candidate as _is_cc_bill_debit_candidate,
+    _is_cc_payment_credit as _is_cc_payment_credit,
+    _is_transfer_row as _is_transfer_row,
+    is_transfer_category as is_transfer_category,
+)
 
 INLINE_SYNC_SECONDS = 20
 _OAUTH_STATE_KEY = 'expenses_gmail_oauth_state'
@@ -199,237 +199,6 @@ def _manual_subs_payload(manual_subs) -> dict[str, dict]:
         }
         for s in manual_subs
     }
-
-
-_COLLAPSE_WINDOW_DAYS = SETTLE_WINDOW_DAYS
-_EXACT_TOLERANCE = EXACT_AMOUNT_TOLERANCE
-
-
-def _is_transfer_row(e: Expense) -> bool:
-    if e.category and (e.category.kind == 'TRANSFER' or e.category.name in ('Credit Card Payment', 'Transfers')):
-        return True
-    if e.direction == 'CREDIT' and e.merchant == 'Credit Card Bill Payment':
-        return True
-    if e.payment_source and e.payment_source.kind == 'CREDIT_CARD' and e.merchant == 'Credit Card Bill Payment':
-        return True
-    if getattr(e, 'paired_expense_id', None):
-        return True
-    return False
-
-
-def _is_cc_payment_credit(e: Expense) -> bool:
-    return is_card_payment_credit(e)
-
-
-def _is_cc_bill_debit_candidate(e: Expense) -> bool:
-    if e.direction != 'DEBIT':
-        return False
-    is_card_source = bool(e.payment_source and e.payment_source.kind == 'CREDIT_CARD')
-    if is_card_source and e.channel != 'UPI' and not (e.category and e.category.name == 'Credit Card Payment'):
-        return False
-    return is_strong_cc_expense(e)
-
-
-def _can_pair_debit(d: Expense, *, is_bill_debit: bool) -> bool:
-    """Prevent collapsing a transfer/CC credit onto user-confirmed SPEND or known retail debits."""
-    if d.category_source == 'USER' and d.category and d.category.kind != 'TRANSFER':
-        return False
-    if not is_bill_debit and not _is_transfer_row(d):
-        if d.category and d.category.kind == 'SPEND':
-            return False
-        if is_known_retail_merchant(d):
-            return False
-    return True
-
-
-def _attach_pair_meta(debit: Expense, credit: Expense) -> None:
-    if credit.payment_source and not getattr(debit, 'paired_source', None):
-        debit.paired_source = credit.payment_source
-    delta = credit.amount - debit.amount
-    if delta > Decimal('0.00') and not getattr(debit, 'cashback_delta', None):
-        debit.cashback_delta = delta
-
-
-def _collapse_transfer_legs(rows: list[Expense], group, start, end, hide_investments: bool = False) -> list[Expense]:
-    """Suppress redundant CREDIT legs (Leg 2) of internal transfers and credit card bill payments.
-
-    Pass 1 honours persisted ``paired_expense`` links; Pass 2 pairs exact (±₹1) legs within ±5 days;
-    Pass 3 pairs CC bill payments with cashback/reward deltas (e.g. CRED ₹1,43,858 vs ₹1,43,878);
-    Pass 4 suppresses duplicate credit legs matching an already-paired debit.
-    Attaches ``paired_source`` and ``cashback_delta`` onto Leg 1 for feed rendering.
-    """
-    credit_legs = [
-        e for e in rows
-        if e.direction == 'CREDIT' and (_is_transfer_row(e) or getattr(e, 'paired_expense_id', None))
-    ]
-    if not credit_legs:
-        return rows
-
-    row_debits = [e for e in rows if e.direction == 'DEBIT']
-    row_debit_ids = {e.pk for e in row_debits}
-    explicit_ids = {
-        getattr(c, 'paired_expense_id', None)
-        for c in credit_legs
-        if getattr(c, 'paired_expense_id', None)
-    } - row_debit_ids
-
-    boundary_qs = (
-        Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            refund_of__isnull=True,
-            direction='DEBIT',
-            txn_date__gte=start - datetime.timedelta(days=_COLLAPSE_WINDOW_DAYS),
-            txn_date__lte=end + datetime.timedelta(days=_COLLAPSE_WINDOW_DAYS),
-        )
-        .exclude(pk__in=row_debit_ids)
-    )
-    if hide_investments:
-        boundary_qs = boundary_qs.exclude(category__name=INVESTMENT_CATEGORY)
-    boundary_debits = list(boundary_qs.select_related('category', 'payment_source'))
-    all_debits = row_debits + boundary_debits
-    debits_by_pk = {d.pk: d for d in all_debits}
-
-    missing_explicit = explicit_ids - set(debits_by_pk)
-    if missing_explicit:
-        extra_qs = Expense.objects.filter(
-            group=group,
-            is_deleted=False,
-            direction='DEBIT',
-            pk__in=missing_explicit,
-        )
-        if hide_investments:
-            extra_qs = extra_qs.exclude(category__name=INVESTMENT_CATEGORY)
-        for d in extra_qs.select_related('category', 'payment_source'):
-            all_debits.append(d)
-            debits_by_pk[d.pk] = d
-
-    used_debits: set[int] = set()
-    hidden_credits: set[int] = set()
-    paired_credit_by_debit: dict[int, Expense] = {}
-
-    # Pass 1: persisted DB pairing link (paired_expense on Leg 2 CREDIT -> Leg 1 DEBIT)
-    for c in credit_legs:
-        pid = getattr(c, 'paired_expense_id', None)
-        if not pid:
-            continue
-        match_d = debits_by_pk.get(pid)
-        if not match_d:
-            continue
-        hidden_credits.add(c.pk)
-        used_debits.add(match_d.pk)
-        paired_credit_by_debit.setdefault(match_d.pk, c)
-        _attach_pair_meta(match_d, c)
-
-    # Pass 2: exact / ±₹1 amount match within ±5 days
-    debits_by_currency: dict[str, list[Expense]] = defaultdict(list)
-    for d in all_debits:
-        debits_by_currency[d.currency].append(d)
-
-    for c in credit_legs:
-        if c.pk in hidden_credits:
-            continue
-        is_cc = _is_cc_payment_credit(c)
-        candidates = []
-        for d in debits_by_currency.get(c.currency, ()):
-            if d.pk in used_debits:
-                continue
-            if abs(d.amount - c.amount) > _EXACT_TOLERANCE:
-                continue
-            if abs((d.txn_date - c.txn_date).days) > _COLLAPSE_WINDOW_DAYS:
-                continue
-            if d.payment_source_id is not None and d.payment_source_id == c.payment_source_id:
-                continue
-            is_bill_debit = _is_cc_bill_debit_candidate(d)
-            if (
-                is_cc
-                and d.payment_source
-                and d.payment_source.kind == 'CREDIT_CARD'
-                and not (_is_transfer_row(d) or is_bill_debit)
-            ):
-                continue
-            if not _can_pair_debit(d, is_bill_debit=is_bill_debit):
-                continue
-            candidates.append(d)
-        if not candidates:
-            continue
-        candidates.sort(key=lambda d: (
-            0 if _is_cc_bill_debit_candidate(d) else 1,
-            0 if _is_transfer_row(d) else 1,
-            abs((d.txn_date - c.txn_date).days),
-            abs(d.amount - c.amount),
-            d.pk,
-        ))
-        match_d = candidates[0]
-        used_debits.add(match_d.pk)
-        hidden_credits.add(c.pk)
-        paired_credit_by_debit[match_d.pk] = c
-        _attach_pair_meta(match_d, c)
-
-    # Pass 3: fuzzy CC bill payment cashback/reward delta fallback
-    for c in credit_legs:
-        if c.pk in hidden_credits or not _is_cc_payment_credit(c):
-            continue
-        candidates = []
-        for d in debits_by_currency.get(c.currency, ()):
-            if d.pk in used_debits:
-                continue
-            gap = abs((d.txn_date - c.txn_date).days)
-            if gap > _COLLAPSE_WINDOW_DAYS:
-                continue
-            is_bill_debit = _is_cc_bill_debit_candidate(d)
-            if not is_cc_bill_debit_eligible(d, strong_cc=is_bill_debit):
-                if not (d.payment_source and d.payment_source.kind == 'CREDIT_CARD' and _is_transfer_row(d)):
-                    continue
-            if d.payment_source_id is not None and d.payment_source_id == c.payment_source_id:
-                continue
-            if not _can_pair_debit(d, is_bill_debit=is_bill_debit):
-                continue
-            ok, _ = match_cc_bill_delta(
-                d.amount,
-                c.amount,
-                gap_days=gap,
-                strong_cc=is_bill_debit,
-                channel=d.channel,
-                is_transfer_debit=_is_transfer_row(d),
-            )
-            if ok:
-                candidates.append(d)
-        if not candidates:
-            continue
-        candidates.sort(key=lambda d: (
-            0 if _is_cc_bill_debit_candidate(d) else 1,
-            0 if _is_transfer_row(d) else 1,
-            abs((d.txn_date - c.txn_date).days),
-            abs(c.amount - d.amount),
-            d.pk,
-        ))
-        match_d = candidates[0]
-        used_debits.add(match_d.pk)
-        hidden_credits.add(c.pk)
-        paired_credit_by_debit[match_d.pk] = c
-        _attach_pair_meta(match_d, c)
-
-    # Pass 4: suppress duplicate credit legs corresponding to an already-paired debit
-    for c in credit_legs:
-        if c.pk in hidden_credits:
-            continue
-        is_cc = _is_cc_payment_credit(c)
-        for debit_pk, primary_c in paired_credit_by_debit.items():
-            d = debits_by_pk[debit_pk]
-            if c.currency != primary_c.currency:
-                continue
-            if abs((c.txn_date - d.txn_date).days) > _COLLAPSE_WINDOW_DAYS:
-                continue
-            if abs(c.amount - primary_c.amount) > _EXACT_TOLERANCE:
-                continue
-            if (c.payment_source_id == primary_c.payment_source_id) or (is_cc and _is_cc_payment_credit(primary_c)):
-                hidden_credits.add(c.pk)
-                break
-
-    if not hidden_credits:
-        return rows
-    return [e for e in rows if e.pk not in hidden_credits]
 
 
 _STMT_UNLOCK_ATTEMPTS_SESSION_KEY = '_stmt_unlock_attempts'
